@@ -18,12 +18,19 @@
     {% endif %}
 
     <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Output</h3>
-    <div class="output-console" id="output-console">
-        {%- if output -%}
-        <pre id="output-pre" style="margin: 0; padding: 0; white-space: pre-wrap; word-break: break-word;">{{ output | join }}</pre>
-        {%- else -%}
-        <div id="output-placeholder" style="color: #888;">Waiting for output...</div>
-        {%- endif -%}
+    <div style="position: relative;">
+        <div class="output-console" id="output-console">
+            {%- if output -%}
+            <pre id="output-pre" style="margin: 0; padding: 0; white-space: pre-wrap; word-break: break-word;">{{ output | join }}</pre>
+            {%- else -%}
+            <div id="output-placeholder" style="color: #888;">Waiting for output...</div>
+            {%- endif -%}
+        </div>
+        <button id="auto-scroll-button" class="btn btn-primary"
+                style="position: absolute; bottom: 12px; right: 12px; display: none; font-size: 0.75rem; padding: 0.3rem 0.6rem; box-shadow: 0 2px 6px rgba(0,0,0,0.3);"
+                title="Re-enable automatic scrolling">
+            &darr; Re-enable auto-scroll
+        </button>
     </div>
 </div>
 
@@ -33,10 +40,54 @@
     let outputPre = document.getElementById('output-pre');
     let placeholder = document.getElementById('output-placeholder');
 
+    // Auto-scroll state: true while we follow the tail; false once the user
+    // scrolls up. Re-enabled via the floating button or by scrolling back down.
+    let autoScroll = true;
+    const autoScrollBtn = document.getElementById('auto-scroll-button');
+
+    function setAutoScroll(enabled) {
+        autoScroll = enabled;
+        if (autoScrollBtn) {
+            autoScrollBtn.style.display = enabled ? 'none' : 'block';
+        }
+    }
+
     // Auto-scroll helper
     function scrollToBottom() {
         if (outputConsole) outputConsole.scrollTop = outputConsole.scrollHeight;
     }
+
+    // True while the console is (approximately) at the bottom.
+    function isNearBottom() {
+        if (!outputConsole) return true;
+        const slack = outputConsole.scrollHeight - outputConsole.scrollTop - outputConsole.clientHeight;
+        return slack < 30;
+    }
+
+    // Manual scrolling: scrolling up disables auto-scroll; scrolling back to
+    // the bottom re-enables it.
+    if (outputConsole) {
+        outputConsole.addEventListener('scroll', () => {
+            setAutoScroll(isNearBottom());
+        });
+    }
+
+    // Re-enable auto-scroll on demand.
+    if (autoScrollBtn) {
+        autoScrollBtn.addEventListener('click', () => {
+            setAutoScroll(true);
+            scrollToBottom();
+        });
+    }
+
+    // Scroll to the bottom on initial load so historical output is immediately
+    // visible instead of waiting for the next token. Re-apply after the first
+    // paint and once all resources load, since some browsers report a stale
+    // scrollHeight before layout settles.
+    setAutoScroll(true);
+    scrollToBottom();
+    requestAnimationFrame(() => { if (autoScroll) scrollToBottom(); });
+    window.addEventListener('load', () => { if (autoScroll) scrollToBottom(); });
 
     // Connect to SSE stream for live output
     function connectSSE() {
@@ -60,7 +111,7 @@
             }
             // Single DOM write — either a batch of historical output or incremental live tokens
             outputPre.textContent += data;
-            scrollToBottom();
+            if (autoScroll) scrollToBottom();
         }
 
         source.addEventListener('message', (event) => {
