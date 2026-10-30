@@ -344,6 +344,20 @@ pub async fn clear_completed_and_cancelled(
     }))
 }
 
+/// Reset the app back to idle: cancel all active sessions and clear the entire
+/// queue (pending, running, completed, failed, and cancelled items).
+pub async fn clear_all_queue(Extension(state): Extension<AppState>) -> Json<serde_json::Value> {
+    let removed = state.service.clear_all().await;
+    Json(serde_json::json!({
+        "status": "ok",
+        "message": format!(
+            "Reset complete: {} queue items cleared and all active runs cancelled",
+            removed
+        ),
+        "removed": removed,
+    }))
+}
+
 /// Retry a failed queue item.
 pub async fn retry_queue_item(
     Extension(state): Extension<AppState>,
@@ -398,6 +412,7 @@ pub fn register(app: Router<()>) -> Router<()> {
             "/api/benchmark/queue/clear-terminal",
             post(clear_completed_and_cancelled),
         )
+        .route("/api/benchmark/queue/clear-all", post(clear_all_queue))
         .route("/api/benchmark/queue/retry/{id}", post(retry_queue_item))
 }
 

@@ -452,6 +452,32 @@ async fn test_dashboard_has_clear_completed_in_queue() {
 }
 
 #[tokio::test]
+async fn test_dashboard_has_reset_button() {
+    let html = fetch_page("/").await.expect("Dashboard should return 200");
+    assert!(
+        html.contains(">Reset<"),
+        "Dashboard should have a 'Reset' button to return the app to idle"
+    );
+    assert!(
+        html.contains("function resetApp"),
+        "Dashboard should have a resetApp JS function"
+    );
+}
+
+#[tokio::test]
+async fn test_dashboard_has_cancel_active_run_js() {
+    let html = fetch_page("/").await.expect("Dashboard should return 200");
+    assert!(
+        html.contains("function cancelActiveRun"),
+        "Dashboard should have a cancelActiveRun JS function"
+    );
+    assert!(
+        html.contains("/api/benchmark/${sessionId}/cancel"),
+        "Dashboard should cancel active runs via the session cancel endpoint"
+    );
+}
+
+#[tokio::test]
 async fn test_dashboard_has_active_runs_section() {
     let html = fetch_page("/").await.expect("Dashboard should return 200");
     assert!(
@@ -698,6 +724,10 @@ async fn test_dashboard_has_api_endpoints() {
     assert!(
         html.contains("/api/benchmark/queue/retry"),
         "Dashboard should reference retry endpoint"
+    );
+    assert!(
+        html.contains("/api/benchmark/queue/clear-all"),
+        "Dashboard should reference clear-all endpoint"
     );
 }
 

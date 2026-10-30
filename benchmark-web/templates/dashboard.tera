@@ -57,6 +57,11 @@
                     <td style="padding: 0.5rem;" class="elapsed-time" data-started="{{ run.started_at | default(value='') }}">-</td>
                     <td style="padding: 0.5rem;">
                         <a href="/benchmark/{{ run.session_id }}" class="btn btn-primary" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;">View</a>
+                        <button class="btn btn-danger"
+                                style="font-size: 0.75rem; padding: 0.25rem 0.5rem; background: #e74c3c; color: white;"
+                                onclick="cancelActiveRun('{{ run.session_id }}')">
+                            Cancel
+                        </button>
                     </td>
                 </tr>
             {% endfor %}
@@ -134,6 +139,12 @@
                                 onclick="cancelQueueItem('{{ item.id }}')">
                             Cancel
                         </button>
+                        {% elif item.status == "RUNNING" %}
+                        <button class="btn btn-danger"
+                                style="font-size: 0.75rem; padding: 0.25rem 0.5rem; background: #e74c3c; color: white;"
+                                onclick="cancelQueueItem('{{ item.id }}')">
+                            Cancel
+                        </button>
                         {% elif item.status == "FAILED" %}
                         <button class="btn btn-primary"
                                 style="font-size: 0.75rem; padding: 0.25rem 0.5rem;"
@@ -154,7 +165,7 @@
         <!-- Queue Actions -->
         <div style="display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 1rem;">
             <button onclick="clearCompletedQueue()" class="btn btn-secondary">Clear Completed/Cancelled</button>
-            <button onclick="clearAllQueue()" class="btn btn-danger" style="background: #e74c3c; color: white;">Clear All</button>
+            <button onclick="resetApp()" class="btn btn-danger" style="background: #e74c3c; color: white;">Reset</button>
         </div>
     </div>
 
@@ -403,7 +414,10 @@
                     '<td style="padding:0.5rem">' + (s.exercise || 'All') + '</td>' +
                     '<td style="padding:0.5rem"><span class="status-badge status-' + (s.status||'').toLowerCase() + '">' + (s.status || '') + '</span></td>' +
                     '<td style="padding:0.5rem" class="elapsed-time" data-started="' + (s.started_at || '') + '">-</td>' +
-                    '<td style="padding:0.5rem"><a href="/benchmark/' + s.id + '" class="btn btn-primary" style="font-size:0.75rem;padding:0.25rem 0.5rem;">View</a></td>';
+                    '<td style="padding:0.5rem">' +
+                        '<a href="/benchmark/' + s.id + '" class="btn btn-primary" style="font-size:0.75rem;padding:0.25rem 0.5rem;">View</a> ' +
+                        '<button class="btn btn-danger" style="font-size:0.75rem;padding:0.25rem 0.5rem;background:#e74c3c;color:white;" onclick="cancelActiveRun(\'' + s.id + '\')">Cancel</button>' +
+                    '</td>';
                 tbody.appendChild(row);
             });
 
@@ -460,6 +474,8 @@
         let actions = '<span style="color:#7f8c8d;font-size:0.75rem;">-</span>';
         if (item.status === 'PENDING') {
             actions = '<button class="btn btn-secondary" style="font-size:0.75rem;padding:0.25rem 0.5rem;" onclick="cancelQueueItem(\'' + item.id + '\')">Cancel</button>';
+        } else if (item.status === 'RUNNING') {
+            actions = '<button class="btn btn-danger" style="font-size:0.75rem;padding:0.25rem 0.5rem;background:#e74c3c;color:white;" onclick="cancelQueueItem(\'' + item.id + '\')">Cancel</button>';
         } else if (item.status === 'FAILED') {
             actions = '<button class="btn btn-primary" style="font-size:0.75rem;padding:0.25rem 0.5rem;" onclick="retryQueueItem(\'' + item.id + '\')">Retry</button>';
         }
@@ -747,9 +763,28 @@
         }
     }
 
-    // Clear all queue items and cancel all active runs
-    async function clearAllQueue() {
-        if (!confirm('This will clear ALL queue items and cancel ALL active benchmark runs. Are you sure?')) {
+    // Cancel an active benchmark run (session).
+    async function cancelActiveRun(sessionId) {
+        if (!confirm('Cancel this benchmark run?')) {
+            return;
+        }
+        try {
+            const response = await fetch(`/api/benchmark/${sessionId}/cancel`, {
+                method: 'POST'
+            });
+            const data = await response.json();
+            showToast(data.message || 'Run cancelled');
+            window.location.reload();
+        } catch (e) {
+            console.error('Error cancelling run:', e);
+            window.location.reload();
+        }
+    }
+
+    // Reset the app back to idle: cancel all active runs and clear the entire
+    // queue (pending, running, completed, failed, and cancelled).
+    async function resetApp() {
+        if (!confirm('This will cancel ALL pending and running benchmark runs and clear the entire queue (completed, failed, and cancelled). Are you sure?')) {
             return;
         }
         try {
@@ -757,11 +792,11 @@
                 method: 'POST'
             });
             const data = await response.json();
-            showToast(data.message || 'Cleared all queue items');
+            showToast(data.message || 'Reset complete');
             window.location.reload();
         } catch (e) {
-            console.error('Error clearing all items:', e);
-            showToast('Failed to clear all items');
+            console.error('Error resetting app:', e);
+            showToast('Failed to reset');
         }
     }
 
