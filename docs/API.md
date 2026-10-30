@@ -42,8 +42,8 @@ Every route, in router order.
 | GET | `/benchmark/{id}` | `view_benchmark` | Live view of one session, including its SSE stream |
 | GET | `/test` | `test_page` | Test/scratch page |
 | GET | `/results` | `results_page` | Results browser |
-| GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard |
-| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=`) |
+| GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score |
+| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=`). Exercism only: AoC 2015 results are neither rows nor selectable models |
 | GET | `/exercise-detail` | `exercise_detail` | Exercise detail (legacy) |
 | GET | `/results/{agent}/{dir}/{lang}/{ex}` | `result_detail_page` | One result, full detail |
 | GET | `/results/{agent}/{dir}/{lang}/{ex}/trace` | `result_detail_trace` | The agent trace for one result |
@@ -127,7 +127,15 @@ has for checking its progress — it never sees the generator or the solver.
 | GET | `/api/scored-results` | `get_scored_results` | `{"results": […], "total": N, "filters": {…}}` |
 | GET | `/api/model-scores` | `get_model_scores` | `{"scores": […], "filters": {…}}` |
 
-Both accept `language`, `agent` and `quick` filters.
+Both accept `language`, `agent` and `quick` filters. `/api/model-scores` returns models already in
+rank order — `perfect: true` (every expected exercise passed) first, then `avg_composite_score`
+descending — because ranking is tiered, `avg_composite_score` is comparable only within a tier. Speed
+and token scores are ratios to the best successful run of each exercise; `total_duration` (seconds, with
+`total_duration_formatted` for display) sums wall-clock over every attempt, failures included, unlike
+those averages. `/api/scored-results` carries the per-run `duration` string plus `duration_seconds`. Advent of Code 2015 results
+and the reference agent's baselines are excluded from both endpoints — the reference calls no model and
+is correct by construction, so scoring it would set the ratio every real model is measured against.
+See [ARCHITECTURE.md](ARCHITECTURE.md#scoring-and-ranking).
 
 ### Metrics
 

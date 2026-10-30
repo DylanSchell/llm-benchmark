@@ -136,6 +136,37 @@ pub struct IndividualResult {
     pub composite_score: f64,
 }
 
+impl IndividualResult {
+    /// Whether this result belongs to the Advent of Code 2015 family.
+    ///
+    /// AoC is category-isolated: its days are graded against `benchmark_aoc2015`
+    /// instead of an Exercism track, they arrive under their own `language`
+    /// (`aoc2015`), and they are listed on their own pages. Any view that
+    /// compares or scores models across the Exercism set has to drop them — an
+    /// AoC success counted against an Exercism denominator inflates correctness
+    /// — while categories this does not recognise are kept, so excluding a future
+    /// family is a deliberate change here rather than an accident of
+    /// [`benchmark_types::Category::parse`].
+    pub fn is_aoc2015(&self) -> bool {
+        benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Aoc2015
+    }
+
+    /// Whether this result came from the reference agent: the baseline that
+    /// copies the track's reference solution into the container and runs the
+    /// tests, without calling a model at all.
+    ///
+    /// It is a fixture rather than a competitor. It is correct by construction,
+    /// and since scoring measures each exercise against its best successful run,
+    /// leaving it in would set that reference with compile-and-test wall-clock and
+    /// zero prompt tokens, crushing every real model's speed and token score
+    /// towards zero. It belongs on the result pages as a baseline, not in a
+    /// ranking.
+    pub fn is_reference_agent(&self) -> bool {
+        self.agent.parse::<benchmark_types::agent::AgentKind>()
+            == Ok(benchmark_types::agent::AgentKind::Reference)
+    }
+}
+
 /// Statistics item for template rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatItem {
@@ -226,24 +257,14 @@ pub struct ResultService {
 impl ResultService {
     /// Create a new ResultService and start loading results in background.
     pub fn new(results_dir: PathBuf) -> Self {
-        let loaded = Arc::new(AtomicBool::new(false));
-        let result_count = Arc::new(AtomicUsize::new(0));
-
-        let service = Self {
-            results_dir: results_dir.clone(),
-            cached_results: Arc::new(RwLock::new(HashMap::new())),
-            cached_models: Arc::new(RwLock::new(Vec::new())),
-            loaded: loaded.clone(),
-            result_count: result_count.clone(),
-            last_refresh: Arc::new(std::sync::Mutex::new(0)),
-        };
+        let service = Self::empty(results_dir);
 
         // Start background loading task
         let cached_results = service.cached_results.clone();
         let cached_models = service.cached_models.clone();
         let results_dir = service.results_dir.clone();
-        let loaded_flag = loaded.clone();
-        let count_flag = result_count.clone();
+        let loaded_flag = service.loaded.clone();
+        let count_flag = service.result_count.clone();
 
         tokio::task::spawn_blocking(move || {
             info!(
@@ -271,6 +292,27 @@ impl ResultService {
         info!("ResultService initialized - results will be available shortly");
         service
     }
+
+    /// The fields of a fresh service, with no background load started.
+    ///
+    /// The server always wants `new`. This is the same service without the load
+    /// task, for callers that load a directory synchronously — tests scoring a
+    /// fixture, mostly, where the spawned task would race their own
+    /// `load_all_results` call and hold the Tokio runtime's blocking pool open at
+    /// shutdown, which hangs the process instead of failing the test.
+    pub(crate) fn empty(results_dir: PathBuf) -> Self {
+        let loaded = Arc::new(AtomicBool::new(false));
+        let result_count = Arc::new(AtomicUsize::new(0));
+
+        Self {
+            results_dir,
+            cached_results: Arc::new(RwLock::new(HashMap::new())),
+            cached_models: Arc::new(RwLock::new(Vec::new())),
+            loaded: loaded.clone(),
+            result_count,
+            last_refresh: Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
 }
 
 /// Completeness info for dashboard filtering.
@@ -297,6 +339,11 @@ pub struct ScoredResult {
     pub composite_score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
+    /// Wall-clock in seconds — the numeric twin of `duration`, so aggregation and
+    /// API consumers never have to re-parse a display string. `None` when the run
+    /// recorded no usable duration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
     pub output_tokens: u64,
     pub input_chars: u64,
     pub output_chars: u64,
@@ -309,10 +356,20 @@ pub struct ScoredResult {
 #[derive(Debug, Serialize, Clone)]
 pub struct ModelScore {
     pub name: String,
+    /// Passed every expected exercise. Ranked above every model that failed or
+    /// missed one, whatever its timings; see `scoring::get_model_scores`.
+    pub perfect: bool,
     pub avg_composite_score: f64,
     pub avg_success_rate: f64,
     pub avg_speed_score: f64,
     pub avg_token_score: f64,
+    /// Wall-clock summed over **every** attempt, failures included: the same set
+    /// of runs `total_tokens` counts, and the time the operator actually waited
+    /// out. `avg_speed_score` above it averages successful runs only, so the two
+    /// are deliberately measured over different sets.
+    pub total_duration: f64,
+    /// `total_duration` rendered by [`ResultService::format_duration`].
+    pub total_duration_formatted: String,
     pub total_tokens: u64,
     pub total_chars: u64,
     pub total_runs: u32,

@@ -128,11 +128,25 @@ fn test_scoring_renders_with_minimal_context() {
     );
     ctx.insert(
         "model_scores",
-        &json!([{
-            "name": "pi - m", "avg_composite_score": 0.8, "avg_success_rate": 1.0,
-            "avg_speed_score": 0.5, "avg_token_score": 0.5, "total_tokens": 100,
-            "total_chars": 300, "total_runs": 1
-        }]),
+        &json!([
+            {
+                "name": "pi - flawless", "perfect": true,
+                "avg_composite_score": 0.8, "avg_success_rate": 1.0,
+                "avg_speed_score": 0.5, "avg_token_score": 0.5,
+                "total_duration": 120.0, "total_duration_formatted": "2m 0s",
+                "total_tokens": 100,
+                "total_chars": 300, "total_runs": 1
+            },
+            {
+                // No `perfect` or `total_duration_formatted` keys at all: the row
+                // markup must default the tier to false and the time to a dash
+                // rather than fail the render.
+                "name": "pi - other",
+                "avg_composite_score": 0.9, "avg_success_rate": 0.5,
+                "avg_speed_score": 0.5, "avg_token_score": 0.5, "total_tokens": 100,
+                "total_chars": 300, "total_runs": 1
+            }
+        ]),
     );
     ctx.insert("total_results", &1);
     ctx.insert("filter_language", &None::<String>);
@@ -144,6 +158,25 @@ fn test_scoring_renders_with_minimal_context() {
         "Scoring template failed to render: {:?}",
         rendered.err()
     );
+
+    // The tier has to be visible, or a flawless model showing a lower composite
+    // than the model beneath it looks like a bug in the page.
+    let html = rendered.unwrap();
+    assert_eq!(
+        html.matches(r#"class="tier-badge""#).count(),
+        1,
+        "only the flawless model is badged"
+    );
+    assert_eq!(html.matches(r#"class="tier-perfect""#).count(), 1);
+    assert_eq!(html.matches(r#"class="tier-flawed""#).count(), 1);
+
+    // Total execution time rides in the speed column, and every ranked model gets
+    // one — the row with no duration in its payload falls back to a dash.
+    assert!(
+        html.contains(r#"class="sub-metric""#) && html.contains("2m 0s"),
+        "total execution time missing from the speed column:\n{html}"
+    );
+    assert_eq!(html.matches(r#"class="sub-metric""#).count(), 2);
 }
 
 #[test]

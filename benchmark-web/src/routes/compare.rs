@@ -1,7 +1,10 @@
 //! Compare routes - side-by-side comparison of two benchmark runs (models).
 //! Users select two models and see exercise execution times compared in a table.
+//!
+//! Only the Exercism/polyglot results are compared; see `comparable_results`.
 
 use super::{AppState, TemplateEngine};
+use crate::services::result_service::IndividualResult;
 use axum::extract::Query;
 use axum::routing::get;
 use axum::Extension;
@@ -69,19 +72,14 @@ pub async fn compare_page(
     Extension(templates): Extension<TemplateEngine>,
     Query(params): Query<CompareQuery>,
 ) -> impl axum::response::IntoResponse {
-    // Build full "agent - model" keys from individual results
-    let all_results = state
-        .service
-        .list_individual_results(None, None, None, None, false);
-    let mut model_keys: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for r in &all_results {
-        let key = format!("{} - {}", r.agent, r.model);
-        if seen.insert(key.clone()) {
-            model_keys.push(key);
-        }
-    }
-    model_keys.sort();
+    // Build full "agent - model" keys from individual results, ignoring the
+    // categories this page does not compare.
+    let all_results = comparable_results(
+        state
+            .service
+            .list_individual_results(None, None, None, None, false),
+    );
+    let model_keys = model_keys(&all_results);
 
     let a_key = params.a.clone().unwrap_or_default();
     let b_key = params.b.clone().unwrap_or_default();
@@ -102,22 +100,22 @@ pub async fn compare_page(
         let (b_agent, b_model) = split_model_key(&b_key);
 
         // Get all exercises for run A
-        let a_results = state.service.list_individual_results(
+        let a_results = comparable_results(state.service.list_individual_results(
             None,
             Some(&a_agent),
             Some(&a_model),
             None,
             false,
-        );
+        ));
 
         // Get all exercises for run B, index by (language, exercise)
-        let b_results = state.service.list_individual_results(
+        let b_results = comparable_results(state.service.list_individual_results(
             None,
             Some(&b_agent),
             Some(&b_model),
             None,
             false,
-        );
+        ));
         let b_map: HashMap<(String, String), &crate::services::result_service::IndividualResult> =
             b_results
                 .iter()
@@ -320,6 +318,29 @@ pub async fn compare_page(
     axum::response::Html(templates.render("compare.tera", &ctx))
 }
 
+/// Drop results that must not reach the comparison table.
+///
+/// AoC 2015 days never pair up with an Exercism exercise and have their own
+/// pages, so they would only add unmatchable rows; see
+/// [`IndividualResult::is_aoc2015`] for the rule and why it lives with the type.
+fn comparable_results(results: Vec<IndividualResult>) -> Vec<IndividualResult> {
+    results.into_iter().filter(|r| !r.is_aoc2015()).collect()
+}
+
+/// Distinct, sorted "agent - model" keys for the model pickers.
+fn model_keys(results: &[IndividualResult]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for r in results {
+        let key = format!("{} - {}", r.agent, r.model);
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+    keys
+}
+
 /// Split "agent - model" into (agent, model).
 fn split_model_key(key: &str) -> (String, String) {
     if let Some((agent, model)) = key.split_once(" - ") {
@@ -336,4 +357,91 @@ fn split_model_key(key: &str) -> (String, String) {
 /// Register compare routes.
 pub fn register(app: Router<()>) -> Router<()> {
     app.route("/compare", get(compare_page))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::result_service::ResultService;
+
+    fn write_result(dir: &std::path::Path, filename: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(filename), body).unwrap();
+    }
+
+    /// A minimal `AgentResult` JSON. `category: None` omits the key entirely,
+    /// which is what result files written before categories existed look like.
+    fn result_json(exercise: &str, language: &str, model: &str, category: Option<&str>) -> String {
+        let category = match category {
+            Some(c) => format!(", \"category\": \"{c}\""),
+            None => String::new(),
+        };
+        format!(
+            r#"{{ "exerciseName": "{exercise}", "language": "{language}",
+                 "success": true, "exitCode": 0, "output": "", "duration": 1500,
+                 "startTime": "2026-01-01T00:00:00+00:00",
+                 "endTime": "2026-01-01T00:00:02+00:00",
+                 "model": "{model}"{category} }}"#
+        )
+    }
+
+    /// AoC 2015 days must not show up as comparison rows, and a model that ran
+    /// nothing but AoC must not be offered in the model pickers.
+    #[test]
+    fn aoc_results_are_excluded_from_comparison() {
+        let dir = std::env::temp_dir().join(format!(
+            "compare-ignore-aoc-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        // Exercism result written before categories existed (no "category" key).
+        write_result(
+            &dir.join("pi-sonnet"),
+            "result_pi_rust_leap.json",
+            &result_json("leap", "rust", "sonnet", None),
+        );
+        // An AoC day for the same model, nested under the category directory.
+        write_result(
+            &dir.join("pi-sonnet").join("aoc2015"),
+            "result_pi_aoc2015_day07.json",
+            &result_json("day07", "aoc2015", "sonnet", Some("aoc2015")),
+        );
+        // A model whose only results are AoC days.
+        write_result(
+            &dir.join("pi-puzzles").join("aoc2015"),
+            "result_pi_aoc2015_day01.json",
+            &result_json("day01", "aoc2015", "puzzles", Some("aoc2015")),
+        );
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let all = service.list_individual_results(None, None, None, None, false, None);
+        assert_eq!(all.len(), 3, "fixture: both families load");
+
+        let kept = comparable_results(all);
+        let kept_rows: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|r| (r.model.as_str(), r.exercise.as_str()))
+            .collect();
+        assert_eq!(
+            kept_rows,
+            vec![("sonnet", "leap")],
+            "only the Exercism result reaches the comparison table"
+        );
+
+        assert_eq!(
+            model_keys(&kept),
+            vec!["pi - sonnet".to_string()],
+            "an AoC-only model is not selectable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

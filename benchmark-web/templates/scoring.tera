@@ -10,15 +10,27 @@
     <div class="card" style="margin-bottom: 1.5rem; background: #e8f4f8; border-left: 4px solid #3498db;">
         <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Scoring Methodology</h3>
         <p style="margin-bottom: 0.5rem; color: #555;">
-            Results are scored using a weighted composite metric that balances three dimensions:
+            <strong>Ranking is tiered, not weighted.</strong> A model that passed <strong>every</strong> expected exercise is listed
+            above every model that failed or missed one, no matter how fast the latter were. Inside a tier, the composite score decides.
         </p>
         <ul style="margin-left: 1.5rem; color: #555;">
-            <li><strong>Correctness (70%)</strong> - Percentage of exercises completed successfully</li>
-            <li><strong>Speed (20%)</strong> - How fast the agent completes exercises (faster = better)</li>
-            <li><strong>Token Efficiency (10%)</strong> - How efficiently tokens are used (fewer = better, power-law scaling)</li>
+            <li><strong>Speed</strong> - against the fastest successful run of that exercise: twice as slow scores 50%</li>
+            <li><strong>Token Efficiency</strong> - against the cheapest successful run of that exercise: twice the tokens scores 50%</li>
+            <li><strong>Correctness</strong> - share of expected exercises passed; a missing exercise counts as a failure</li>
         </ul>
+        <p style="margin-top: 0.75rem; color: #555;">
+            Composite = <strong>95% Speed + 5% Tokens</strong> for a flawless model, <strong>70% Correctness + 25% Speed + 5% Tokens</strong>
+            for every other model. Tokens are a tie-breaker on purpose: their entire range is worth less than a 5% difference in
+            wall-clock, so finishing faster always wins over spending fewer tokens.
+        </p>
         <p style="margin-top: 0.75rem; font-size: 0.875rem; color: #7f8c8d;">
-            <em>Note: Only successful runs contribute to speed and token scores. If success rate is 0%, the composite score is also 0%. Missing exercises are counted as failures in the correctness score.</em>
+            <em>Note: Composite scores are comparable within a tier only &mdash; the tier boundary is the ranking rule, so a flawless
+            model can show a lower percentage than the model ranked below it. Only successful runs contribute to speed and token
+            scores, and they are measured against the best successful run in the current view, so adding a slower model does not move
+            anyone's score. If success rate is 0%, the composite score is 0%. Advent of Code 2015 runs are scored on their own pages,
+            and the reference agent is excluded as well &mdash; it copies the reference solution without calling a model, so it is
+            correct by construction and its compile-and-test runtime would otherwise become the speed every scored model is measured
+            against. Neither appears here even when explicitly filtered for.</em>
         </p>
     </div>
 
@@ -79,7 +91,7 @@
 
     <!-- Model Rankings -->
     <div class="card" style="margin-bottom: 1.5rem;">
-        <h3 style="margin-bottom: 1rem;">Model Rankings (by Average Composite Score)</h3>
+        <h3 style="margin-bottom: 1rem;">Model Rankings (flawless models first, then composite score)</h3>
         <style>
             .rank-table { width: 100%; border-collapse: collapse; }
             .rank-table th { text-align: left; padding: 0.75rem; background: #f5f5f5; border-bottom: 2px solid #ddd; font-weight: bold; }
@@ -92,6 +104,9 @@
             .score-fill.success { background: #27ae60; }
             .score-fill.speed { background: #3498db; }
             .score-fill.tokens { background: #9b59b6; }
+            .tier-badge { display: inline-block; margin-left: 0.5rem; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.7rem; font-weight: bold; background: #d5f5e3; color: #1e8449; }
+            tr.tier-flawed { background: #fcfcfc; }
+            .sub-metric { margin-top: 0.3rem; font-size: 0.75rem; color: #7f8c8d; }
         </style>
         <table class="rank-table">
             <thead>
@@ -100,7 +115,7 @@
                     <th>Model</th>
                     <th style="width: 120px;">Composite Score</th>
                     <th style="width: 120px;">Success Rate</th>
-                    <th style="width: 120px;">Speed Score</th>
+                    <th style="width: 120px;" title="Average speed against the fastest successful run of each exercise. Below it: total wall-clock across every run, failures included.">Speed Score</th>
                     <th style="width: 120px;">Token Score</th>
                     <th style="width: 120px;">Total Tokens</th>
                     <th style="width: 120px;">Total Chars</th>
@@ -110,9 +125,12 @@
             </thead>
             <tbody>
             {% for model in model_scores %}
-                <tr>
+                <tr class="{% if model.perfect | default(value=false) %}tier-perfect{% else %}tier-flawed{% endif %}">
                     <td class="rank-position">{{ loop.index }}</td>
-                    <td style="font-weight: 500;">{{ model.name }}</td>
+                    <td style="font-weight: 500;">
+                        {{ model.name }}
+                        {% if model.perfect | default(value=false) %}<span class="tier-badge">flawless</span>{% endif %}
+                    </td>
                     <td>
                         <div style="font-weight: bold; color: #2c3e50;">
                             {{ (model.avg_composite_score * 1000 | round / 10) }}%
@@ -132,6 +150,7 @@
                         <div class="score-bar">
                             <div class="score-fill speed" style="width: {{ (model.avg_speed_score * 100) | default(value=0) }}%;"></div>
                         </div>
+                        <div class="sub-metric" title="Total execution time across all {{ model.total_runs }} run(s), failures included. The percentage above averages successful runs only.">{{ model.total_duration_formatted | default(value="-") }}</div>
                     </td>
                     <td>
                         <div>{{ (model.avg_token_score * 1000 | round / 10) }}%</div>
@@ -152,7 +171,7 @@
             {% endfor %}
             {% if model_scores | length == 0 %}
                 <tr>
-                    <td colspan="8" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                    <td colspan="10" style="text-align: center; color: #7f8c8d; padding: 2rem;">
                         No scoring data available. Try adjusting your filters or run some benchmarks first.
                     </td>
                 </tr>
@@ -249,7 +268,7 @@
             {% endfor %}
             {% if results | length == 0 %}
                 <tr>
-                    <td colspan="11" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                    <td colspan="13" style="text-align: center; color: #7f8c8d; padding: 2rem;">
                         No results found. Try adjusting your filters or run some benchmarks first.
                     </td>
                 </tr>

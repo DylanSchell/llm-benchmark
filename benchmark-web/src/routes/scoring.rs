@@ -34,6 +34,8 @@ pub struct ScoredResultView {
     pub composite_score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
     pub output_tokens: u64,
     pub input_chars: u64,
     pub output_chars: u64,
@@ -51,10 +53,16 @@ pub struct ModelScoresResponse {
 #[derive(Debug, Serialize)]
 pub struct ModelScoreView {
     pub name: String,
+    /// Passed every expected exercise, which ranks it above every model that did
+    /// not. `avg_composite_score` is compared within a tier only.
+    pub perfect: bool,
     pub avg_composite_score: f64,
     pub avg_success_rate: f64,
     pub avg_speed_score: f64,
     pub avg_token_score: f64,
+    /// Wall-clock across every attempt, failures included.
+    pub total_duration: f64,
+    pub total_duration_formatted: String,
     pub total_tokens: u64,
     pub total_chars: u64,
     pub total_runs: u32,
@@ -89,24 +97,19 @@ pub async fn scoring_dashboard(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    // In rank order already: perfect tier first, then composite. Sorting by
+    // composite alone here would put a fast model that failed exercises above a
+    // flawless one, which is the guarantee the tier exists to keep.
     let model_scores = state.service.get_model_scores(
         params.language.as_deref(),
         params.agent.as_deref(),
         params.quick.unwrap_or(false),
     );
 
-    // Sort models by composite score
-    let mut sorted_models = model_scores.clone();
-    sorted_models.sort_by(|a, b| {
-        b.avg_composite_score
-            .partial_cmp(&a.avg_composite_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
     let mut ctx = tera::Context::new();
     ctx.insert("title", &"Scoring Dashboard");
     ctx.insert("results", &sorted_results);
-    ctx.insert("model_scores", &sorted_models);
+    ctx.insert("model_scores", &model_scores);
     ctx.insert("total_results", &sorted_results.len());
     ctx.insert("filter_language", &params.language);
     ctx.insert("filter_agent", &params.agent);
@@ -152,6 +155,7 @@ pub async fn get_scored_results(
                 token_score: r.token_score,
                 composite_score: r.composite_score,
                 duration: r.duration,
+                duration_seconds: r.duration_seconds,
                 output_tokens: r.output_tokens,
                 input_chars: r.input_chars,
                 output_chars: r.output_chars,
@@ -173,29 +177,25 @@ pub async fn get_model_scores(
     Extension(state): Extension<AppState>,
     Query(params): Query<ScoreFilterQuery>,
 ) -> Json<ModelScoresResponse> {
+    // In rank order already; see `scoring_dashboard`.
     let scores = state.service.get_model_scores(
         params.language.as_deref(),
         params.agent.as_deref(),
         params.quick.unwrap_or(false),
     );
 
-    // Sort by composite score descending
-    let mut sorted = scores.clone();
-    sorted.sort_by(|a, b| {
-        b.avg_composite_score
-            .partial_cmp(&a.avg_composite_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
     Json(ModelScoresResponse {
-        scores: sorted
+        scores: scores
             .into_iter()
             .map(|s| ModelScoreView {
                 name: s.name,
+                perfect: s.perfect,
                 avg_composite_score: s.avg_composite_score,
                 avg_success_rate: s.avg_success_rate,
                 avg_speed_score: s.avg_speed_score,
                 avg_token_score: s.avg_token_score,
+                total_duration: s.total_duration,
+                total_duration_formatted: s.total_duration_formatted,
                 total_tokens: s.total_tokens,
                 total_chars: s.total_chars,
                 total_runs: s.total_runs,
