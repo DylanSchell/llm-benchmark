@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Maven mirror settings for the llm-benchmark dependency proxy.
+
+  Mounted read-only at /home/runner/.m2/settings.xml, which Maven reads automatically, so no
+  exercise command and nothing the agent runs has to know this file exists.
+
+  WHY A MIRROR RATHER THAN A PROXY
+  Maven's `-Dhttp.proxyHost` route only tunnels to the repository, so the repository URL stays
+  https and the JVM still has to trust the endpoint. A mirror rewrites the URL itself, so the
+  container talks plain HTTP and nginx does the TLS. That is what keeps this HTTPS-free.
+
+  ON THE MAVEN "BLOCKED MIRROR" TRAP
+  Maven 3.8.1+ (this image ships 3.8.7) ships a `maven-default-http-blocker` mirror in
+  /usr/share/maven/conf/settings.xml that refuses plain-HTTP repositories. It matches on the
+  *declared* repository's URL, and `central` is declared as https, so this mirror is applied
+  first and the blocker never matches. If a build ever does report "Blocked mirror for
+  repositories", it means a POM declared its own http repository: the id below deliberately does
+  NOT reuse `maven-default-http-blocker`, so that case stays visible instead of being papered
+  over. See dependency-proxy/README.md for the fix if it bites.
+
+  MIRRORING `central` ONLY, NOT `*`
+  A pom that declares its own repository keeps its own URL. Blindly mirroring `*` would send
+  those coordinates to Central, where they 404, and the failure would look like a missing
+  artifact rather than a missing mirror path.
+
+  THE URL COMES FROM THE ENVIRONMENT
+  `${env.LLMB_DEP_MIRROR_URL}` is the mirror's Central URL including its path and with no
+  trailing slash, for example http://192.168.1.50:8088/maven2 — the same value the Gradle init
+  script in ../gradle/init.d reads, so one environment variable moves both tools.
+
+  This file is only meant to be mounted when the mirror is switched on. Maven has no way to
+  activate a `<mirror>` conditionally, so with the variable unset the URL interpolates to a
+  literal `${env...}` and Maven fails on a malformed URL rather than quietly reaching the open
+  internet mid-run and reporting numbers that mean something else.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0
+                              https://maven.apache.org/xsd/settings-1.0.0.xsd">
+
+  <mirrors>
+    <mirror>
+      <id>llmb-dependency-proxy</id>
+      <name>llm-benchmark caching dependency mirror</name>
+      <mirrorOf>central</mirrorOf>
+      <url>${env.LLMB_DEP_MIRROR_URL}</url>
+    </mirror>
+  </mirrors>
+
+</settings>

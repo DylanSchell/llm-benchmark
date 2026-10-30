@@ -2,6 +2,7 @@ use super::watchdog::CommandWatchdog;
 use anyhow::{anyhow, Context};
 use benchmark_types::cancellation::CancellationToken;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
@@ -18,6 +19,226 @@ pub struct DockerConfig {
     pub work_dir: String,
     pub environment: HashMap<String, String>,
     pub per_command_timeout: u32,
+    /// `Some` only when `docker.dependency_mirror` is enabled *and* carries a URL. Everything
+    /// that consults it treats `None` as "start containers exactly as before".
+    pub dependency_mirror: Option<DependencyMirror>,
+}
+
+/// How long the mirror gets to answer before a run is refused. Deliberately short: the mirror is
+/// a container on a LAN or on this same host, so anything slower than this is not coming back,
+/// and paying it per client construction would stall the suite for nothing.
+const MIRROR_PROBE_TIMEOUT_SECS: u64 = 3;
+
+/// The container-side wiring for `docker.dependency_mirror`.
+///
+/// Three arguments on every `docker run`, and nothing else: one variable and two mounts. Both
+/// mounts land where Maven and Gradle already look, which is what makes the mirror invisible to
+/// the exercise builds and to the agent — no build file, command, or prompt mentions it.
+#[derive(Debug, Clone)]
+pub struct DependencyMirror {
+    /// Value handed over as [`Self::ENV_VAR`]: the mirror's Central URL including its path, spelled
+    /// as a *container* reaches it.
+    url: String,
+    /// Host directory holding `gradle/init.d/` and `maven/settings.xml`.
+    assets_dir: PathBuf,
+    /// Liveness endpoint as *this process* reaches it. See [`Self::probe_url`].
+    probe_url: String,
+}
+
+impl DependencyMirror {
+    /// The variable both client configs resolve at build time.
+    ///
+    /// This name is a contract with files outside the Rust tree —
+    /// `dependency-proxy/gradle/init.d/dependency-mirror.gradle` and
+    /// `dependency-proxy/maven/settings.xml` each read it and no-op when it is absent. Renaming it
+    /// here would un-mirror every run *silently*, because the mounts would still succeed. Changing
+    /// it means changing all three, and `dependency-proxy/smoke-test.sh` is what proves it held.
+    pub const ENV_VAR: &'static str = "LLMB_DEP_MIRROR_URL";
+
+    fn from_config(cfg: &benchmark_types::config::DependencyMirrorConfig) -> Option<Self> {
+        if !cfg.is_active() {
+            // `Config::validate` rejects this, but the web server loads config through
+            // `load_or_default`, which does not validate — so without this word an
+            // `enabled: true` with a blank url would mean "mirror off" and nothing else,
+            // and the suite would quietly go back to hammering Central.
+            if cfg.enabled {
+                warn!(
+                    "docker.dependency_mirror is enabled but its url is empty; \
+                     dependency fetching is NOT mirrored"
+                );
+            }
+            return None;
+        }
+        let assets_dir = Self::resolve_assets_dir(cfg.assets_dir.as_deref());
+        let url = cfg.url.trim().trim_end_matches('/').to_string();
+        let probe_url = cfg
+            .probe_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| Self::derive_probe_url(&url))
+            .unwrap_or(url.clone());
+
+        Some(Self {
+            url,
+            assets_dir,
+            probe_url,
+        })
+    }
+
+    /// Turn the configured asset directory into an absolute path, which a bind mount requires.
+    ///
+    /// `docker run -v` reads a source that is not absolute as a *named volume* and rejects the
+    /// path outright, so a relative `assets_dir` would fail every container start with
+    /// "includes invalid characters for a local volume name". A relative value is resolved against
+    /// the process working directory, which is the repo root for `cargo run` from the checkout.
+    ///
+    /// Canonicalizing what exists also matters on macOS: `/tmp` is a symlink, and the Docker daemon
+    /// wants the real path.
+    fn resolve_assets_dir(configured: Option<&std::path::Path>) -> PathBuf {
+        let candidate = match configured {
+            Some(path) if path != std::path::Path::new("") => path.to_path_buf(),
+            _ => PathBuf::from("dependency-proxy"),
+        };
+        let absolute = if candidate.is_absolute() {
+            candidate
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&candidate))
+                .unwrap_or(candidate)
+        };
+        // Leave a path that does not exist alone: `preflight` names it, and canonicalizing here
+        // would fail with a worse message than "no init script directory at <path>".
+        absolute.canonicalize().unwrap_or(absolute)
+    }
+
+    /// The healthz endpoint the *harness* should probe for a container-facing `url`.
+    ///
+    /// `url` is spelled the way a container reaches the mirror, and `host.docker.internal` is a
+    /// name Docker injects into *containers* — it does not resolve on the host, and this probe runs
+    /// in the harness process on the host. Probing it verbatim fails with a connection error while
+    /// the mirror is perfectly healthy, which is a false negative that would refuse every run.
+    ///
+    /// So the container-only aliases are swapped for loopback: `host.docker.internal` exists precisely
+    /// because the container and the harness share this machine's network stack, so whatever port is
+    /// published for containers is published on this machine's loopback too. A URL naming a real
+    /// host — a LAN address, a NAS — is probed as written.
+    fn derive_probe_url(url: &str) -> Option<String> {
+        let mut parsed = reqwest::Url::parse(url).ok()?;
+        if !parsed.origin().is_tuple() {
+            return None;
+        }
+        {
+            let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+            // `localhost` already resolves on the host; only the Docker-injected names need help.
+            if host == "host.docker.internal" || host == "gateway.docker.internal" {
+                parsed.set_host(Some("127.0.0.1")).ok()?;
+            }
+        }
+        // Drop the repository path: /healthz sits at the origin.
+        let origin = parsed.origin();
+        Some(format!("{}/healthz", origin.unicode_serialization()))
+    }
+
+    /// Directory of Gradle init scripts. Gradle loads every `*.gradle` found here.
+    pub fn gradle_init_dir(&self) -> PathBuf {
+        self.assets_dir.join("gradle").join("init.d")
+    }
+
+    /// Mounted at `~/.m2`: Maven reads `settings.xml` from here, and gets to keep its local
+    /// repository on the host instead of re-downloading into a container that is about to die.
+    pub fn maven_dir(&self) -> PathBuf {
+        self.assets_dir.join("maven")
+    }
+
+    fn init_d_mount(&self) -> String {
+        format!(
+            "{}:/home/runner/.gradle/init.d:ro",
+            self.gradle_init_dir().display()
+        )
+    }
+
+    fn m2_mount(&self) -> String {
+        format!("{}:/home/runner/.m2", self.maven_dir().display())
+    }
+
+    /// Whether `url` is spelled with a container-only hostname, for the failure message.
+    fn uses_container_only_host(&self) -> bool {
+        reqwest::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| h == "host.docker.internal" || h == "gateway.docker.internal")
+    }
+
+    /// Check the mirror is configured on disk and reachable, before any container is started.
+    ///
+    /// Runs once per client, at the first command. Failing here costs a startup message; failing
+    /// later costs however long an agent spends rediscovering that every dependency download in
+    /// the suite is broken, in a run whose results then look like the agent's fault.
+    async fn preflight(&self) -> Result<(), String> {
+        if !self.gradle_init_dir().is_dir() {
+            return Err(format!(
+                "no Gradle init script directory at {}; run the mirror setup or set \
+                 docker.dependency_mirror.assets_dir",
+                self.gradle_init_dir().display()
+            ));
+        }
+        if !self.maven_dir().join("settings.xml").is_file() {
+            return Err(format!(
+                "no {} ; the Maven mirror settings file is required even for Java/Gradle runs, \
+                 since an agent is free to reach for mvn",
+                self.maven_dir().join("settings.xml").display()
+            ));
+        }
+
+        if reqwest::Url::parse(&self.probe_url).is_err() {
+            return Err(format!(
+                "docker.dependency_mirror.url {:?} is not an absolute http(s) URL",
+                self.url
+            ));
+        }
+
+        let probe = tokio::time::timeout(
+            Duration::from_secs(MIRROR_PROBE_TIMEOUT_SECS),
+            reqwest::Client::new().get(&self.probe_url).send(),
+        )
+        .await;
+
+        // Name both URLs when they differ, or a failure reads as "the mirror is down" when the
+        // harness merely has no route to it — the one case the operator cannot fix with `run.sh`.
+        let context = if self.uses_container_only_host() && self.probe_url != self.url {
+            format!(
+                " (probed {} from the harness, derived from the container-facing {}; \
+                 docker.dependency_mirror.probe_url overrides this)",
+                self.probe_url, self.url
+            )
+        } else {
+            String::new()
+        };
+
+        match probe {
+            Ok(Ok(response)) if response.status().is_success() => {
+                info!("Dependency mirror active: {}", self.url);
+                Ok(())
+            }
+            Ok(Ok(response)) => Err(format!(
+                "{} answered {}{}",
+                self.probe_url,
+                response.status(),
+                context
+            )),
+            Ok(Err(e)) => Err(format!(
+                "{} is unreachable ({e}){}; start it with dependency-proxy/run.sh up, or set \
+                 docker.dependency_mirror.enabled: false",
+                self.probe_url, context
+            )),
+            Err(_) => Err(format!(
+                "{} did not answer within {}s{}",
+                self.probe_url, MIRROR_PROBE_TIMEOUT_SECS, context
+            )),
+        }
+    }
 }
 
 impl From<&benchmark_types::config::DockerConfig> for DockerConfig {
@@ -33,6 +254,7 @@ impl From<&benchmark_types::config::DockerConfig> for DockerConfig {
             // can still reach a model server on the host.
             environment: cfg.environment_with_defaults(),
             per_command_timeout: cfg.per_command_timeout,
+            dependency_mirror: DependencyMirror::from_config(&cfg.dependency_mirror),
         }
     }
 }
@@ -114,11 +336,37 @@ impl ProcessResult {
 #[derive(Clone)]
 pub struct DockerClient {
     config: DockerConfig,
+    /// Result of the dependency-mirror preflight, computed on first use so a suite of N exercises
+    /// costs one probe, not N. `Err` is cached too: a mirror that is down stays down, and every
+    /// exercise failing to start is worse than the one message. Cloning a client shares nothing —
+    /// each construction probes once, which is the granularity runs actually happen at.
+    mirror_probe: tokio::sync::OnceCell<Result<(), String>>,
 }
 
 impl DockerClient {
     pub fn new(config: DockerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            mirror_probe: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Refuse to start a container when the configured dependency mirror is not usable.
+    ///
+    /// A no-op unless `docker.dependency_mirror` is active, so an unmirrored run never builds an
+    /// HTTP client and never waits.
+    async fn ensure_dependency_mirror(&self) -> Result<(), anyhow::Error> {
+        let Some(mirror) = self.config.dependency_mirror.as_ref() else {
+            return Ok(());
+        };
+        let outcome = self
+            .mirror_probe
+            .get_or_init(|| async { mirror.preflight().await })
+            .await;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(why) => Err(anyhow!("dependency mirror is not usable: {why}")),
+        }
     }
 
     /// Updates the model environment variables in the Docker config.
@@ -346,6 +594,17 @@ impl DockerClient {
             let _ = std::fs::create_dir_all(&pi_dir);
         }
 
+        // Same reason as the two above, and checked before anything is acquired: a bind-mounted
+        // directory that does not exist yet is created by the daemon as root, and Maven writes its
+        // local repository here.
+        if let Some(mirror) = self.config.dependency_mirror.as_ref() {
+            let _ = std::fs::create_dir_all(mirror.maven_dir());
+        }
+
+        // Before the image pull and before the run clock: a mirror that is configured but down
+        // should cost a startup message, not an exercise.
+        self.ensure_dependency_mirror().await?;
+
         // Acquire the image before the timed run starts: a pull inside `docker run`
         // would be charged against the run's own timeout.
         self.ensure_image_present(image).await?;
@@ -373,6 +632,7 @@ impl DockerClient {
             environment: &merged_env,
             host_dir: &host_dir,
             enable_pi_volume,
+            mirror: self.config.dependency_mirror.as_ref(),
             command: &exec_args,
         });
 
@@ -385,6 +645,7 @@ impl DockerClient {
             environment: &merged_env,
             host_dir: &host_dir,
             enable_pi_volume,
+            mirror: self.config.dependency_mirror.as_ref(),
             command,
         });
 
@@ -493,6 +754,9 @@ struct DockerRunArgs<'a> {
     environment: &'a HashMap<String, String>,
     host_dir: &'a str,
     enable_pi_volume: bool,
+    /// `Some` adds the mirror's variable and its two mounts. Kept as one option rather than three
+    /// loose parameters so the trio cannot be half-applied.
+    mirror: Option<&'a DependencyMirror>,
     command: &'a [&'a str],
 }
 
@@ -506,6 +770,7 @@ fn build_docker_run_command(args: &DockerRunArgs<'_>) -> Vec<String> {
         environment,
         host_dir,
         enable_pi_volume,
+        mirror,
         command,
     } = *args;
     let mut full_command = Vec::with_capacity(32);
@@ -535,6 +800,29 @@ fn build_docker_run_command(args: &DockerRunArgs<'_>) -> Vec<String> {
     if enable_pi_volume {
         full_command.push("-v".to_string());
         full_command.push(format!("{}/.pi:/home/runner/.pi", host_dir));
+    }
+
+    if let Some(mirror) = mirror {
+        // Emitted after the configured environment on purpose. If a user also set this variable
+        // under `docker.environment`, `docker run` keeps the last `-e` it sees, so the mirror
+        // block — the thing that actually mounts the files which read it — wins over a stale copy
+        // in the environment list rather than being quietly overridden by it.
+        full_command.push("-e".to_string());
+        full_command.push(format!("{}={}", DependencyMirror::ENV_VAR, mirror.url));
+
+        full_command.push("-v".to_string());
+        full_command.push(mirror.init_d_mount());
+        full_command.push("-v".to_string());
+        full_command.push(mirror.m2_mount());
+
+        // `host.docker.internal` resolves on Docker Desktop but not on a Linux engine, where it
+        // has to be asked for. Without this the mirror is configured, mounted, and healthy at
+        // probe time, yet unreachable from the one place that uses it — the failure mode this
+        // feature would hit on a NAS. Only added when the URL actually names that host.
+        if mirror.url.contains("://host.docker.internal") {
+            full_command.push("--add-host".to_string());
+            full_command.push("host.docker.internal:host-gateway".to_string());
+        }
     }
 
     full_command.push(image.to_string());
@@ -977,6 +1265,7 @@ mod tests {
             environment: &config.environment,
             host_dir: "/tmp/host",
             enable_pi_volume: false,
+            mirror: None,
             command: &["cargo", "test"],
         });
 
@@ -1161,5 +1450,423 @@ mod tests {
         assert_eq!(lines.len(), 20, "all 20 lines must be collected");
         assert_eq!(lines[0], "line0");
         assert_eq!(lines[19], "line19");
+    }
+
+    // --------------------------------------------------------------------- dependency mirror
+
+    /// The client-side shape of `docker.dependency_mirror`, built the way `From` builds it so the
+    /// tests exercise the same activation rules as a real run.
+    fn mirror_for(url: &str, enabled: bool) -> DependencyMirror {
+        let cfg = benchmark_types::config::DependencyMirrorConfig {
+            enabled,
+            url: url.to_string(),
+            assets_dir: Some(PathBuf::from("/opt/dep-proxy")),
+            ..Default::default()
+        };
+        mirror_built_from(&cfg)
+    }
+
+    /// `..Default::default()` everywhere a config literal is built in these tests, so a future
+    /// field on `DependencyMirrorConfig` cannot silently be left unset in one of them.
+    fn mirror_built_from(
+        cfg: &benchmark_types::config::DependencyMirrorConfig,
+    ) -> DependencyMirror {
+        DependencyMirror::from_config(cfg).expect("an enabled mirror with a url is active")
+    }
+
+    fn run_args_with(mirror: Option<&DependencyMirror>) -> Vec<String> {
+        let config = DockerConfig::from(&benchmark_types::config::DockerConfig::default());
+        build_docker_run_command(&DockerRunArgs {
+            container_id: "bench-abc123",
+            image: &config.image,
+            work: &config.work_dir,
+            memory: &config.memory,
+            environment: &config.environment,
+            host_dir: "/tmp/host",
+            enable_pi_volume: false,
+            mirror,
+            command: &["./gradlew", "test"],
+        })
+    }
+
+    fn values_after(args: &[String], flag: &str) -> Vec<String> {
+        args.windows(2)
+            .filter(|p| p[0] == flag)
+            .map(|p| p[1].clone())
+            .collect()
+    }
+
+    /// An active mirror reaches a container as one variable and two mounts, and nothing more.
+    #[test]
+    fn an_active_dependency_mirror_adds_its_variable_and_both_mounts() {
+        let mirror = mirror_for("http://192.168.1.50:8088/maven2", true);
+        let args = run_args_with(Some(&mirror));
+
+        assert!(
+            values_after(&args, "-e")
+                .iter()
+                .any(|e| e == "LLMB_DEP_MIRROR_URL=http://192.168.1.50:8088/maven2"),
+            "the mirror must be announced to the container, got: {args:?}"
+        );
+
+        let mounts = values_after(&args, "-v");
+        assert!(
+            mounts.contains(&"/opt/dep-proxy/gradle/init.d:/home/runner/.gradle/init.d:ro".into()),
+            "Gradle must find the init script: {mounts:?}"
+        );
+        assert!(
+            mounts.contains(&"/opt/dep-proxy/maven:/home/runner/.m2".to_string()),
+            "Maven must find settings.xml: {mounts:?}"
+        );
+    }
+
+    /// `docker run -v` treats a non-absolute source as a named volume and rejects the path, so
+    /// every mount this feature emits has to be absolute — including the default, which is written
+    /// relative to the repo.
+    #[test]
+    fn the_asset_mounts_are_always_absolute() {
+        // The default, and a relative override, are both resolved against the working directory.
+        for configured in [None, Some("dependency-proxy"), Some("./dependency-proxy")] {
+            let mirror = mirror_built_from(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                url: "http://127.0.0.1:8088/maven2".to_string(),
+                assets_dir: configured.map(PathBuf::from),
+                ..Default::default()
+            });
+            let joined = format!("{} {}", mirror.init_d_mount(), mirror.m2_mount());
+            assert!(
+                mirror.init_d_mount().starts_with('/') && mirror.m2_mount().starts_with('/'),
+                "the daemon would read {joined} as a volume name, not a host directory"
+            );
+            assert!(
+                mirror
+                    .init_d_mount()
+                    .contains("dependency-proxy/gradle/init.d"),
+                "resolved from the working directory, got: {}",
+                mirror.init_d_mount()
+            );
+        }
+
+        // An absolute override is passed through, not re-rooted.
+        let absolute = mirror_built_from(&benchmark_types::config::DependencyMirrorConfig {
+            enabled: true,
+            url: "http://127.0.0.1:8088/maven2".to_string(),
+            assets_dir: Some(PathBuf::from("/opt/dep-proxy")),
+            ..Default::default()
+        });
+        assert!(
+            absolute
+                .init_d_mount()
+                .starts_with("/opt/dep-proxy/gradle/init.d"),
+            "got: {}",
+            absolute.init_d_mount()
+        );
+    }
+
+    /// Read-only where the tools only read, writable where Maven writes. Mounting `~/.m2` read-
+    /// only would fail a build in a way that looks like a Maven bug rather than a mount bug.
+    #[test]
+    fn the_init_scripts_are_read_only_and_the_maven_repo_is_not() {
+        let mirror = mirror_for("http://192.168.1.50:8088/maven2", true);
+        let mounts = values_after(&run_args_with(Some(&mirror)), "-v");
+
+        assert!(mounts
+            .iter()
+            .any(|m| m.ends_with("/home/runner/.gradle/init.d:ro")));
+        assert!(
+            mounts.iter().any(|m| m.ends_with(":/home/runner/.m2")),
+            "~/.m2 must stay writable: Maven keeps its local repository there: {mounts:?}"
+        );
+        assert!(!mounts.iter().any(|m| m.ends_with("/home/runner/.m2:ro")));
+    }
+
+    /// With no mirror configured the command must be exactly what it was before this feature
+    /// existed: a mirrored run has to be a decision in config, never a surprise.
+    #[test]
+    fn an_inactive_dependency_mirror_changes_nothing_about_the_container() {
+        let joined = run_args_with(None).join(" ");
+
+        assert!(!joined.contains("LLMB_DEP_MIRROR_URL"), "{joined}");
+        assert!(!joined.contains("/home/runner/.m2"), "{joined}");
+        assert!(!joined.contains("/.gradle/init.d"), "{joined}");
+        assert!(!joined.contains("--add-host"), "{joined}");
+    }
+
+    /// `host.docker.internal` is built in on Docker Desktop and absent on a Linux engine, where it
+    /// only resolves if asked for. Pointing at a LAN address must not add the flag.
+    #[test]
+    fn only_a_host_docker_internal_url_asks_for_the_gateway_host_entry() {
+        let via_host = mirror_for("http://host.docker.internal:8088/maven2", true);
+        let args = run_args_with(Some(&via_host));
+        assert!(
+            values_after(&args, "--add-host")
+                .contains(&"host.docker.internal:host-gateway".to_string()),
+            "a Linux engine cannot resolve host.docker.internal without this: {args:?}"
+        );
+
+        let via_lan = mirror_for("http://192.168.1.50:8088/maven2", true);
+        assert!(
+            !run_args_with(Some(&via_lan)).contains(&"--add-host".to_string()),
+            "an explicit address needs no host entry"
+        );
+    }
+
+    #[test]
+    fn an_enabled_mirror_without_a_url_never_becomes_a_mount() {
+        let no_url = benchmark_types::config::DependencyMirrorConfig {
+            enabled: true,
+            url: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            DependencyMirror::from_config(&no_url).is_none(),
+            "a url-less block is off for container construction, exactly as Config::validate says"
+        );
+
+        let disabled = benchmark_types::config::DependencyMirrorConfig {
+            enabled: false,
+            url: "http://host.docker.internal:8088/maven2".to_string(),
+            ..Default::default()
+        };
+        assert!(DependencyMirror::from_config(&disabled).is_none());
+    }
+
+    /// The value handed to the tools is a repository URL while the liveness endpoint sits at the
+    /// origin, so config can say `/maven2` and still be probed.
+    #[test]
+    fn the_liveness_probe_drops_the_repository_path() {
+        assert_eq!(
+            mirror_for("http://192.168.1.50:8088/maven2", true).probe_url,
+            "http://192.168.1.50:8088/healthz"
+        );
+        assert_eq!(
+            mirror_for("http://192.168.1.50:8088/maven2/", true).url,
+            "http://192.168.1.50:8088/maven2",
+            "a trailing slash in config would otherwise reach the tools as `maven2//org/...`"
+        );
+    }
+
+    /// The bug this pins: `host.docker.internal` is injected into *containers* and does not resolve
+    /// on the host, but the probe runs in the harness process on the host. Probing it verbatim
+    /// refused every run while the mirror sat there healthy and reachable.
+    #[test]
+    fn a_container_only_hostname_is_probed_over_loopback() {
+        for container_host in ["host.docker.internal", "gateway.docker.internal"] {
+            let mirror = mirror_for(&format!("http://{container_host}:8088/maven2"), true);
+            assert_eq!(
+                mirror.probe_url, "http://127.0.0.1:8088/healthz",
+                "a port a container reaches on this machine is published on this machine's loopback too"
+            );
+            assert!(
+                mirror.uses_container_only_host(),
+                "{container_host} must read as container-only, so a failure can explain the swap"
+            );
+            // What the tools are told must stay the container-facing name.
+            assert_eq!(mirror.url, format!("http://{container_host}:8088/maven2"));
+        }
+    }
+
+    /// Only the Docker-injected names get rewritten. Rewriting a real host would send the probe to
+    /// somewhere else entirely, and `localhost` already resolves from here.
+    #[test]
+    fn a_real_host_is_probed_where_it_lives() {
+        for url in [
+            "http://192.168.1.50:8088/maven2",
+            "http://nas.internal:8088/maven2",
+            "http://localhost:8088/maven2",
+        ] {
+            let mirror = mirror_for(url, true);
+            assert_eq!(
+                mirror.probe_url,
+                format!("{}/healthz", url.trim_end_matches("/maven2")),
+                "{url} names a host the harness can resolve"
+            );
+            assert!(!mirror.uses_container_only_host());
+        }
+    }
+
+    #[test]
+    fn an_explicit_probe_url_wins_and_a_blank_one_does_not() {
+        let explicit = mirror_built_from(&benchmark_types::config::DependencyMirrorConfig {
+            enabled: true,
+            url: "http://host.docker.internal:8088/maven2".to_string(),
+            probe_url: Some("http://10.0.0.5:9999/healthz".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(explicit.probe_url, "http://10.0.0.5:9999/healthz");
+        assert_eq!(
+            explicit.url, "http://host.docker.internal:8088/maven2",
+            "the override moves the probe, never what the container is told"
+        );
+
+        let blank = mirror_built_from(&benchmark_types::config::DependencyMirrorConfig {
+            enabled: true,
+            url: "http://host.docker.internal:8088/maven2".to_string(),
+            probe_url: Some("   ".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            blank.probe_url, "http://127.0.0.1:8088/healthz",
+            "an empty override must not become 'probe the empty string'"
+        );
+    }
+
+    /// The variable name is a contract with two files outside this crate. If it drifts, the mounts
+    /// still succeed and every build silently resolves from the open internet again.
+    #[test]
+    fn the_mirror_environment_variable_name_matches_the_client_configs() {
+        let proxy_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dependency-proxy");
+        let gradle_init = proxy_dir.join("gradle/init.d/dependency-mirror.gradle");
+        let maven_settings = proxy_dir.join("maven/settings.xml");
+
+        for path in [&gradle_init, &maven_settings] {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                panic!(
+                    "{} must exist; dependency-proxy/ is part of this feature: {e}",
+                    path.display()
+                )
+            });
+            assert!(
+                text.contains(DependencyMirror::ENV_VAR),
+                "{} does not read {}, so it would no-op in a mirrored run",
+                path.display(),
+                DependencyMirror::ENV_VAR
+            );
+        }
+    }
+
+    /// What the preflight refuses without touching the network: the client configs have to exist,
+    /// or the container mounts a directory the mirror setup never created.
+    #[tokio::test]
+    async fn preflight_refuses_a_mirror_whose_configs_are_missing() {
+        let missing =
+            DependencyMirror::from_config(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                url: "http://127.0.0.1:1/maven2".to_string(),
+                assets_dir: Some(PathBuf::from("/nonexistent/dep-proxy")),
+                ..Default::default()
+            })
+            .expect("active");
+
+        let why = missing
+            .preflight()
+            .await
+            .expect_err("a mirror with no init script directory must not pass preflight");
+        assert!(
+            why.contains("init script directory"),
+            "the message must name what is missing, got: {why}"
+        );
+    }
+
+    /// An unreachable mirror fails with both remedies named, because the alternative is an agent
+    /// spending a whole run fighting a dead repository.
+    /// A complete `dependency-proxy` layout on disk, so a preflight test fails on the thing it is
+    /// testing rather than on missing asset files.
+    fn mirror_assets() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("gradle").join("init.d")).unwrap();
+        std::fs::create_dir_all(dir.path().join("maven")).unwrap();
+        std::fs::write(dir.path().join("maven").join("settings.xml"), "<settings/>").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_an_unreachable_mirror() {
+        let dir = mirror_assets();
+        let mirror =
+            DependencyMirror::from_config(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                // Nothing listens on port 1, so this fails fast rather than hanging the suite.
+                url: "http://127.0.0.1:1/maven2".to_string(),
+                assets_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("active");
+
+        let why = mirror
+            .preflight()
+            .await
+            .expect_err("nothing is listening on port 1");
+        assert!(
+            why.contains("run.sh up") || why.contains("enabled: false"),
+            "the message must say what to do about it, got: {why}"
+        );
+    }
+
+    /// When the substituted probe fails the message has to name the host it actually tried and say
+    /// the configured URL was the container-facing one. Without that it reads as "the mirror is
+    /// down" next to a `run.sh status` that says healthy — the exact loop this bug put the user in.
+    #[tokio::test]
+    async fn a_failed_container_host_probe_explains_the_substitution() {
+        let dir = mirror_assets();
+        let mirror =
+            DependencyMirror::from_config(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                // Port 1: unreachable however the host is spelled, and it fails fast.
+                url: "http://host.docker.internal:1/maven2".to_string(),
+                assets_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("active");
+
+        let why = mirror.preflight().await.expect_err("nothing on port 1");
+        assert!(
+            why.contains("http://127.0.0.1:1/healthz") && why.contains("host.docker.internal"),
+            "must name both the probe target and the configured url, got: {why}"
+        );
+        assert!(
+            why.contains("probe_url"),
+            "must name the escape hatch, got: {why}"
+        );
+    }
+
+    /// The regression this whole block exists for, against the live setup: the repo's real
+    /// `dependency-proxy` assets and the container-facing URL from `config.example.yaml`, probed the
+    /// way the harness probes it. It failed with "unreachable" while `run.sh status` reported the
+    /// mirror healthy, because the probe used a container-only hostname from the host.
+    ///
+    /// `#[ignore]`d so CI does not need a running mirror; verify locally with:
+    ///     bash dependency-proxy/run.sh up
+    ///     cargo test -p benchmark-core --lib -- --ignored dependency_mirror_preflight
+    #[tokio::test]
+    #[ignore = "requires the dependency mirror running: bash dependency-proxy/run.sh up"]
+    async fn dependency_mirror_preflight_passes_against_a_live_mirror() {
+        let mirror =
+            DependencyMirror::from_config(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                url: "http://host.docker.internal:8088/maven2".to_string(),
+                assets_dir: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dependency-proxy"),
+                ),
+                ..Default::default()
+            })
+            .expect("active");
+
+        mirror
+            .preflight()
+            .await
+            .expect("mirror is up (run.sh up) and the probe should reach it over loopback");
+    }
+
+    /// A value with no scheme is a config error, not a dead mirror; they need different fixes and
+    /// must not share an error message.
+    #[tokio::test]
+    async fn preflight_calls_out_a_malformed_url() {
+        let dir = mirror_assets();
+        let mirror =
+            DependencyMirror::from_config(&benchmark_types::config::DependencyMirrorConfig {
+                enabled: true,
+                url: "192.168.1.50:8088/maven2".to_string(),
+                assets_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("active");
+
+        let why = mirror
+            .preflight()
+            .await
+            .expect_err("relative url without a base");
+        assert!(why.contains("not an absolute http(s) URL"), "got: {why}");
     }
 }

@@ -51,6 +51,42 @@ docker:
   #   - OPENAI_API_KEY: ""
   environment: []
 
+  # Read-through dependency mirror for Maven Central (see dependency-proxy/README.md).
+  # Off by default. When enabled, every exercise container gets the mirror's Maven settings and
+  # Gradle init script mounted where those tools look automatically, plus LLMB_DEP_MIRROR_URL, so
+  # a Java exercise resolves its dependencies through the mirror without its build files, its
+  # commands, or the agent knowing it exists.
+  #
+  # Why: exercise containers are ephemeral and the runner image ships no dependency cache, so every
+  # `./gradlew test` re-downloads JUnit and AssertJ from Maven Central, which rate limits by client
+  # IP. Repeat runs collect 429s and every run pays a cold cache.
+  #
+  # Start the mirror first:  bash dependency-proxy/run.sh up
+  # Prove it end to end:     bash dependency-proxy/smoke-test.sh
+  #
+  # A mirrored run is not the same measurement as an unmirrored one — no 429s, no cold cache — so
+  # it stays a decision in this file rather than a consequence of what happens to be listening on
+  # the port. Enabled with an empty url is rejected at startup by the CLI; the dashboard, which
+  # loads config without validating it, logs a warning and runs unmirrored.
+  # dependency_mirror:
+  #   enabled: true
+  #   # As a CONTAINER reaches the mirror, including its repository path and no trailing slash.
+  #   # host.docker.internal works on Docker Desktop and, for a container started by this harness,
+  #   # on a Linux engine too. Use the NAS address when exercise containers run elsewhere.
+  #   url: "http://host.docker.internal:8088/maven2"
+  #   # Where gradle/init.d and maven/ live. Defaults to ./dependency-proxy resolved against the
+  #   # working directory; set an absolute path when launched as a service.
+  #   # assets_dir: "/opt/llm-benchmark/dependency-proxy"
+  #   # Liveness endpoint the HARNESS probes. Leave unset: `url` above is spelled as a container
+  #   # reaches the mirror, and `host.docker.internal` does not resolve on the host where this
+  #   # process runs, so the harness rewrites it to 127.0.0.1 on the same port by itself. Set this
+  #   # only if this process truly cannot reach that port — e.g. the harness also runs in a
+  #   # container — and point it at whatever /healthz it can reach.
+  #   # probe_url: "http://127.0.0.1:8088/healthz"
+
+  # Before the first container starts the harness GETs the probe URL (derived from `url`) and refuses the run if the
+  # mirror is down, so a dead mirror costs a startup message instead of an exercise.
+
 # Exercise configuration
 # There is none: exercises are embedded in the binary, and the language and exercise to run are
 # chosen with the `--language` / `--exercise` flags (or the dashboard).

@@ -38,6 +38,7 @@ mod tests {
             work_dir: "/workspace".to_string(),
             environment: HashMap::new(),
             per_command_timeout: 600,
+            dependency_mirror: None,
         };
         DockerClient::new(config)
     }

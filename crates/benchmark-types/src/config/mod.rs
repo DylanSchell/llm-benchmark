@@ -142,6 +142,14 @@ pub enum ConfigError {
 
     #[error("output.results_dir is required")]
     ResultsDirMissing,
+
+    /// Enabled without a URL is not a half-configured mirror, it is a mirror that will fail
+    /// every exercise in the suite, so it is rejected at startup rather than at first resolve.
+    #[error(
+        "docker.dependency_mirror.enabled is true but docker.dependency_mirror.url is empty; \
+         set it to the mirror's Central URL, e.g. http://192.168.1.50:8088/maven2"
+    )]
+    DependencyMirrorUrlMissing,
 }
 
 impl Config {
@@ -218,6 +226,12 @@ impl Config {
             return Err(ConfigError::DockerMemoryMissing);
         }
 
+        if self.docker.dependency_mirror.enabled
+            && self.docker.dependency_mirror.url.trim().is_empty()
+        {
+            return Err(ConfigError::DependencyMirrorUrlMissing);
+        }
+
         // Below the floor the wait can only ever end in "gave up", which is not a setting
         // anyone wants — say so at startup instead of slowing every exercise down.
         if self.model_load_timeout_secs < MIN_MODEL_LOAD_TIMEOUT_SECS {
@@ -233,6 +247,75 @@ impl Config {
         }
 
         Ok(())
+    }
+}
+
+/// Optional read-through dependency mirror (see `dependency-proxy/README.md`).
+///
+/// When enabled, every exercise container gets the mirror's `settings.xml` and Gradle init script
+/// mounted where those tools look automatically, plus `LLMB_DEP_MIRROR_URL` pointing at it, so a
+/// Java exercise resolves its dependencies through the mirror without its build files, its
+/// commands, or the agent knowing the mirror exists.
+///
+/// Off by default, and inert when off: a run with this block absent emits the same `docker run`
+/// it always did. That matters because a mirrored run and an unmirrored one are not the same
+/// measurement — the first never sees Maven Central's per-IP 429s and never pays a cold
+/// dependency cache — so switching it on must be a decision recorded in config, not a side effect
+/// of whatever happens to be running on port 8088.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DependencyMirrorConfig {
+    /// Route dependency fetches through the mirror.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// The mirror's Central URL *including its path*, no trailing slash, as a container will see
+    /// it — for example `http://host.docker.internal:8088/maven2`. Both tools consume this value
+    /// verbatim, so the host and port a container must use is the whole configuration.
+    #[serde(default)]
+    pub url: String,
+
+    /// Where the mirror's client-side config lives: `gradle/init.d/` and `maven/`. Defaults to
+    /// the `dependency-proxy` directory resolved against the process working directory; set an
+    /// absolute path when the benchmark is launched from somewhere else, such as a service unit.
+    #[serde(default)]
+    pub assets_dir: Option<PathBuf>,
+
+    /// Liveness endpoint the *harness* probes, when the harness cannot reach `url` directly.
+    ///
+    /// Almost never needed. `url` is spelled as a container reaches the mirror, and the probe is
+    /// made from this process, so the two already differ by one hostname — which the harness
+    /// rewrites itself (see `dependency-proxy/README.md`). Set this only when the harness has no
+    /// route to that port at all, e.g. the harness itself runs in a container: point it at whatever
+    /// `/healthz` this process can reach.
+    #[serde(default)]
+    pub probe_url: Option<String>,
+}
+
+// Hand-written rather than derived, per the rule at the top of this file. Clippy offers to replace
+// it (`derivable_impls`) because every field here happens to default the same way under both — but
+// that equivalence is not self-maintaining: the day someone gives a field a
+// `#[serde(default = "...")]`, `derive(Default)` starts ignoring it, which is the exact bug the
+// file-level rule exists to prevent. The test `the_dependency_mirror_defaults_agree_with_serde`
+// compares the two from both directions, so that day fails a test rather than a benchmark run.
+#[allow(clippy::derivable_impls)]
+impl Default for DependencyMirrorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            assets_dir: None,
+            probe_url: None,
+        }
+    }
+}
+
+impl DependencyMirrorConfig {
+    /// Whether this block should change what containers are started with. A present-but-empty
+    /// `url` is treated as off here and reported by `Config::validate`, so the two agree: nothing
+    /// is mounted that cannot be reached.
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.url.trim().is_empty()
     }
 }
 
@@ -262,6 +345,9 @@ pub struct DockerConfig {
 
     #[serde(default)]
     pub environment: Vec<HashMap<String, String>>,
+
+    #[serde(default)]
+    pub dependency_mirror: DependencyMirrorConfig,
 }
 
 fn default_image() -> String {
@@ -311,6 +397,7 @@ impl Default for DockerConfig {
             memory: default_memory(),
             per_command_timeout: default_per_command_timeout(),
             environment: Vec::new(),
+            dependency_mirror: DependencyMirrorConfig::default(),
         }
     }
 }
@@ -1080,5 +1167,68 @@ mod tests {
         let exercises = QuickBenchConfig::get_exercises_for_language("javascript");
         // JavaScript has 37 exercises in our list (added "zipper")
         assert!(exercises.len() >= 36);
+    }
+
+    /// The invariant this file's hand-written `Default` impls exist to hold, pinned for
+    /// `DependencyMirrorConfig` from both directions: an absent block and an empty block must
+    /// agree, or a config.yaml that mentions the mirror without configuring it would behave
+    /// differently from one that never mentions it.
+    #[test]
+    fn the_dependency_mirror_defaults_agree_with_serde() {
+        let from_default = DependencyMirrorConfig::default();
+        let from_empty_yaml: DependencyMirrorConfig = serde_yaml::from_str("{}").unwrap();
+
+        assert!(!from_default.enabled);
+        assert_eq!(from_default.url, from_empty_yaml.url);
+        assert_eq!(from_default.enabled, from_empty_yaml.enabled);
+        assert_eq!(from_default.assets_dir, from_empty_yaml.assets_dir);
+        assert!(
+            !from_empty_yaml.is_active(),
+            "an unconfigured mirror must not change what containers are started with"
+        );
+    }
+
+    #[test]
+    fn a_docker_block_without_a_dependency_mirror_is_off() {
+        let config: Config = serde_yaml::from_str("docker:\n  image: runner:1\n").unwrap();
+        assert!(!config.docker.dependency_mirror.enabled);
+        assert!(!config.docker.dependency_mirror.is_active());
+        config
+            .validate()
+            .expect("a minimal config must still validate");
+    }
+
+    #[test]
+    fn enabling_the_dependency_mirror_requires_a_url() {
+        let mut config = Config::default();
+        config.docker.dependency_mirror.enabled = true;
+
+        // Empty, and whitespace-only, both mean "enabled with nowhere to point".
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::DependencyMirrorUrlMissing)
+        ));
+
+        config.docker.dependency_mirror.url = "   ".to_string();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::DependencyMirrorUrlMissing)
+        ));
+
+        config.docker.dependency_mirror.url = "http://192.168.1.50:8088/maven2".to_string();
+        config
+            .validate()
+            .expect("a mirror with a url is a valid config");
+        assert!(config.docker.dependency_mirror.is_active());
+    }
+
+    /// `enabled: false` with a url set is the documented way to keep the configuration around
+    /// while taking a run off the mirror, so `is_active` has to consult both fields.
+    #[test]
+    fn a_configured_but_disabled_dependency_mirror_is_inactive() {
+        let mirror: DependencyMirrorConfig =
+            serde_yaml::from_str("enabled: false\nurl: http://192.168.1.50:8088/maven2\n").unwrap();
+        assert_eq!(mirror.url, "http://192.168.1.50:8088/maven2");
+        assert!(!mirror.is_active());
     }
 }

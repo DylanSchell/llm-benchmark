@@ -1,0 +1,110 @@
+/*
+ * Gradle init script: route artifact repositories through the llm-benchmark dependency proxy.
+ *
+ * Dropped read-only at /home/runner/.gradle/init.d/dependency-mirror.gradle. Gradle loads every
+ * *.gradle in that directory on every invocation, so this is invisible to the exercise builds:
+ * the Exercism Java track's `./gradlew test --no-daemon` runs unchanged and its
+ * `repositories { mavenCentral() }` quietly resolves through the mirror instead.
+ *
+ * CONFIGURATION
+ *   LLMB_DEP_MIRROR_URL  the mirror's Central URL *including its path*, no trailing slash,
+ *                        e.g. http://192.168.1.50:8088/maven2. Unset means this script does
+ *                        nothing, which is what makes it safe to bake into an image or mount
+ *                        unconditionally.
+ *   LLMB_DEP_MIRROR_PORTAL_URL  optional override for the Gradle plugin portal; defaults to
+ *                        /gradle-plugin-portal on the same host and port.
+ *   LLMB_DEP_MIRROR_VERBOSE=1   print each rewrite to build output while debugging. Off by
+ *                        default so a build log looks identical with and without the mirror.
+ *
+ * WHY REWRITE URLS RATHER THAN ADD A SECOND REPOSITORY
+ * This replaces the upstream URL in place; it does not add the mirror alongside the real
+ * Central. If the proxy is unreachable the build fails fast with "Could not GET <mirror>/..."
+ * instead of quietly falling through. On purpose: a run that silently took a different network
+ * path produces timing and pass/fail numbers that are not comparable with the rest of the suite,
+ * and the failure this exists to remove is Central answering 429 partway through a parallel run.
+ *
+ * ON PLAIN HTTP
+ * Gradle 7+ refuses an `http://` repository unless that repository opts in, so
+ * `allowInsecureProtocol = true` is set on each repository this rewrites. It is scoped to those
+ * repositories, not applied globally, and it disables no TLS: the hop that used to be TLS from
+ * the JVM is now nginx's problem, upstream of the mirror.
+ */
+
+import org.gradle.api.artifacts.dsl.RepositoryHandler
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+// Hostnames that are the same artifact namespace, matched on the URL's host so a path or a
+// trailing slash on the declared repository cannot defeat the match.
+def centralHosts = [
+    'repo.maven.apache.org',
+    'repo1.maven.org',
+    'central.maven.org',
+    'central.sonatype.com',
+    'maven-central.storage-download.googleapis.com',
+]
+def portalHosts = [
+    'plugins.gradle.org',
+]
+
+def mirrorUrl = (System.getenv('LLMB_DEP_MIRROR_URL') ?: '').trim().replaceAll('/+$', '')
+def verbose = (System.getenv('LLMB_DEP_MIRROR_VERBOSE') ?: '') == '1'
+
+if (!mirrorUrl) {
+    return
+}
+
+// The portal is a different repository, so it needs its own path on the mirror. Derived from
+// the Central URL's origin so one environment variable is enough for a normal setup.
+def origin = java.net.URI.create(mirrorUrl).scheme + '://' + java.net.URI.create(mirrorUrl).host +
+             (java.net.URI.create(mirrorUrl).port > 0 ? ':' + java.net.URI.create(mirrorUrl).port : '')
+def portalUrl = (System.getenv('LLMB_DEP_MIRROR_PORTAL_URL') ?: '').trim().replaceAll('/+$', '') ?:
+                (origin + '/gradle-plugin-portal')
+
+def hostMatches = { String url, List<String> hosts ->
+    String host
+    try {
+        host = new java.net.URI(url).host
+    } catch (Exception ignored) {
+        return false
+    }
+    if (host == null) {
+        return false
+    }
+    host = host.toLowerCase()
+    return hosts.any { host == it || host.endsWith('.' + it) }
+}
+
+// Applied to a RepositoryHandler. `.all` fires for repositories already declared *and* for ones
+// declared later, which is what makes this work at all: an init script body runs before the
+// build script that declares `mavenCentral()`.
+def rewire = { String which, RepositoryHandler repos ->
+    repos.withType(MavenArtifactRepository).all { MavenArtifactRepository repo ->
+        String declared = repo.url.toString()
+        String target = null
+        if (hostMatches(declared, centralHosts)) {
+            target = mirrorUrl
+        } else if (hostMatches(declared, portalHosts)) {
+            target = portalUrl
+        }
+        if (target == null) {
+            return
+        }
+        repo.url = target
+        repo.allowInsecureProtocol = true
+        if (verbose) {
+            logger.lifecycle("[llmb-mirror] ${which}: ${declared} -> ${target}")
+        }
+    }
+}
+
+beforeSettings { settings ->
+    // Plugin resolution: `pluginManagement { repositories { gradlePluginPortal() } }`
+    rewire('pluginManagement', settings.pluginManagement.repositories)
+    // Settings-level dependency repositories, for builds that centralise them.
+    rewire('dependencyResolutionManagement', settings.dependencyResolutionManagement.repositories)
+}
+
+allprojects { project ->
+    rewire("buildscript:${project.path}", project.buildscript.repositories)
+    rewire("project:${project.path}", project.repositories)
+}

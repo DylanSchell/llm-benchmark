@@ -1,0 +1,51 @@
+# Dependency mirror sidecar for llm-benchmark.
+#
+# Starts a read-only, caching HTTP mirror of Maven Central (plus the Gradle plugin portal and
+# the Gradle distribution host). Meant to be started by hand:
+#
+#     docker compose -f dependency-proxy/compose.yaml up -d
+#
+# or, without compose, `bash dependency-proxy/run.sh up`.
+#
+# The host port defaults to 8088 rather than 8080 because this repo's own config already puts a
+# model server on 8080 and the web dashboard on 8081. Override it with DEP_PROXY_PORT.
+
+services:
+  dependency-proxy:
+    image: nginx:1.27-alpine
+    container_name: llmb-dep-proxy
+    restart: unless-stopped
+    ports:
+      # Bind 0.0.0.0 so a benchmark runner on another machine (or another host on the LAN) can
+      # reach it. For a laptop-only trial, prefix with 127.0.0.1: and nothing leaves the box.
+      - "${DEP_PROXY_PORT:-8088}:8080"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./proxy-headers.conf:/etc/nginx/proxy-headers.conf:ro
+      # A named volume, so `docker compose up --force-recreate` keeps every artifact it has
+      # already fetched. Deleting this is the only way to reset the mirror.
+      - dep-mirror-cache:/var/cache/nginx
+    # nginx proxies large distribution zips and does not terminate TLS, so this is a fraction
+    # of a percent of what a runner container costs.
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    labels:
+      com.llm-benchmark.component: "dependency-proxy"
+    networks:
+      - dep-mirror
+
+# Compose creates a user-defined network by default, which is what the mirror needs: nginx.conf
+# resolves its upstreams through Docker's embedded DNS at 127.0.0.11, and that resolver only
+# answers on a user-defined network. Pinned by name so `run.sh` and compose describe one network.
+networks:
+  dep-mirror:
+    name: llmb-dep-proxy-net
+
+volumes:
+  dep-mirror-cache:
+    name: llmb-dep-mirror-cache

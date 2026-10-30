@@ -53,6 +53,10 @@ CLAUDE.md
 .dirge/
 /polyglot-benchmark/
 
+# The dependency mirror mounts dependency-proxy/maven as the container's ~/.m2, so Maven's local
+# repository lands here. settings.xml is tracked; everything Maven downloads into it is not.
+dependency-proxy/maven/repository/
+
 # Node
 node_modules/
 package.json

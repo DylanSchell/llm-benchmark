@@ -939,6 +939,7 @@ mod models_json_tests {
             work_dir: "/workspace".to_string(),
             environment: env,
             per_command_timeout: 120,
+            dependency_mirror: None,
         })
     }
 
