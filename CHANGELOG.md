@@ -1,3 +1,15 @@
+# Changelog — v1.6.1: the app image moved to trixie (glibc 2.41)
+
+The app binary is compiled on the k3s Forgejo job pod (Ubuntu resolute), so it needs glibc >= 2.39.
+The app image inherited the agent image's bookworm base (glibc 2.36), and the dashboard pod died at
+startup with `GLIBC_2.39 not found`. The app now uses `debian:trixie-slim` (glibc 2.41) and copies
+pi and the extensions out of the agent image. The agent image and the runner sandbox keep their
+own bases; the app does not need to match them.
+
+- **Versioning** — `APP_BASE_IMAGE` is a new `docker/pins.env` input, so the version moves to 1.6.1.
+- **Sandbox note** — the harness binary is built on the same Ubuntu pod, so injecting it into the
+  bookworm sandbox (glibc 2.36) will need a sandbox upgrade or a <= 2.36 build in P3.
+
 # Changelog — v1.6.0: one image split into sandbox, agent and app
 
 Splits the single runner image into three artifacts, so the thing under test (the agent) is

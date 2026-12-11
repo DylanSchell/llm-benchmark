@@ -253,6 +253,11 @@ workspace, org secrets, deploy lane.
 - **Licensing**: publishable images are pi-only (`INSTALL_CLAUDE=0`); the Claude agent stays local.
 - **Trace export**: the app shells out to `pi --export` for historical JSONL; the app image must
   carry pi (MIT).
+- **glibc**: the binary is compiled on the k3s job pod (Ubuntu resolute), so it needs glibc >= 2.39.
+  The app image uses trixie (2.41) and copies pi out of the agent image (verified: the dashboard pod
+  starts). The runner sandbox stays on Bellsoft's bookworm base (2.36), so injecting the harness
+  binary into the sandbox in P3 needs a sandbox upgrade (no Bellsoft trixie tag today) or a <= 2.36
+  build. The app and the sandbox do not have to share a base.
 
 ---
 
