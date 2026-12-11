@@ -82,9 +82,10 @@ mod tests {
         assert_eq!(p1, "609043");
         assert_eq!(p2, "6742839");
         // Release-mode solves part 2 in well under 2s. Debug builds are slower
-        // (the ~16.7M-op MD5 loop), so the bound is generous; the point is it
-        // must not hang for minutes as the un-optimised version did.
-        assert!(el.as_secs() < 30, "day 4 solve too slow: {:?}", el);
+        // (the ~16.7M-op MD5 loop), and the arm64 CI node measured ~42s, so the
+        // bound is generous; the point is it must not hang for minutes as the
+        // un-optimised version did.
+        assert!(el.as_secs() < 120, "day 4 solve too slow: {:?}", el);
     }
 
     // A 5-zero answer must be found before the 6-zero one, and both positive.
