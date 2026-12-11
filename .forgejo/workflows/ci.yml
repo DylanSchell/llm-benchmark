@@ -1,0 +1,131 @@
+name: CI
+
+# Runs on the home-network k3s Forgejo runner (native Kubernetes backend), which registers the
+# ubuntu-latest/24.04/22.04 labels. The job pod is a plain ubuntu image with no docker daemon:
+# every step here is source-only (rustfmt, clippy, cargo, shell), and image builds live in
+# docker.yml, which drives the cluster's central BuildKit instead of a local engine.
+#
+# This mirrors the GitHub build.yml gate (docker-inputs + lint + build) so a PR is checked the
+# same way on the forge that actually hosts the repo.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # docker/ inputs are pinned to the version by docker/runner.lock, and only a real build can
+  # refresh that lock. This is the same guard as `./build.sh docker-verify`, so a Dockerfile or
+  # pins.env edit that forgot a version bump fails on the PR. Needs neither Docker nor Rust.
+  docker-inputs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify docker/ inputs against runner.lock
+        run: ./build.sh docker-verify
+
+  # Nothing here checks formatting or lints today; one Linux job is enough because both read
+  # source rather than machine code. `-D warnings` is affordable because clippy is at zero
+  # warnings on this tree — keep it there, or drop the specific lint at its site with a reason
+  # rather than lowering the bar globally.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        # The k3s job pod ships no Rust. The channel comes from rust-toolchain.toml so local and
+        # CI builds agree on the compiler; rustfmt and clippy are not in the minimal profile, so
+        # they are named explicitly.
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
+          rustup toolchain install "${toolchain}" --profile minimal --no-self-update \
+            -c rustfmt -c clippy
+          rustup default "${toolchain}"
+
+      # First and cheapest: a formatting failure should not wait on a full compile.
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check clippy
+        # --all-targets lints tests too; the build job compiles them but never lints them.
+        run: cargo clippy --all --workspace --all-targets --locked -- -D warnings
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
+          rustup toolchain install "${toolchain}" --profile minimal --no-self-update
+          rustup default "${toolchain}"
+
+      - name: Ensure OpenSSL headers
+        # reqwest keeps native-tls via hyper-tls, so openssl-sys compiles against the system
+        # OpenSSL. GitHub's Ubuntu images ship libssl-dev + pkg-config; the k3s job pod may not,
+        # and a missing header there would fail the build for an environment reason rather than
+        # a code reason.
+        run: |
+          set -euo pipefail
+          if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl; then
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then
+            apt-get update -y && apt-get install -y libssl-dev pkg-config
+          else
+            sudo apt-get update -y && sudo apt-get install -y libssl-dev pkg-config
+          fi
+
+      - name: Check the version is consistent
+        # One number identifies a release: the git tag, and Cargo.toml — which is what
+        # `llm-benchmark --version` prints and what build.sh tags the image with.
+        run: |
+          set -euo pipefail
+          version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
+          echo "Cargo.toml version: ${version}   (ref: ${GITHUB_REF_TYPE:-} ${GITHUB_REF_NAME:-})"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "${version}" ]; then
+            echo "FAIL: tag ${GITHUB_REF_NAME} does not match the Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+
+      # `--workspace` is load-bearing: Cargo.toml sets default-members = ["."], so a bare
+      # `cargo build` produces only the launcher and silently leaves benchmark-cli,
+      # benchmark-reporter and benchmark-token-report unbuilt.
+      - name: Test
+        run: cargo test --workspace --lib --bins --tests --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Smoke test the binaries
+        # Every binary CI ships is exercised once; a new binary should get the same step.
+        run: |
+          set -euo pipefail
+          for bin in llm-benchmark benchmark-cli benchmark-reporter benchmark-token-report; do
+            "./target/release/${bin}" --help >/dev/null
+          done
+
+      - name: Verify exercises.lock.yaml is unchanged
+        # The build re-fetches the pinned tracks and rewrites the lock; a diff means the manifest
+        # and the committed lock disagree. Commit the regenerated lock rather than the manifest
+        # change alone (see AGENTS.md).
+        run: git diff --exit-code -- exercises.lock.yaml

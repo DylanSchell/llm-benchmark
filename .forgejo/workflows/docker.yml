@@ -1,0 +1,142 @@
+name: Build and push images (Forgejo)
+
+# Native image build on the home-network k3s runner. There is no docker daemon in the cluster and
+# no dind or privileged job pods: the job drives the central BuildKit daemon (injected via the
+# runner's runner.envs.BUILDKIT_HOST) with buildx's remote driver, and BuildKit pushes directly to
+# the Forgejo registry. There is no local image store behind a remote driver, so `load: true` and
+# `docker push` do not work here — every build is `--push`.
+#
+# arm64 only: the nodes are Turing Pi RK3588 boards. The app image embeds the Linux arm64 binary,
+# so it is built here rather than from a macOS checkout (a macOS binary cannot execute in it).
+#
+# Registry push needs an account that can write dylan/llm-benchmark-* packages. The automatic
+# workflow token cannot write packages (401 reqPackageAccess), and the `cluster` account cannot
+# write a personal account's packages, so this uses the owner's credential. Set as repo secrets:
+#   REGISTRY_USERNAME=dylan
+#   REGISTRY_PASSWORD=<dylan PAT with write:packages>
+#
+# The images are built from docker/pins.env through build.sh, so a pin bump and this workflow
+# cannot disagree: docker-args prints the same --build-arg list the local build verbs use, and
+# docker-repo prints the same repository names.
+
+on:
+  push:
+    branches: [main]
+    # Everything that can change an image. Docs-only pushes skip the build; the BuildKit cache
+    # keeps an unchanged image cheap when the trigger does fire.
+    paths:
+      - 'docker/**'
+      - 'build.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'crates/**'
+      - 'benchmark-web/**'
+      - 'benchmark-cli/**'
+      - 'benchmark-reporter/**'
+      - 'benchmark-token-report/**'
+      - 'exercises.manifest.yaml'
+      - 'exercises.lock.yaml'
+      - '.forgejo/workflows/docker.yml'
+  workflow_dispatch:
+
+env:
+  REGISTRY: forgejo.schell.io
+  IMAGE_REGISTRY: forgejo.schell.io/dylan
+  PLATFORM: linux/arm64
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      # Drive the central BuildKit daemon (injected via the runner's runner.envs.BUILDKIT_HOST).
+      # No dind, no privileged job pods.
+      - name: Set up Docker Buildx (remote BuildKit)
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: remote
+          endpoint: ${{ env.BUILDKIT_HOST }}
+
+      - name: Log in to the Forgejo registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
+          rustup toolchain install "${toolchain}" --profile minimal --no-self-update
+          rustup default "${toolchain}"
+
+      # The app image carries the binary, so build it here, natively for arm64. `--workspace` is
+      # load-bearing: Cargo.toml sets default-members = ["."], so a bare `cargo build` would leave
+      # benchmark-cli, benchmark-reporter and benchmark-token-report unbuilt.
+      - name: Build the Linux binary
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace --locked
+          ./target/release/llm-benchmark --version
+          for bin in llm-benchmark benchmark-cli benchmark-reporter benchmark-token-report; do
+            "./target/release/${bin}" --help >/dev/null
+          done
+
+      - name: Refuse to publish an image containing Claude Code
+        # Claude Code carries no redistribution right (see docker/README.md, Licensing). Same rule
+        # as ./build.sh docker-push; the workflow pushes directly, so it enforces it here.
+        run: |
+          set -euo pipefail
+          install_claude="$(bash -c '. ./build.sh >/dev/null 2>&1; load_agents; printf "%s" "$INSTALL_CLAUDE"')"
+          if [ "${install_claude}" = "1" ]; then
+            echo "FAIL: docker/agents.env has INSTALL_CLAUDE=1; that image must not be published." >&2
+            exit 1
+          fi
+
+      - name: Build and push the sandbox image
+        run: |
+          set -euo pipefail
+          version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
+          repo="$(./build.sh docker-repo sandbox)"
+          args=()
+          while IFS= read -r arg; do args+=("$arg"); done < <(./build.sh docker-args sandbox)
+          docker buildx build --push --platform "$PLATFORM" --provenance=false \
+            "${args[@]}" \
+            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            -f docker/Dockerfile.sandbox docker
+
+      # The app image is FROM the agent image, so this must be pushed before the app build.
+      - name: Build and push the agent image
+        run: |
+          set -euo pipefail
+          version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
+          repo="$(./build.sh docker-repo agent)"
+          args=()
+          while IFS= read -r arg; do args+=("$arg"); done < <(./build.sh docker-args agent)
+          docker buildx build --push --platform "$PLATFORM" --provenance=false \
+            "${args[@]}" \
+            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            -f docker/Dockerfile.agent docker
+
+      - name: Build and push the app image
+        run: |
+          set -euo pipefail
+          version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
+          repo="$(./build.sh docker-repo app)"
+          args=()
+          while IFS= read -r arg; do args+=("$arg"); done < <(./build.sh docker-args app)
+          docker buildx build --push --platform "$PLATFORM" --provenance=false \
+            "${args[@]}" \
+            --build-context "bin=target/release" \
+            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            -f docker/Dockerfile.app docker

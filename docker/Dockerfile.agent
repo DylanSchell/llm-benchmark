@@ -1,0 +1,101 @@
+# Agent image: the agent CLIs the benchmark measures, plus their extensions.
+#
+# This image is never the sandbox. It is injected into a sandbox container at run time (the pod's
+# initContainer copies /opt/pi and /opt/agent-ext into a shared volume), so pi runs inside the
+# exercise's own filesystem and toolchains while the sandbox image stays clean and publishable.
+#
+# Two stages on purpose: the builder needs npm (the extensions are npm packages), the runtime does
+# not (pi is a bun-compiled standalone binary, so no Node is required to run it).
+
+# ---------------------------------------------------------------------------
+# Extensions: npm packages installed under a prefix so the runtime stage can copy a self-contained
+# tree. Claude Code is optional and excluded by default: Anthropic licences it "all rights
+# reserved" with no redistribution grant, so an image containing it cannot be published. The
+# switch is docker/agents.env, which is a hashed build input.
+# ---------------------------------------------------------------------------
+# Both bases are global ARGs (declared before the first FROM) so the second FROM can reference
+# one as well; an ARG declared after a FROM belongs to that stage and is not visible to a later FROM.
+ARG AGENT_BUILD_IMAGE
+ARG AGENT_BASE_IMAGE
+
+FROM ${AGENT_BUILD_IMAGE} AS extensions
+
+# A global prefix of its own, so the runtime stage can copy a self-contained tree and the npm
+# packages cannot collide with anything the sandbox installs.
+ENV npm_config_prefix=/opt/agent-ext
+
+ARG SUPI_BASH_TIMEOUT_VERSION
+RUN mkdir -p /opt/agent-ext/bin \
+    && npm install -g "@mrclrchtr/supi-bash-timeout@${SUPI_BASH_TIMEOUT_VERSION}"
+
+ARG INSTALL_CLAUDE
+ARG CLAUDE_CODE_VERSION
+RUN set -eux; \
+    case "${INSTALL_CLAUDE}" in \
+      0) echo "Not packaging Claude Code (INSTALL_CLAUDE=0)" ;; \
+      1) npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; \
+         /opt/agent-ext/bin/claude --version ;; \
+      *) echo "INSTALL_CLAUDE must be 0 or 1, got '${INSTALL_CLAUDE}'" >&2; exit 1 ;; \
+    esac
+
+# ---------------------------------------------------------------------------
+# Runtime: pi from its official standalone release (no Node), plus the extensions copied from the
+# builder. crates/benchmark-core/src/agent/pi.rs passes the extension by absolute path, so the
+# layout under /opt/agent-ext/lib/node_modules is part of the binary-image contract.
+# ---------------------------------------------------------------------------
+FROM ${AGENT_BASE_IMAGE}
+
+ARG RUNNER_VERSION
+ARG AGENTS
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="llm-benchmark agent" \
+      org.opencontainers.image.version="${RUNNER_VERSION}" \
+      org.opencontainers.image.description="Agent CLIs (pi, optional Claude Code) for llm-benchmark" \
+      com.llm-benchmark.agents="${AGENTS}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    tar \
+    && rm -rf /var/lib/apt/lists/*
+
+# pi is installed from its official standalone (bun-compiled) binary rather than from npm, so that
+# pi's runtime requirements stop dictating the image's Node version. The binary embeds the bun
+# runtime and runs with no Node present at all.
+#
+# The tarball vendors photon_rs_bg.wasm, assets/, theme/, export-html/ and node_modules/ next to
+# the executable, so -C /opt/pi --strip-components=1 keeps that layout intact. Flattening the
+# archive into /usr/local/bin breaks asset resolution; putting /opt/pi on PATH works instead.
+# Both linux architectures are published, selected here with buildx's TARGETARCH.
+ARG PI_CODING_AGENT_VERSION
+ARG PI_SHA256_X64
+ARG PI_SHA256_ARM64
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) PI_ARCH=x64;   PI_SHA256="${PI_SHA256_X64}" ;; \
+      arm64) PI_ARCH=arm64; PI_SHA256="${PI_SHA256_ARM64}" ;; \
+      *)     echo "unsupported TARGETARCH for pi: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /tmp/pi.tar.gz \
+      "https://github.com/earendil-works/pi/releases/download/v${PI_CODING_AGENT_VERSION}/pi-linux-${PI_ARCH}.tar.gz"; \
+    echo "${PI_SHA256}  /tmp/pi.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/pi; \
+    tar -xzf /tmp/pi.tar.gz -C /opt/pi --strip-components=1; \
+    chmod +x /opt/pi/pi; \
+    rm /tmp/pi.tar.gz; \
+    PI_SKIP_VERSION_CHECK=1 /opt/pi/pi --version
+
+ENV PATH="/opt/pi:/opt/agent-ext/bin:$PATH"
+
+COPY --from=extensions /opt/agent-ext /opt/agent-ext
+
+# Record the version and the packaged agents inside the image too, so a running container can be
+# identified without inspecting labels, and a binary/image mismatch is detectable at runtime.
+RUN mkdir -p /etc/llm-benchmark \
+    && printf '%s\n' "${RUNNER_VERSION}" > /etc/llm-benchmark/agent-version \
+    && printf '%s\n' "${AGENTS}" > /etc/llm-benchmark/agents
+
+# The image is normally injected into a sandbox, not run standalone; a shell is the useful default
+# for inspecting it.
+CMD ["/bin/bash"]

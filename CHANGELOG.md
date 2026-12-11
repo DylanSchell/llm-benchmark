@@ -1,3 +1,27 @@
+# Changelog — v1.6.0: one image split into sandbox, agent and app
+
+Splits the single runner image into three artifacts, so the thing under test (the agent) is
+packaged and versioned independently of the toolchains it runs in:
+
+| Image | Contents |
+| --- | --- |
+| `llm-benchmark-sandbox` | language toolchains only — no agent CLI |
+| `llm-benchmark-agent` | pi + extensions (optionally Claude Code) |
+| `llm-benchmark` | the binary on top of the agent image (dashboard + harness) |
+
+`llm-benchmark-runner` stays the local convenience image (sandbox + agent assembled), so
+`config.yaml` defaults and local `docker run` are unchanged. The cluster uses the three separate
+artifacts: the agent and the binary are injected into a clean sandbox container.
+
+- **Why** — the clean sandbox can be published and reused for any future benchmark whose sandbox
+  differs from ours (e.g. a per-instance SWE-bench image), and a pi bump no longer forces a
+  toolchain rebuild: the agent image is 351 MB against a 6.3 GB sandbox.
+- **Build verbs** — `docker-build-sandbox`, `docker-build-agent`, `docker-build-app`; `docker-build`
+  assembles the local runner from the two canonical images. The app image must be built on Linux
+  (the binary has to be an ELF), which CI does.
+- **Versioning** — `docker/runner.lock` still records the project version and the hash of every
+  `docker/` input, so the split is an image-input change and the version moves to 1.6.0.
+
 # Changelog — runner image v1.5.2 (pi 1.9.1, Rust 1.100.1)
 
 Upgrades the pinned `pi` agent from 1.0.2 to 1.9.1, with both linux asset checksums refreshed from
