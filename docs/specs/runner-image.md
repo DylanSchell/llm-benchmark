@@ -6,6 +6,11 @@
 **Branch:** `feature/runner-image`, **stacked on `feature/embedded-exercises`** and checked out in a
 separate `git worktree` (so the benchmark running on the base branch is untouched).
 
+> **Status (2026-12-11): superseded by the v1.6.0 image split.** The runner image is now the local
+> convenience image assembled from `llm-benchmark-sandbox` + `llm-benchmark-agent`; the cluster uses
+> the separate sandbox, agent and app images. See `docker/README.md` and `docs/K8S_MIGRATION.md`.
+> This file remains the record of the original single-image spec.
+
 > There are currently **two** runner Dockerfiles, and the one every doc tells you to build
 > (Alpine) is legacy *and cannot work*. External agent versions are unpinned, so rebuilding
 > the image silently changes the agents under test. This spec consolidates to one image,

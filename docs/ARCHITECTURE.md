@@ -470,18 +470,26 @@ than relaxing the gate.
 
 ## Deployment
 
-Two artifacts, versioned together:
+Artifacts, versioned together:
 
 ```
 llm-benchmark-<version>-{linux,macos}-{x64,arm64}.tar.gz   the binaries
-ghcr.io/dylanschell/llm-benchmark-runner:<version>          the runner image
+ghcr.io/dylanschell/llm-benchmark-sandbox:<version>         clean toolchains (no agent CLI)
+ghcr.io/dylanschell/llm-benchmark-agent:<version>           pi + extensions
+ghcr.io/dylanschell/llm-benchmark:<version>                 the binary + pi (dashboard)
+ghcr.io/dylanschell/llm-benchmark-runner:<version>          sandbox + agent, local runs only
 ```
 
 - The binaries are four executables (`llm-benchmark`, `benchmark-cli`, `benchmark-reporter`,
   `benchmark-token-report`) plus `README.md`, `LICENSE` and `THIRD_PARTY_NOTICES`. Exercises and
   templates are inside the binaries, so a tarball install needs no supporting files.
-- The image carries the toolchains and the agent CLIs and is published multi-arch
-  (`linux/amd64`, `linux/arm64`) as an OCI index.
+- The images are split so the agent under test is packaged independently of the toolchains: the
+  **sandbox** carries the language toolchains, the **agent** image carries pi (+ optional Claude
+  Code), and the **app** image carries the binary + pi for the dashboard. The **runner** image is
+  the local convenience image (sandbox + agent assembled) and keeps the historical name for
+  `config.yaml`/`DockerConfig::default_image()`; the cluster uses the three separate images.
+  The sandbox/agent/app images are built arm64 for the cluster by CI; the local runner is
+  published multi-arch (`linux/amd64`, `linux/arm64`) as an OCI index.
 - `Cargo.toml` is the single source of truth for the version; `docker/runner.lock` pairs the image
   inputs with it, and `build.sh docker-verify` fails if the two disagree. A version bump therefore
   requires an image rebuild.

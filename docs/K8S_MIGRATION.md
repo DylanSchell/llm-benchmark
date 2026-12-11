@@ -1,9 +1,22 @@
 # Migrating llm-benchmark to the k3s cluster
 
-Status: **plan agreed, implementation not started.** This is the migration record; the
-cluster-side infrastructure (runner, BuildKit, registry, Flux) is documented in the
-home-network repo: [`docs/k8s-cluster.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-cluster.md)
+Status: **P1 and P2 done (2026-12-11); P3 next.** Images are pushed, the dashboard is live at
+`llm-benchmark.schell.io` with the canonical results copied, and CI runs green on the Forgejo
+runner. This is the migration record; the cluster-side infrastructure (runner, BuildKit, registry,
+Flux) is documented in the home-network repo:
+[`docs/k8s-cluster.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-cluster.md)
 and [`docs/k8s-build-handoff.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-build-handoff.md).
+
+## Current state (2026-12-11)
+
+| Piece | State |
+|---|---|
+| Images | `forgejo.schell.io/dylan/llm-benchmark` (app) tags `1.6.0`, `1.6.1`, `1.6.2`, `latest`, `main`; `-sandbox` and `-agent` at `1.6.2`. CI (`.forgejo/workflows/docker.yml`) builds and pushes all three on a `main` push. |
+| App | Flux-pinned digest in `apps/llm-benchmark`; pod 1/1; `https://llm-benchmark.schell.io` returns 200; loads `/config/config.yaml` (version 1.6.2 fixed the `--config` default that hid `CONFIG_PATH`). |
+| Results | 5.7 GB / 18176 files copied into the 20 Gi PVC at `/data/results`; the dashboard renders the copied models. The loader is memory-hungry: 1 Gi OOMKilled it, the Deployment limit is now 4 Gi. |
+| Runner | `capacity: 6`; each job pod requests 1 CPU / 2 Gi and may burst to 4 CPU / 4 Gi; BuildKit cache PVC 40 Gi. |
+| CI | `ci.yml` + `docker.yml` green on the k3s runner; `main` protected (no direct push; 1 approval; admins bypass). |
+| P3 | not started; see the design below. |
 
 Scope: run the dashboard and exercise execution on the k3s cluster (Turing Pi, arm64),
 managed by Flux from `thecollective-gitops`, while keeping the local `docker` execution
@@ -16,20 +29,22 @@ preclude it (see [Future expansion](#future-expansion)).
 
 | Topic | Decision |
 |---|---|
-| Execution | **one Job per exercise**; the pod runs a clean sandbox container with the agent and the harness injected into it |
-| Agent packaging | pi leaves the runner image. A separate **agent image** (pi + extensions, ~133 MB) is injected; the sandbox image stays clean |
-| Harness packaging | the binary rides in the **app image** (`llm-benchmark`, agent + binary); the harness initContainer copies `/usr/local/bin/llm-benchmark` out of it into the sandbox |
-| Who runs what | the harness runs **inside the sandbox container**, spawns pi as a child, runs the tests there. No SSH, no nested docker |
-| App role | control plane + UI + persistence; it no longer executes exercises in cluster mode |
+| Execution | **one Job per exercise**: the pod is the clean sandbox image with pi injected; its main container is a bounded `sleep` (1h) and the app drives it with the kube exec API |
+| Agent packaging | pi leaves the runner image. A separate **agent image** (pi + extensions, 351 MB) is injected via an initContainer; the sandbox image stays clean |
+| Harness packaging | the binary stays in the **app image** (`llm-benchmark`) and is **never injected** into the sandbox. The app runs the harness and execs commands into the pod |
+| Who runs what | the app (harness) materialises the exercise, runs pi and the test command **via kube exec in the sandbox pod**, and collects via exec+tar. No SSH, no nested docker |
+| Measurement | the recorded duration is captured right after the agent finishes (`pi.rs`), so the test run is not scored: one pod + exec yields the same result as today's fresh-container-per-command local mode |
+| Pod GC | the Job's `sleep` is bounded (1h) with `backoffLimit: 0`, `activeDeadlineSeconds` and `ttlSecondsAfterFinished`, so a lost app leaves a pod that exits and is garbage-collected |
+| App role | control plane + UI + persistence; it runs the harness and drives each exercise pod via exec (no docker in cluster mode) |
 | Local mode | unchanged: `--sandbox docker` runs `docker run` exactly as today |
 | Results volume | **RWO Longhorn** `/data`, the app is the only writer |
 | Results root | **same root as the Mac** (`pi-{model}/…`), mixed |
 | Merge rule | **`save_result` unchanged**: a slower success is discarded, so cluster runs only fill gaps where the Mac failed or never ran |
 | Inference | **not on the cluster** — the agent's endpoint is `https://llama-swap.schell.io/v1` (aggregator → macstudio or whatever host serves the model) |
 | Dashboard exposure | `llm-benchmark.schell.io`, LAN-only, **no auth** (like Longhorn/Headlamp) |
-| Collection | pod writes `/artifacts`; a `pause` sidecar keeps the pod alive; the app `exec`s `tar` out, writes the RWO volume, deletes the Job |
-| Dependency mirror | deployed in-cluster; assets injected into the sandbox by the harness; URL via Service |
-| Images | `forgejo.schell.io/dylan/llm-benchmark-{sandbox,agent}` + `llm-benchmark` (app) + `-runner` (local only), **arm64 only**, repo-level registry secrets |
+| Collection | the app execs `tar` in (materialise) and out (result + traces) of the pod's `/workspace` emptyDir, writes the RWO volume, deletes the Job |
+| Dependency mirror | deployed in-cluster; assets exec'd into the sandbox by the app; URL via Service |
+| Images | `forgejo.schell.io/dylan/llm-benchmark-{sandbox,agent}` + `llm-benchmark` (app) + `-runner` (local only), **arm64 only**, user-level registry secrets (available to all dylan repos) |
 | Image builds | **no docker daemon anywhere in the cluster**: CI job pods drive the cluster's central **BuildKit** (buildx `driver: remote`, `endpoint: ${{ env.BUILDKIT_HOST }}` injected by the runner), exactly as `thecollective` does |
 | Agents on cluster | pi + reference (the publishable images are pi-only; `INSTALL_CLAUDE=0`) |
 | App image | binary + pi (historical JSONL→HTML trace export) |
@@ -62,10 +77,13 @@ Two facts that shape the transplant:
   JSON events on stdout, sessions under `~/.pi`. Only the watchdog (`docker exec pkill`,
   `docker/stream_parser.rs` + `docker/watchdog.rs`) and the mounts are docker-specific.
 - **the harness owns both ends.** It materialises the exercise (bytes embedded in the binary)
-  and collects the trace/result. Only env vars and stdout need to cross the boundary.
+  and collects the trace/result; in cluster mode it execs both ends into the pod.
 
 The measurement contract to preserve: **a fresh container per exercise** (no Gradle/npm/`/tmp`
-state carries between exercises; speed is 95% of the composite score).
+state carries between exercises; speed is 95% of the composite score). Within an exercise, local
+mode uses a fresh container per command (pi, then tests); the recorded duration is captured right
+after the agent finishes (`pi.rs`), before the tests run, so one pod + exec produces the same
+result.
 
 ---
 
@@ -74,34 +92,38 @@ state carries between exercises; speed is 95% of the composite score).
 ```
 sandbox image   clean toolchains (today)      |  per-instance image (future, SWE)
 agent image     pi + extensions               (351 MB, versioned independently)
-app image       agent + llm-benchmark binary  (dashboard + harness source)
+app image       llm-benchmark binary + pi     (dashboard + harness; trixie)
 
 Job pod (one per exercise)
-  initContainer (agent image)   -> /agent emptyDir   pi + extensions
-  initContainer (app image)     -> /agent emptyDir   the llm-benchmark binary
-  sandbox container: mounts /agent, PATH+=/agent,
-                     runs the harness -> spawns pi here, runs the tests here
-  pause sidecar:    keeps the pod Running after the harness exits
-  emptyDir /artifacts: result JSON + trace JSONL + trace HTML
+  initContainer (agent image) -> /agent emptyDir   pi + extensions
+  sandbox container: image = sandbox, command = sleep 3600, PATH += /agent
+                     emptyDir /workspace (materialised by the app)
+  Job: backoffLimit 0, activeDeadlineSeconds, ttlSecondsAfterFinished
 
-app pod
-  watches the Job, tails pod logs -> existing message processors -> SSE
-  execs `tar -C /artifacts -cf - .` out, writes /data/results/<subdir>, deletes the Job
-  cancel = delete Job | timeout = activeDeadlineSeconds
+app pod (harness)
+  exec tar -C /workspace -xf -        materialise the exercise
+  exec pi --mode json ...             stream stdout -> message processors -> SSE
+  exec <test command>                 pass/fail only (not measured)
+  exec tar -C /workspace -cf -        collect result JSON + traces
+  writes /data/results/<subdir>, deletes the Job
+  cancel = delete the Job | app crash = the Job's sleep expires -> TTL deletes it
 ```
 
 Why this shape:
 
-- **The agent must be injectable, never baked.** A derived image (`FROM sandbox` + pi) works for
-  one sandbox but does not scale to a future of many per-instance sandbox images.
-- **No SSH.** A third-party sandbox image has no sshd and its workspace is its own filesystem
-  (e.g. `/testbed` in a conda env). Injection keeps pi *inside* the sandbox — which is also
-  today's measured shape, so existing results stay comparable. Routing pi's tools over SSH
-  (e.g. `pi-ssh-remote`) would change the measured agent (30 s default remote timeout vs the
-  120 s `per_command_timeout`, a 32 KB per-turn budget, focused-range reads) and break
-  comparability with the collected results.
-- **Job per exercise** preserves fresh-container semantics; a Job per language batch would let
-  Gradle/npm/`/tmp` state carry across exercises, which is a product change.
+- **The harness is the app.** Keeping it out of the pod means the sandbox stays generic (any
+  per-instance image later), the harness binary only has to run in the app image, and a harness
+  change does not rebuild the 6.3 GB toolchain image. The kube exec API is the cluster equivalent
+  of the `docker exec` the watchdog already uses.
+- **No SSH.** Exec runs commands inside the sandbox's own filesystem and process tree, so pi and
+  the tests keep today's measured shape (no remote timeout/budget/focused-read differences).
+- **Job per exercise.** The pod is fresh per exercise and the workspace is materialised by the
+  app; a Job per language batch would let Gradle/npm/`/tmp` state carry across exercises, which
+  is a product change.
+- **The test run is not measured.** `pi.rs` captures `duration_ms` right after the agent finishes,
+  before the tests run, so a warm test container changes nothing in the result.
+- **Bounded sleep.** If the app loses the Job (crash/roll), the pod exits on its own after the
+  sleep and `ttlSecondsAfterFinished` removes it; a bare pod with `sleep infinity` would leak.
 
 ---
 
@@ -109,17 +131,17 @@ Why this shape:
 
 | Concern | Today | Cluster |
 |---|---|---|
-| exercise files in | materialised on the host, bind-mounted | materialised by the harness **inside** the sandbox (`/tmp` or the workspace) — no boundary |
-| agent CLI in | baked in the runner image | injected from the agent image into `/agent`, `PATH+=/agent` |
-| harness in | host binary | injected from the harness image into `/agent` |
-| env (`OPENAI_BASE_URL`, mirror URL, AoC validator) | `docker run -e` | env of the sandbox container / harness |
-| agent stdout | pipe from `docker run` | pipe from the child process; the harness prints it on stdout for the app to stream |
-| `.pi` sessions | bind-mounted `.pi` | read directly from the harness's `~/.pi` inside the sandbox |
-| traces | host-side copies + `pi --export` in a container | harness-side copies + `pi --export` inside the sandbox |
-| test command | `docker run` (toolchains image) | child process inside the sandbox (same image, same toolchains) |
-| result JSON | host-side `ResultPersister` | harness writes `/artifacts/result.json`; the app persists it |
-| watchdog | `docker exec pkill` | child-process-group kill (direct mode) |
-| cancellation | kill `docker run` | delete the Job (the app also kills the child on SIGTERM) |
+| exercise files in | materialised on the host, bind-mounted | exec'd in by the app (`tar -C /workspace -xf -`); the app owns the workspace |
+| agent CLI in | baked in the runner image | injected from the agent image into `/agent` (initContainer), `PATH+=/agent` |
+| harness in | host binary | stays in the **app pod**; its commands are exec'd into the sandbox |
+| env (`OPENAI_BASE_URL`, mirror URL, AoC validator) | `docker run -e` | env of the `kube exec` command / the sandbox container |
+| agent stdout | pipe from `docker run` | exec stream; the app forwards it into the message processors → SSE |
+| `.pi` sessions | bind-mounted `.pi` | `exec tar` into the pod's `/workspace`, read back via `exec tar` |
+| traces | host-side copies + `pi --export` in a container | harness-side copies + `pi --export` in the app pod |
+| test command | `docker run` (toolchains image) | `kube exec` in the sandbox pod (same image, same toolchains) |
+| result JSON | host-side `ResultPersister` | the app collects the pod's result via exec tar, applies the merge rule, and writes `/data/results/<subdir>/result.json` |
+| watchdog | `docker exec pkill` | `kube exec pkill` in the pod (same `CommandWatchdog` shape) |
+| cancellation | kill `docker run` | delete the Job (the app also kills the exec'd child on SIGTERM) |
 
 ---
 
@@ -130,12 +152,12 @@ It stays the same binary and becomes a scheduler + UI:
 1. owns the queue and sessions (schedule, status, retry, cancel);
 2. computes the run directory (`{agent}-{model}-{langs}`, `-rN`) — it reads the results dir;
 3. serialises the model-load gate so pods do not race llama-swap loads;
-4. creates one Job per exercise with agent/model/thinking/language/exercise/results-subdir/
-   endpoint/AoC validator URL;
-5. tails pod logs into the existing message processors → SSE;
-6. collects `/artifacts` via `exec`+`tar`, applies `save_result`'s merge rule, writes the RWO
-   volume, refreshes the result cache;
-7. deletes the Job.
+4. creates one Job per exercise (sandbox image, pi injected, `sleep 3600` main container) with
+   agent/model/thinking/language/exercise/results-subdir/endpoint/AoC validator URL;
+5. execs `tar` in to materialise the exercise, execs pi (streaming stdout into the existing
+   message processors → SSE), execs the test command, execs `tar` out for the result + traces;
+6. applies `save_result`'s merge rule, writes the RWO volume, refreshes the result cache;
+7. deletes the Job (or lets its bounded sleep + TTL collect it if the app lost track).
 
 RBAC: ServiceAccount + Role for `jobs` (create/get/list/delete), `pods` (get/list, to learn the
 pod name/IP), `pods/exec` (create), `pods/log`.
@@ -147,8 +169,9 @@ pod name/IP), `pods/exec` (create), `pods/log`.
 - `/data` is a **RWO Longhorn** volume: `config.yaml`, `results/`, scoring cache. The app is the
   only writer.
 - Results land in the **same root as the Mac** (`/data/results/pi-{model}/…`). The collected
-  `benchmark-results` (5.5 GB, 114 `pi-*` dirs + `reference-reference`) is copied in during P2;
-  the `-0/-2/-3/-rust` snapshots stay local.
+  `benchmark-results` (5.7 GB, 114 `pi-*` dirs + `reference-reference`, 18176 files) was copied
+  in during P2; the `-0/-2/-3/-rust` snapshots stay local. The loader caches the tree: 1 Gi
+  OOMKilled it, the Deployment limit is 4 Gi and sits around 2.9 Gi.
 - **Merge rule (decided: unchanged).** `save_result` keeps a successful result only if the new
   run is **faster**, so cluster runs (RK3588) of exercises the Mac already solved are discarded;
   the Mac stays the speed reference. Cluster runs are therefore gap-fillers, which is the
@@ -167,7 +190,7 @@ Three arm64 images, pushed to `forgejo.schell.io/dylan/…` (repo-level `REGISTR
 |---|---|---|
 | `llm-benchmark-sandbox` | toolchains only — **no agent CLI** (6.3 GB) | `docker/pins.env` changes |
 | `llm-benchmark-agent` | pi + extensions (351 MB) | `PI_CODING_AGENT_VERSION` / extension pins |
-| `llm-benchmark` | the binary on the agent image (379 MB); dashboard + harness source | binary source or `Cargo.toml` version |
+| `llm-benchmark` | the binary + pi on trixie (glibc 2.41); dashboard + harness source | binary source or `Cargo.toml` version |
 | `llm-benchmark-runner` | sandbox + agent assembled (6.5 GB) | local `docker run` only; not used by the cluster |
 
 - `docker/runner.lock` still records the project version and the hash of every `docker/` input;
@@ -188,6 +211,10 @@ Three arm64 images, pushed to `forgejo.schell.io/dylan/…` (repo-level `REGISTR
   `./build.sh docker-args KIND` (the pin list lives in `docker/pins.env`, not in YAML). The app
   image is also tagged `:main`, which Flux's `imagepolicy` tracks to pin the digest in the
   Deployment. GitHub CI keeps the macOS release slices.
+  The runner is sized for these builds: `capacity: 6`, each job pod requests 1 CPU / 2 Gi and may
+  burst to 4 CPU / 4 Gi (the native arm64 Rust build is the heaviest job; 2 CPUs left it mostly
+  serial), and the BuildKit cache PVC is 40 Gi because the 6.3 GB sandbox + cache did not fit in
+  20 Gi (the first build died extracting the Rust toolchain with ENOSPC).
 
 ---
 
@@ -209,27 +236,39 @@ P2.
 
 ## Phases and tasks
 
-**P1 — CI on forgejo.** `.forgejo/workflows/ci.yml` (docker-verify, fmt, clippy, tests, `--help`
-smoke); branch protection on `main`.
+**P1 — CI on forgejo.** Done: `.forgejo/workflows/ci.yml` (docker-verify, fmt, clippy, tests,
+`--help` smoke) is green on the k3s runner (the two failures hit were the rustup PATH fix and the
+day-4 timing relaxation). `main` is protected: `enable_push: false`, `required_approvals: 1`,
+`apply_to_admins: false`, contexts `CI / build (pull_request)`, `CI / lint (pull_request)`,
+`CI / docker-inputs (pull_request)`. Direct pushes are rejected by the pre-receive hook; merges go
+through a PR with `force_merge` (the admin bypass).
 
-**P2 — images, gitops, results.** `Dockerfile.sandbox` / `Dockerfile.agent` / `Dockerfile.app`,
-`.forgejo/workflows/docker.yml` (arm64 builds → forgejo registry) and `apps/llm-benchmark/` in
-`thecollective-gitops` (namespace, externalsecret, 20 Gi PVC, configmap, rbac for
-jobs/pods/log/exec, deployment Recreate 1 replica + RWO `/data`, service, ingress TLS,
-imagepolicy/imagerepository/imageupdateautomation on `:main`) are written. Remaining: push the
-branch and open the PR (CI has not run yet), push the gitops commit and let Flux reconcile, copy
-the 5.5 GB results into the PVC, verify the dashboard slice (it works without docker —
-`is_available` is only used by the CLI).
+**P2 — images, gitops, results.** Done: `Dockerfile.sandbox` / `Dockerfile.agent` /
+`Dockerfile.app`, `.forgejo/workflows/docker.yml` (arm64 builds → forgejo registry), and
+`apps/llm-benchmark/` in `thecollective-gitops` (namespace, externalsecret, 20 Gi PVC, configmap,
+rbac for jobs/pods/log/exec, deployment Recreate 1 replica + RWO `/data`, service, ingress TLS,
+imagepolicy/imagerepository/imageupdateautomation on `:main`). Flux reconciled; the 5.7 GB results
+were copied; the dashboard slice is verified (it works without docker — `is_available` is only
+used by the CLI).
 
-**P3 — runtime.**
+Two fixes landed during bring-up: the app image moved to `debian:trixie-slim` (the binary needs
+glibc >= 2.39, bookworm has 2.36) with pi copied out of the agent image; and `--config` lost its
+non-empty default so `CONFIG_PATH` is honoured. Versions 1.6.1 and 1.6.2 respectively.
+
+**P3 — runtime.** The settled shape: one Job per exercise (sandbox image, pi injected via
+initContainer, `sleep 3600` main container, `backoffLimit: 0`, `activeDeadlineSeconds`,
+`ttlSecondsAfterFinished`); the harness stays in the app pod and drives it with the kube exec API
+(materialise, pi, tests, collect).
+
 1. `Sandbox` trait: `run`, `run_with_callback`, `run_with_env` (the three methods the agents use);
-   `DockerSandbox` = today's `DockerClient`, unchanged; `DirectSandbox` = child process, group kill.
-2. `--sandbox direct`, single-exercise `run`, artifact emission to `/artifacts`, stdout framing.
-3. `benchmark-web/src/services/job_scheduler.rs`: `ExecutionMode::{Local, Cluster}`; Job creation,
-   watch, log stream, collection, cancellation; gate serialisation.
-4. Job RBAC + executor image wiring; dependency mirror Deployment; AoC validator URL in-cluster;
+   `DockerSandbox` = today's `DockerClient`, unchanged; `PodSandbox` = kube exec in the exercise
+   pod (stream stdout, `exec pkill` watchdog, exec tar in/out).
+2. `benchmark-web/src/services/job_scheduler.rs`: `ExecutionMode::{Local, Cluster}`; Job creation
+   with the injected agent + workspace emptyDir; exec materialise/pi/tests/collect; cancellation
+   = delete the Job; gate serialisation.
+3. Dependency mirror Deployment + assets injected into the sandbox; AoC validator URL in-cluster;
    endpoint config for `https://llama-swap.schell.io/v1`.
-5. Local-mode regression: `cargo test --workspace` plus a real local `docker run`.
+4. Local-mode regression: `cargo test --workspace` plus a real local `docker run`.
 
 **P4 — thecollective onboarding** (optional, last): repo into the collective's project store /
 workspace, org secrets, deploy lane.
@@ -253,11 +292,17 @@ workspace, org secrets, deploy lane.
 - **Licensing**: publishable images are pi-only (`INSTALL_CLAUDE=0`); the Claude agent stays local.
 - **Trace export**: the app shells out to `pi --export` for historical JSONL; the app image must
   carry pi (MIT).
-- **glibc**: the binary is compiled on the k3s job pod (Ubuntu resolute), so it needs glibc >= 2.39.
-  The app image uses trixie (2.41) and copies pi out of the agent image (verified: the dashboard pod
-  starts). The runner sandbox stays on Bellsoft's bookworm base (2.36), so injecting the harness
-  binary into the sandbox in P3 needs a sandbox upgrade (no Bellsoft trixie tag today) or a <= 2.36
-  build. The app and the sandbox do not have to share a base.
+- **glibc (harness only)**: the harness binary is compiled on the k3s job pod (Ubuntu resolute),
+  so it needs glibc >= 2.39; the app image uses trixie (2.41) and copies pi out of the agent image
+  (verified: the dashboard pod starts). This no longer affects the sandbox: the harness is never
+  injected, and pi (a prebuilt standalone) runs on bookworm. The runner image is unchanged and
+  local mode never runs the harness inside it.
+- **App memory**: the results loader is not memory-friendly. Loading the 5.7 GB / 18176-file tree
+  OOMKilled the 1 Gi pod on startup; it is now 4 Gi and sits around 2.9 Gi. A larger results set
+  needs a higher limit or a streaming/cached loader.
+- **Test container state**: with one pod + exec, the test command shares the container with pi, so
+  caches pi left in the rootfs (Gradle) are warm. The test run is not measured (`duration_ms` is
+  captured before it), so this does not change pass/fail or the score.
 
 ---
 

@@ -142,7 +142,7 @@ cargo test --package benchmark-core exercise_runner::tests::test_find_exercise
 ## Adding New Languages
 
 A language is not a plugin class. It is three things: a track in the manifest, a test command
-the runner recognises, and a toolchain in the runner image.
+the runner recognises, and a toolchain in the sandbox image.
 
 ### Step 1: Add the track to the manifest
 
@@ -206,7 +206,7 @@ Three places, one per agent surface:
 
 ### Step 3: Update Docker Image
 
-Add the language runtime to `docker/Dockerfile.runner.debian`. If it is fetched from outside
+Add the language runtime to `docker/Dockerfile.sandbox`. If it is fetched from outside
 this repository, its version belongs in `docker/pins.env` as a build `ARG` rather than inline:
 `docker/pin-agents.sh --check` rejects unpinned installs, and `docker-verify` rejects one whose
 pin is not declared.
@@ -221,7 +221,8 @@ Adding a runtime changes the binary↔image contract, so it needs a version bump
 `Cargo.toml` (and refresh `Cargo.lock` with it), then rebuild and check:
 
 ```bash
-./build.sh docker-build
+./build.sh docker-build-sandbox    # the toolchain image the cluster runs
+./build.sh docker-build            # local runner assembled from sandbox + agent
 ./build.sh docker-verify
 ```
 
@@ -231,7 +232,8 @@ See `docker/README.md` for the full bump policy.
 
 ```bash
 cargo test -p benchmark-exercises-build   # selection, pruning, lock generation
-./build.sh docker-build                   # image now carries the runtime
+./build.sh docker-build-sandbox           # image now carries the runtime
+./build.sh docker-build                   # local runner assembled from sandbox + agent
 ./build.sh test                           # end to end
 ```
 
@@ -335,8 +337,9 @@ runtime panic or an unsupported-agent error on that surface:
 AgentKind::Gemini => Arc::new(GeminiAgent::new(docker_client)),
 ```
 
-Finally, a new agent needs its CLI inside the runner image, which means the agent-set decision
-in `docker/agents.env` and a version bump — see `docker/README.md`.
+Finally, a new agent needs its CLI inside the **agent image** (`docker/Dockerfile.agent`), which
+means the agent-set decision in `docker/agents.env` and a version bump — see `docker/README.md`.
+The local runner image assembles the sandbox and the agent image.
 
 ---
 
@@ -429,7 +432,10 @@ benchmark-web/              # Axum web server with REST API + SSE streaming
 benchmark-token-report/     # Token statistics report tool
 benchmark-reporter/         # Full markdown report generator
 docker/
-  Dockerfile.runner.debian  # Container image with build tools
+  Dockerfile.sandbox        # Clean toolchain image (no agent CLI)
+  Dockerfile.agent          # pi + extensions (the agent under test)
+  Dockerfile.app            # binary + pi (dashboard), on trixie
+  Dockerfile.runner.debian  # local convenience image: sandbox + agent
   pins.env                  # Pinned tool and agent versions
 config.yaml                 # Configuration file
 exercises.manifest.yaml     # Exercise inclusion control
@@ -605,7 +611,9 @@ and it lives in `Cargo.toml`. Cutting one:
 
    CI builds with `--locked`, so a stale `Cargo.lock` is a hard failure.
 2. Update `CHANGELOG.md`.
-3. If `docker/` changed, rebuild and publish the image at the same number:
+3. If `docker/` changed, rebuild and publish at the same number. The cluster images
+   (sandbox/agent/app) are built and pushed by `.forgejo/workflows/docker.yml` on `main`; the
+   local runner is published by the release step:
 
    ```bash
    ./build.sh docker-build --arch linux/amd64,linux/arm64
