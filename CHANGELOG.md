@@ -1,3 +1,11 @@
+# Changelog — v1.6.2: `web` honours CONFIG_PATH
+
+`--config` had `default_value = "config.yaml"`, so the flag always looked passed and
+`WebOverrides::config_path` never let `CONFIG_PATH` through. The k8s dashboard mounted its configmap
+at `/config/config.yaml` and silently ran on built-in defaults (no inference endpoint, no mirror
+settings). The flag now defaults empty, so the documented precedence (flag -> `CONFIG_PATH` ->
+`config.yaml`) holds.
+
 # Changelog — v1.6.1: the app image moved to trixie (glibc 2.41)
 
 The app binary is compiled on the k3s Forgejo job pod (Ubuntu resolute), so it needs glibc >= 2.39.

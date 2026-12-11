@@ -37,8 +37,12 @@ enum Commands {
 #[derive(Parser, Debug, Clone)]
 #[command(name = "web")]
 pub struct WebArgs {
-    /// Path to config file (default: config.yaml)
-    #[arg(long, default_value = "config.yaml")]
+    /// Path to config file (default: CONFIG_PATH, then config.yaml)
+    ///
+    /// Empty means "not passed": the loader then consults CONFIG_PATH before falling back to
+    /// config.yaml. A non-empty default here would always look like a passed flag and hide the
+    /// environment layer (the k8s dashboard mounts its config elsewhere and sets CONFIG_PATH).
+    #[arg(long, default_value = "")]
     pub config: String,
     /// Port to run the server on (default: 8081)
     #[arg(long)]
