@@ -75,6 +75,9 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal --no-modify-path
           fi
+          # The installer only edits PATH for *later* steps (GITHUB_PATH); the toolchain install
+          # below runs in this step, so the bin directory has to be on PATH here too.
+          export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
           rustup toolchain install "${toolchain}" --profile minimal --no-self-update
