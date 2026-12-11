@@ -185,8 +185,9 @@ Three arm64 images, pushed to `forgejo.schell.io/dylan/…` (repo-level `REGISTR
   path as the collective (`home-network/docs/k8s-build-handoff.md`). The job sets
   `IMAGE_REGISTRY=forgejo.schell.io/dylan`, builds the arm64 binary with
   `cargo build --release --workspace`, and reads each image's build args from
-  `./build.sh docker-args KIND` (the pin list lives in `docker/pins.env`, not in YAML).
-  GitHub CI keeps the macOS release slices.
+  `./build.sh docker-args KIND` (the pin list lives in `docker/pins.env`, not in YAML). The app
+  image is also tagged `:main`, which Flux's `imagepolicy` tracks to pin the digest in the
+  Deployment. GitHub CI keeps the macOS release slices.
 
 ---
 
@@ -211,10 +212,14 @@ P2.
 **P1 — CI on forgejo.** `.forgejo/workflows/ci.yml` (docker-verify, fmt, clippy, tests, `--help`
 smoke); branch protection on `main`.
 
-**P2 — images, gitops, results.** `Dockerfile.sandbox` / `Dockerfile.agent` / `Dockerfile.app` and
-`.forgejo/workflows/docker.yml` (arm64 builds → forgejo registry) are done;
-`apps/llm-benchmark/`; Flux reconcile; copy the 5.5 GB results into the PVC; verify the dashboard
-slice (it works without docker — `is_available` is only used by the CLI).
+**P2 — images, gitops, results.** `Dockerfile.sandbox` / `Dockerfile.agent` / `Dockerfile.app`,
+`.forgejo/workflows/docker.yml` (arm64 builds → forgejo registry) and `apps/llm-benchmark/` in
+`thecollective-gitops` (namespace, externalsecret, 20 Gi PVC, configmap, rbac for
+jobs/pods/log/exec, deployment Recreate 1 replica + RWO `/data`, service, ingress TLS,
+imagepolicy/imagerepository/imageupdateautomation on `:main`) are written. Remaining: push the
+branch and open the PR (CI has not run yet), push the gitops commit and let Flux reconcile, copy
+the 5.5 GB results into the PVC, verify the dashboard slice (it works without docker —
+`is_available` is only used by the CLI).
 
 **P3 — runtime.**
 1. `Sandbox` trait: `run`, `run_with_callback`, `run_with_env` (the three methods the agents use);

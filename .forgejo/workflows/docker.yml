@@ -138,5 +138,5 @@ jobs:
           docker buildx build --push --platform "$PLATFORM" --provenance=false \
             "${args[@]}" \
             --build-context "bin=target/release" \
-            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            --tag "${repo}:latest" --tag "${repo}:${version}" --tag "${repo}:main" \
             -f docker/Dockerfile.app docker
