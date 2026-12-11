@@ -313,8 +313,9 @@ config.yaml → Config → ExerciseRunner → Agent → DockerClient (runs conta
 - **PiAgent** — invokes the pi coding agent inside the runner container.
 - **ClaudeAgent** — invokes the Claude Code CLI inside the runner container. Requires an image built with Claude Code packaged in; the published image does not include it.
 
-The k3s/GitOps deployment (one Job per exercise, injected agent + harness, results on a Longhorn
-volume) is documented in [docs/K8S_MIGRATION.md](docs/K8S_MIGRATION.md).
+The k3s/GitOps deployment (one Job per exercise, the agent injected into a clean sandbox, the
+harness driving it from the app pod, results on a Longhorn volume) is documented in
+[docs/K8S_MIGRATION.md](docs/K8S_MIGRATION.md).
 
 ---
 

@@ -17,7 +17,7 @@ The image is a separate artifact from the binary and is versioned separately —
 | --- | --- |
 | `Dockerfile.sandbox` | The clean toolchain image — **no agent CLI**. |
 | `Dockerfile.agent` | pi + extensions (optionally Claude Code). Small, versioned independently. |
-| `Dockerfile.app` | The binary on top of the agent image (dashboard + harness). |
+| `Dockerfile.app` | The binary + pi on trixie (dashboard; the harness execs into the sandbox). |
 | `Dockerfile.runner.debian` | The local convenience image: sandbox + agent assembled in one container. |
 | `pins.env` | Every externally-sourced version. Single source of truth. |
 | `agents.env` | Which optional agents the image packages. A hashed build input. |
@@ -30,14 +30,14 @@ because the binary embeds that one at compile time. See [Versioning](#versioning
 
 ## Building
 
-The artifact is three images, so the agent under test is versioned and packaged independently of
-the toolchains it runs in:
+The cluster artifact is three images (plus the local runner), so the agent under test is versioned
+and packaged independently of the toolchains it runs in:
 
 | Image | Built by | Used by |
 | --- | --- | --- |
 | `llm-benchmark-sandbox` | `docker-build-sandbox` | the cluster's exercise Jobs (the clean sandbox) |
-| `llm-benchmark-agent` | `docker-build-agent` | injected into the sandbox; also the base of the app image |
-| `llm-benchmark` | `docker-build-app` | the dashboard Deployment and the harness initContainer |
+| `llm-benchmark-agent` | `docker-build-agent` | injected into the sandbox; its pi is copied into the app image |
+| `llm-benchmark` | `docker-build-app` | the dashboard Deployment (the harness stays here and execs into the sandbox) |
 | `llm-benchmark-runner` | `docker-build` | local `docker run` only (sandbox + agent assembled) |
 
 `llm-benchmark-runner` keeps its historical name so `config.yaml`, `config.example.yaml` and
