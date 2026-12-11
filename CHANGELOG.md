@@ -1,3 +1,26 @@
+# Changelog — runner image v1.5.2 (pi 1.9.1, Rust 1.100.1)
+
+Upgrades the pinned `pi` agent from 1.0.2 to 1.9.1, with both linux asset checksums refreshed from
+the release `SHA256SUMS`, and the pinned Rust toolchain from 1.98.1 to 1.100.1. Both pins are
+runner-image changes, so the version moves to 1.5.2.
+
+- **The harness contract still holds** — checked against the 1.9.1 binaries before pinning:
+  `--mode json`, `--tools read,bash,edit,write,grep,find,ls,codemode`, `--provider`, `--model`,
+  `--thinking`, `--extension` and `--export` are all accepted. The `models.json` the adapter writes
+  is still honoured for both API shapes: an `openai-completions` provider with `reasoning`,
+  `compat.thinkingFormat` and `thinkingLevelMap` sent `reasoning_effort: "max"` for `--thinking
+  xhigh`, and an `anthropic-messages` provider sent `thinking: {type: enabled, …}`. Sessions still
+  land in `.pi/agent/sessions/<cwd-slug>/`, and `--export` still writes HTML.
+- **Results move** — pi is the agent under test, so its prompt, tool descriptions, codemode surface
+  and default settings travel with the pin. pi scores recorded before 1.9.1 are not comparable with
+  later ones; the other agents are unaffected.
+- **Rebuild before publishing** — the version bump needs a real `./build.sh docker-build` to refresh
+  `docker/runner.lock`, and publishing is the separate `./build.sh docker-push`.
+- **Rust 1.100.1** — `rust-toolchain.toml` and `RUST_VERSION` in `docker/pins.env` move together, so
+  CI and the runner image compile with the same compiler. 1.100 flags a `needless_bool` in
+  `benchmark-reporter/src/internal.rs` that 1.98 did not; the function now returns its condition
+  directly, with no behaviour change.
+
 # Changelog — v1.5.0: day 22 stopped charging for a spell the player never cast
 
 Every Advent of Code day is graded against `benchmark_aoc2015::solve`, so a wrong reference answer is

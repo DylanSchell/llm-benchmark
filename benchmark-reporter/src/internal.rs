@@ -171,16 +171,12 @@ fn is_result_file(name: &str) -> bool {
         return false;
     }
     let n = name;
-    if (n.starts_with("result_pi_")
+    (n.starts_with("result_pi_")
         || n.starts_with("result_claude")
         || n.starts_with("result_reference"))
         && !regex::Regex::new(r"result_claude_\d{8}_\d{6}\.json")
             .unwrap()
             .is_match(n)
-    {
-        return true;
-    }
-    false
 }
 
 fn format_number(num: i64) -> String {

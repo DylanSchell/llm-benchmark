@@ -45,19 +45,24 @@ fn ensure_server() {
     let port: u16 = 3000;
     SERVER_PORT.set(port).expect("Port already set");
 
-    // Use CARGO_BIN_EXE_benchmark-web if available (set by cargo for integration tests),
-    // otherwise fall back to path resolution from test binary location.
-    // Find benchmark-web binary: same target dir as test binary (2 levels up from deps/)
-    let benchmark_web_path: std::path::PathBuf = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            let p1 = exe.parent()?;
-            let p2 = p1.parent()?;
-            Some(p2.join("benchmark-web"))
-        })
-        .unwrap_or_else(|| {
-            panic!("Cannot determine benchmark-web binary path.\n  Hint: Run `cargo build -p benchmark-web` first.")
-        });
+    // Prefer the path cargo passes to integration tests. Cargo 1.100 moved test binaries under
+    // target/<profile>/build/<pkg>/<hash>/out, so resolving from current_exe is no longer reliable;
+    // CARGO_BIN_EXE_<name> is set for every test that depends on a binary target.
+    let benchmark_web_path: std::path::PathBuf = match std::env::var_os("CARGO_BIN_EXE_benchmark-web") {
+        Some(path) => std::path::PathBuf::from(path),
+        // Fallback for older cargo: the test binary sits in target/<profile>/deps/, so the
+        // server binary is two directories up.
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let p1 = exe.parent()?;
+                let p2 = p1.parent()?;
+                Some(p2.join("benchmark-web"))
+            })
+            .unwrap_or_else(|| {
+                panic!("Cannot determine benchmark-web binary path.\n  Hint: Run `cargo build -p benchmark-web` first.")
+            }),
+    };
 
     // Find workspace root: CARGO_MANIFEST_DIR is benchmark-web/, so go up one level
     let workspace_root = std::env::var("CARGO_MANIFEST_DIR")
