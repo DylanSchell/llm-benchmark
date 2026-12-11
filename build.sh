@@ -5,10 +5,12 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Canonical image name. Build, run and push all derive from this, so there is exactly one name for
-# the artifact and no way to publish an image under a name you never run. Override with --image
-# (or IMAGE_REPO=…) when building a fork.
-DEFAULT_IMAGE_REPO="ghcr.io/dylanschell/llm-benchmark-runner"
+# Canonical image names. Build, run and push all derive from these, so there is exactly one name
+# for each artifact and no way to publish an image under a name you never run. IMAGE_REGISTRY moves
+# every image (the cluster uses forgejo.schell.io/dylan); --image overrides only the runner, the
+# historical single-image name.
+DEFAULT_IMAGE_REGISTRY="${IMAGE_REGISTRY:-ghcr.io/dylanschell}"
+DEFAULT_IMAGE_REPO="${DEFAULT_IMAGE_REGISTRY}/llm-benchmark-runner"
 
 image_repo() {
     printf '%s' "${IMAGE_REPO:-$DEFAULT_IMAGE_REPO}"
@@ -19,20 +21,26 @@ usage() {
 Usage: $(basename "$0") <command> [options]
 
 Commands:
-  docker-build   Build the runner Docker image (default)
-  docker-push    Publish the built image to its registry (never automatic)
-  docker-run     Run a command inside the runner container
-  docker-verify  Check docker/ inputs against docker/runner.lock
-  cargo          Pass-through to cargo
-  test           Run all workspace tests (unit + integration, as CI does)
-  lint           Formatting and clippy, exactly as the CI lint job runs them
-  clean          Clean build artifacts
+  docker-build           Build the local runner image (sandbox + agent assembled; default)
+  docker-build-sandbox   Build the clean toolchain image (no agent CLI)
+  docker-build-agent     Build the agent image (pi, optional Claude Code)
+  docker-build-app       Build the app image (binary on the agent image)
+  docker-args KIND       Print the --build-arg flags for an image kind (CI)
+  docker-repo KIND       Print the image repository for an image kind (CI)
+  docker-push            Publish the built runner image to its registry (never automatic)
+  docker-run             Run a command inside the runner container
+  docker-verify          Check docker/ inputs against docker/runner.lock
+  cargo                  Pass-through to cargo
+  test                   Run all workspace tests (unit + integration, as CI does)
+  lint                   Formatting and clippy, exactly as the CI lint job runs them
+  clean                  Clean build artifacts
 
 Options:
   --arch         Platform(s) to build, comma-separated (default: host platform)
                  e.g. linux/arm64   or   linux/amd64,linux/arm64
   --tag          Image tag (default: <image>:latest)
-  --image        Image repository (default: ${DEFAULT_IMAGE_REPO})
+  --image        Runner repository (default: ${DEFAULT_IMAGE_REPO})
+                 Set IMAGE_REGISTRY (e.g. forgejo.schell.io/dylan) to move every image.
 
 Every build tags the image twice: <image>:latest and <image>:<version>, where <version> comes from
 Cargo.toml. Building never contacts a registry; publishing is the separate, explicit
@@ -182,6 +190,27 @@ docker_verify() {
     return $rc
 }
 
+# CI reads these to drive a remote BuildKit build. There is no local image store behind the remote
+# driver, so the build verbs' --load path does not apply; these verbs let the workflow pass the same
+# pins and per-image base references without duplicating either list.
+docker_args() {
+    local kind="${1:-}"
+    if [[ -z "$kind" ]]; then
+        echo "error: docker-args needs an image kind: sandbox|agent|app|runner" >&2
+        return 1
+    fi
+    build_args_for "$kind"
+}
+
+docker_repo() {
+    local kind="${1:-}"
+    if [[ -z "$kind" ]]; then
+        echo "error: docker-repo needs an image kind: sandbox|agent|app|runner" >&2
+        return 1
+    fi
+    printf '%s\n' "$(kind_repo "$kind")"
+}
+
 # External version pins live in docker/pins.env. The Dockerfile's ARGs deliberately have no
 # defaults, so every one of them has to be supplied here — a bare `docker build` fails loudly
 # rather than silently producing an unpinned image.
@@ -232,6 +261,7 @@ PIN_NAMES=(
     BASE_IMAGE
     GO_VERSION FD_VERSION NODE_MAJOR RUST_VERSION UV_VERSION
     GRADLE_VERSION GRADLE_SHA256
+    AGENT_BUILD_IMAGE AGENT_BASE_IMAGE
     CLAUDE_CODE_VERSION PI_CODING_AGENT_VERSION PI_SHA256_X64 PI_SHA256_ARM64
     SUPI_BASH_TIMEOUT_VERSION
     JEST_VERSION BABEL_CORE_VERSION BABEL_PRESET_ENV_VERSION
@@ -260,41 +290,107 @@ validate_platforms() {
     done
 }
 
-docker_build() {
-    local repo
-    repo="$(image_repo)"
-    local tag="${TAG:-${repo}:latest}"
+# Image repositories, one per artifact, all under IMAGE_REGISTRY. --image overrides only the
+# runner; a multi-image build keeps the defaults so the images cannot collide on one repository.
+DEFAULT_SANDBOX_REPO="${DEFAULT_IMAGE_REGISTRY}/llm-benchmark-sandbox"
+DEFAULT_AGENT_REPO="${DEFAULT_IMAGE_REGISTRY}/llm-benchmark-agent"
+DEFAULT_APP_REPO="${DEFAULT_IMAGE_REGISTRY}/llm-benchmark"
+
+kind_repo() {
+    case "$1" in
+        runner)  printf '%s' "${IMAGE_REPO:-$DEFAULT_IMAGE_REPO}" ;;
+        sandbox) printf '%s' "$DEFAULT_SANDBOX_REPO" ;;
+        agent)   printf '%s' "$DEFAULT_AGENT_REPO" ;;
+        app)     printf '%s' "$DEFAULT_APP_REPO" ;;
+        *)       echo "error: unknown image kind '$1'" >&2; return 1 ;;
+    esac
+}
+
+# --build-arg flags for one image kind, one token per line so a caller can mapfile them. Shared by
+# the build verbs and the docker-args/docker-repo verbs CI uses to drive a remote BuildKit build
+# without duplicating the pin list or the per-image base references.
+build_args_for() {
+    local kind="$1" name version agents
+    version="$(runner_version)"
+
+    load_pins
+    load_agents
+    agents="$(agents_list)"
+
+    for name in "${PIN_NAMES[@]}"; do
+        printf '%s\n' --build-arg
+        printf '%s\n' "${name}=${!name}"
+    done
+    printf '%s\n' --build-arg
+    printf '%s\n' "RUNNER_VERSION=${version}"
+    printf '%s\n' --build-arg
+    printf '%s\n' "INSTALL_CLAUDE=${INSTALL_CLAUDE}"
+    printf '%s\n' --build-arg
+    printf '%s\n' "AGENTS=${agents}"
+
+    case "$kind" in
+        app)
+            printf '%s\n' --build-arg
+            printf '%s\n' "AGENT_IMAGE=$(kind_repo agent):${version}"
+            ;;
+        runner)
+            printf '%s\n' --build-arg
+            printf '%s\n' "AGENT_IMAGE=$(kind_repo agent):${version}"
+            printf '%s\n' --build-arg
+            printf '%s\n' "SANDBOX_IMAGE=$(kind_repo sandbox):${version}"
+            ;;
+    esac
+}
+
+# Platform set to build for this invocation. Without --arch, build for the host (as before).
+build_platforms() {
     local arch="${ARCH:-}"
-    local platforms
-    local platform_args=()
     if [[ -n "$arch" ]]; then
         validate_platforms "$arch" || return 1
-        platforms="$arch"
+        printf '%s' "$arch"
+        return 0
+    fi
+    docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null || true
+}
+
+# Platform set to record in the lock. It describes what a push may publish, so a single-platform
+# local rebuild must not narrow it: keep the previous value unless --arch says otherwise.
+record_platforms() {
+    local arch="${ARCH:-}" prev
+    if [[ -n "$arch" ]]; then
+        printf '%s' "$arch"
+        return 0
+    fi
+    prev="$(sed -n 's/^platforms=//p' "${SCRIPT_DIR}/docker/runner.lock" 2>/dev/null)"
+    printf '%s' "$prev"
+}
+
+# One buildx invocation shared by every image. Extra arguments (build args, named contexts) are
+# appended after the pinned build args.
+buildx_build() {
+    local kind="$1" dockerfile="$2" repo="$3" tag="$4" platforms="$5"
+    shift 5
+    local -a extra=("$@")
+    local version agents name
+    version="$(runner_version)"
+
+    load_pins
+    load_agents
+    agents="$(agents_list)"
+
+    local -a platform_args=()
+    if [[ -n "$platforms" ]]; then
         platform_args=(--platform "$platforms")
-        echo "Building Docker image ${tag} for ${platforms}..." >&2
+        echo "Building ${tag} for ${platforms}..." >&2
         if [[ "$platforms" == *,* ]]; then
             echo "        multi-platform: the result is an OCI index in the local image store" >&2
         fi
     else
-        platforms="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null || true)"
-        echo "Building Docker image ${tag} (host platform${platforms:+: ${platforms}})..." >&2
+        echo "Building ${tag} (host platform)..." >&2
     fi
 
-    load_pins
-    load_agents
-    local version agents
-    version="$(runner_version)"
-    agents="$(agents_list)"
-    local version_tag="${repo}:${version}"
-
     local -a build_args=()
-    local name
-    for name in "${PIN_NAMES[@]}"; do
-        build_args+=(--build-arg "${name}=${!name}")
-    done
-    build_args+=(--build-arg "RUNNER_VERSION=${version}")
-    build_args+=(--build-arg "INSTALL_CLAUDE=${INSTALL_CLAUDE}")
-    build_args+=(--build-arg "AGENTS=${agents}")
+    mapfile -t build_args < <(build_args_for "$kind")
 
     echo "Pinned: go=${GO_VERSION} rust=${RUST_VERSION} uv=${UV_VERSION} gradle=${GRADLE_VERSION}" >&2
     if [[ "${INSTALL_CLAUDE}" == "1" ]]; then
@@ -302,7 +398,7 @@ docker_build() {
     else
         echo "        agents=${agents} (pi=${PI_CODING_AGENT_VERSION}; Claude Code excluded)" >&2
     fi
-    echo "Version: ${version} (also tagged ${version_tag})" >&2
+    echo "Version: ${version} (also tagged ${repo}:${version})" >&2
 
     # --provenance=false: buildx otherwise attaches a provenance attestation whose payload embeds
     # the build timestamp, so the published OCI *index* digest changes on every rebuild even when
@@ -312,15 +408,92 @@ docker_build() {
     docker buildx build \
         "${platform_args[@]}" \
         "${build_args[@]}" \
+        "${extra[@]}" \
         --provenance=false \
         --tag "${tag}" \
-        --tag "${version_tag}" \
-        -f docker/Dockerfile.runner.debian \
+        --tag "${repo}:${version}" \
+        -f "$dockerfile" \
         "${SCRIPT_DIR}/docker"
+}
 
-    # Record the inputs this image was built from. Only reached if the build succeeded.
-    write_runner_lock "$version" "$(docker_input_hash)" "$platforms"
-    echo "Recorded ${version} (${platforms}) in docker/runner.lock" >&2
+record_lock() {
+    local version="$1" recorded="$2"
+    write_runner_lock "$version" "$(docker_input_hash)" "$recorded"
+    echo "Recorded ${version} (${recorded}) in docker/runner.lock" >&2
+}
+
+docker_build_sandbox() {
+    local version platforms recorded repo tag
+    version="$(runner_version)"
+    platforms="$(build_platforms)" || return 1
+    recorded="$(record_platforms)"
+    repo="$(kind_repo sandbox)"
+    tag="${TAG:-${repo}:latest}"
+    buildx_build sandbox "docker/Dockerfile.sandbox" "$repo" "$tag" "$platforms" || return 1
+    record_lock "$version" "$recorded"
+}
+
+docker_build_agent() {
+    local version platforms recorded repo tag
+    version="$(runner_version)"
+    platforms="$(build_platforms)" || return 1
+    recorded="$(record_platforms)"
+    repo="$(kind_repo agent)"
+    tag="${TAG:-${repo}:latest}"
+    buildx_build agent "docker/Dockerfile.agent" "$repo" "$tag" "$platforms" || return 1
+    record_lock "$version" "$recorded"
+}
+
+docker_build_app() {
+    local version platforms recorded repo tag
+    version="$(runner_version)"
+    if [[ ! -f "${SCRIPT_DIR}/target/release/llm-benchmark" ]]; then
+        echo "error: target/release/llm-benchmark is missing — build it first:" >&2
+        echo "       cargo build --release --workspace --locked" >&2
+        return 1
+    fi
+    # The image is a Linux image: a macOS build of the binary cannot run inside it. Warn rather
+    # than refuse, so the Dockerfile can still be validated locally; CI builds on Linux.
+    if command -v file >/dev/null 2>&1 \
+       && ! file -b "${SCRIPT_DIR}/target/release/llm-benchmark" | grep -q ELF; then
+        echo "warning: target/release/llm-benchmark is not a Linux binary; the built image will not" >&2
+        echo "         run it. Build the app image on a Linux host (CI) for a usable artifact." >&2
+    fi
+    platforms="$(build_platforms)" || return 1
+    recorded="$(record_platforms)"
+    repo="$(kind_repo app)"
+    tag="${TAG:-${repo}:latest}"
+    buildx_build app "docker/Dockerfile.app" "$repo" "$tag" "$platforms" \
+        --build-context "bin=${SCRIPT_DIR}/target/release" || return 1
+    record_lock "$version" "$recorded"
+}
+
+# Local runner image: the sandbox toolchains plus the agent, in one container. The cluster never
+# uses it (it injects the agent into a clean sandbox); this is what plain `docker run` uses.
+ensure_image() {
+    local ref="$1" builder="$2"
+    if docker image inspect "$ref" >/dev/null 2>&1; then
+        echo "Using existing ${ref}" >&2
+        return 0
+    fi
+    "$builder"
+}
+
+docker_build() {
+    local version platforms recorded repo tag sandbox agent
+    version="$(runner_version)"
+    platforms="$(build_platforms)" || return 1
+    recorded="$(record_platforms)"
+    repo="$(kind_repo runner)"
+    tag="${TAG:-${repo}:latest}"
+    sandbox="$(kind_repo sandbox):${version}"
+    agent="$(kind_repo agent):${version}"
+
+    ensure_image "$sandbox" docker_build_sandbox || return 1
+    ensure_image "$agent" docker_build_agent || return 1
+
+    buildx_build runner "docker/Dockerfile.runner.debian" "$repo" "$tag" "$platforms" || return 1
+    record_lock "$version" "$recorded"
 }
 
 # Publishing is a separate verb on purpose: building an image and shipping gigabytes to a registry
@@ -422,7 +595,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             --arch)  ARCH="$2";       shift 2 ;;
             --tag)   TAG="$2";        shift 2 ;;
             --image) IMAGE_REPO="$2";  shift 2 ;;
-            docker-build|build|docker-push|push|docker-run|run|docker-verify|verify|cargo|test|lint|clean)
+            docker-build|build|docker-build-sandbox|docker-build-agent|docker-build-app|docker-args|docker-repo|docker-push|push|docker-run|run|docker-verify|verify|cargo|test|lint|clean)
                 COMMAND="$1"
                 shift
                 ;;
@@ -432,6 +605,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 
     case "$COMMAND" in
         docker-build|build)   docker_build ;;
+        docker-build-sandbox) docker_build_sandbox ;;
+        docker-build-agent)   docker_build_agent ;;
+        docker-build-app)     docker_build_app ;;
+        docker-args)          docker_args "$@" ;;
+        docker-repo)          docker_repo "$@" ;;
         docker-push|push)     docker_push ;;
         docker-run|run)       docker_run "$@" ;;
         docker-verify|verify) docker_verify ;;

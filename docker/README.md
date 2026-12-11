@@ -15,7 +15,10 @@ The image is a separate artifact from the binary and is versioned separately —
 
 | File | Purpose |
 | --- | --- |
-| `Dockerfile.runner.debian` | The single runner image definition. |
+| `Dockerfile.sandbox` | The clean toolchain image — **no agent CLI**. |
+| `Dockerfile.agent` | pi + extensions (optionally Claude Code). Small, versioned independently. |
+| `Dockerfile.app` | The binary on top of the agent image (dashboard + harness). |
+| `Dockerfile.runner.debian` | The local convenience image: sandbox + agent assembled in one container. |
 | `pins.env` | Every externally-sourced version. Single source of truth. |
 | `agents.env` | Which optional agents the image packages. A hashed build input. |
 | `pin-agents.sh` | Re-pins the npm packages and lints that nothing is unpinned. |
@@ -27,13 +30,40 @@ because the binary embeds that one at compile time. See [Versioning](#versioning
 
 ## Building
 
+The artifact is three images, so the agent under test is versioned and packaged independently of
+the toolchains it runs in:
+
+| Image | Built by | Used by |
+| --- | --- | --- |
+| `llm-benchmark-sandbox` | `docker-build-sandbox` | the cluster's exercise Jobs (the clean sandbox) |
+| `llm-benchmark-agent` | `docker-build-agent` | injected into the sandbox; also the base of the app image |
+| `llm-benchmark` | `docker-build-app` | the dashboard Deployment and the harness initContainer |
+| `llm-benchmark-runner` | `docker-build` | local `docker run` only (sandbox + agent assembled) |
+
+`llm-benchmark-runner` keeps its historical name so `config.yaml`, `config.example.yaml` and
+`DockerConfig::default_image()` are unchanged; it is the image local runs use.
+
 ```bash
-./build.sh docker-build                            # host platform
+./build.sh docker-build                            # local runner (builds sandbox + agent first)
+./build.sh docker-build-sandbox                    # clean toolchain image
+./build.sh docker-build-agent                      # pi + extensions
+./build.sh docker-build-app                        # binary on the agent image (Linux host)
 ./build.sh docker-build --arch linux/arm64         # explicit platform
 ./build.sh docker-build --arch linux/amd64,linux/arm64   # both, as an OCI index
 ./build.sh docker-build --tag my/runner:test       # primary tag override
 ./build.sh docker-build --image ghcr.io/you/fork   # different repository
 ```
+
+`docker-build` reuses a sandbox or agent image already tagged at the current version; it only
+builds what is missing. `docker-build-app` needs `target/release/llm-benchmark` and a **Linux**
+binary (the image cannot execute a macOS build), so build it on Linux — CI does.
+
+CI (`.forgejo/workflows/docker.yml`) drives the cluster's central BuildKit and pushes each image
+with `docker buildx build --push` — no local image store, so `load: true` / `docker push` do not
+apply. It sets `IMAGE_REGISTRY=forgejo.schell.io/dylan`, builds the arm64 binary in the job pod,
+and reads the build args from `./build.sh docker-args KIND` and the repositories from
+`./build.sh docker-repo KIND`, so the pin list and the per-image base references are not duplicated
+in YAML. `docker-args` prints one token per line; `docker-repo` prints the repository.
 
 Every build tags the image twice: `<image>:<version>` and `<image>:latest`, where `<version>` is the
 project version from `Cargo.toml` and `<image>`

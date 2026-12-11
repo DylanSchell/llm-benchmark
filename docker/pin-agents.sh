@@ -35,7 +35,20 @@ set -euo pipefail
 DOCKER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${DOCKER_DIR}/.." && pwd)"
 PINS="${DOCKER_DIR}/pins.env"
-DOCKERFILE="${DOCKER_DIR}/Dockerfile.runner.debian"
+# The images that install npm packages. The toolchains (sandbox) carry the JS-track test
+# dependencies; the agent image carries the agent CLIs and their extensions. Dockerfile.app and
+# Dockerfile.runner.debian install nothing, so they are not scanned.
+DOCKERFILES=(
+    "${DOCKER_DIR}/Dockerfile.sandbox"
+    "${DOCKER_DIR}/Dockerfile.agent"
+)
+
+dockerfile_content() {
+    local file
+    for file in "${DOCKERFILES[@]}"; do
+        cat "$file"
+    done
+}
 
 # build.sh supplies runner_version / docker_input_hash / write_runner_lock.
 # shellcheck source=../build.sh
@@ -89,6 +102,8 @@ set_pin() {
 # inside a conditional (the optional Claude Code install does): without it, the surrounding shell
 # tokens (`1)`, `esac`, `echo`, `claude`, …) are reported as unpinned packages.
 dockerfile_npm_specs() {
+    local file
+    for file in "${DOCKERFILES[@]}"; do
     awk '
         {
             if (sub(/\\[[:space:]]*$/, "")) { buf = buf $0; next }
@@ -105,15 +120,17 @@ dockerfile_npm_specs() {
             }
             buf = ""
         }
-    ' "$DOCKERFILE"
+    ' "$file"
+    done
 }
 
 lint() {
-    local rc=0 spec var entry key specs
+    local rc=0 spec var entry key specs content
     specs="$(dockerfile_npm_specs)"
+    content="$(dockerfile_content)"
 
     if [[ -z "$specs" ]]; then
-        echo "FAIL: no npm installs found in ${DOCKERFILE##*/} — parser out of date?" >&2
+        echo "FAIL: no npm installs found in the docker/ Dockerfiles — parser out of date?" >&2
         return 1
     fi
 
@@ -129,7 +146,7 @@ lint() {
             echo "FAIL: '${spec}' uses \${${var}}, which is not defined in docker/pins.env" >&2
             rc=1
         fi
-        if ! grep -qE "^ARG ${var}$" "$DOCKERFILE"; then
+        if ! grep -qE "^ARG ${var}$" <<< "$content"; then
             echo "FAIL: '${spec}' uses \${${var}}, which is not declared as an ARG" >&2
             rc=1
         fi
@@ -151,12 +168,12 @@ lint() {
             echo "FAIL: ${var} is not defined in docker/pins.env" >&2
             rc=1
         fi
-        if ! grep -qE "^ARG ${var}$" "$DOCKERFILE"; then
-            echo "FAIL: ${var} is not declared as an ARG in ${DOCKERFILE##*/}" >&2
+        if ! grep -qE "^ARG ${var}$" <<< "$content"; then
+            echo "FAIL: ${var} is not declared as an ARG in the docker/ Dockerfiles" >&2
             rc=1
         fi
-        if ! grep -qF "\${${var}}" "$DOCKERFILE"; then
-            echo "FAIL: ${var} is defined but never used in ${DOCKERFILE##*/}" >&2
+        if ! grep -qF "\${${var}}" <<< "$content"; then
+            echo "FAIL: ${var} is defined but never used in the docker/ Dockerfiles" >&2
             rc=1
         fi
     done
