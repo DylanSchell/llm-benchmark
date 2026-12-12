@@ -20,6 +20,7 @@ use benchmark_types::agent::AgentResult;
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::config::Config;
 use benchmark_types::config::SandboxMode;
+use benchmark_types::util::result_directory;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -624,7 +625,7 @@ impl BenchmarkExecutor {
         model: &str,
     ) -> Option<u64> {
         let results_dir = self.results_dir();
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let result_file = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise_name

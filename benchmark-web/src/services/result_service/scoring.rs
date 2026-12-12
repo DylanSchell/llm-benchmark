@@ -498,7 +498,10 @@ mod tests {
     fn write_runs(dir: &Path, runs: &[FixtureRun]) {
         for run in runs {
             let result = &run.result;
-            let run_dir = dir.join(format!("{}-{}", run.agent, result.model));
+            let run_dir = dir.join(benchmark_types::util::result_directory(
+                run.agent,
+                &result.model,
+            ));
             let target = if result.category == Category::Aoc2015 {
                 run_dir.join("aoc2015")
             } else {

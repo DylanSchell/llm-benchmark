@@ -1,3 +1,22 @@
+# Changelog — v1.6.4: model names containing `/` stay flat in result storage
+
+A model such as `desktop/splash-qwen4-35b` used to become a nested
+`{results_dir}/pi-desktop/splash-qwen4-35b/` directory. The loader only kept the immediate parent
+(`splash-qwen4-35b`), so different agents collided in the cache, and the generated detail/trace
+URLs had an extra path segment and 404ed.
+
+- **Storage** — `benchmark_types::util::result_directory(agent, model)` sanitises both components
+  (`/`, `\`, NUL/control characters, `..`) and is now used by persistence, the runner's result
+  paths, the queue/executor lookups, and the pi trace copy. A slashed model becomes
+  `pi-desktop-splash-qwen4-35b`, never a nested tree.
+- **URLs** — detail and trace links percent-encode each path segment, so the model stays one
+  segment (`/results/pi/desktop%2Fsplash-qwen4-35b/rust/gigasecond`); Axum decodes it back to the
+  original model string.
+- **Lookup** — the trace route looks the cached result up by agent/model/language/exercise instead
+  of reconstructing an internal directory name, so legacy and sanitised directories both work.
+- **Versioning** — source-only change; `docker/runner.lock` moves to 1.6.4 with the unchanged
+  docker-input hash.
+
 # Changelog — v1.6.3: cluster execution (P3) — one Job per exercise, driven by kube exec
 
 Adds the execution boundary that lets the dashboard run exercises on the k3s cluster without a

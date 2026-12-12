@@ -4,7 +4,7 @@ use benchmark_exercises::EmbeddedSource;
 use benchmark_types::agent::{Agent, AgentError, AgentResult};
 use benchmark_types::config::Config;
 use benchmark_types::exercise::{Exercise, ExerciseMetadata};
-use benchmark_types::util::recover_poisoned;
+use benchmark_types::util::{recover_poisoned, result_directory};
 use benchmark_types::ExerciseSource;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -532,7 +532,7 @@ impl ExerciseRunner {
         model: &str,
     ) -> PathBuf {
         let results_dir = &self.config.output.results_dir;
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise_name
@@ -563,7 +563,7 @@ impl ExerciseRunner {
         language: &str,
         exercise: &str,
     ) -> u64 {
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let path = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise

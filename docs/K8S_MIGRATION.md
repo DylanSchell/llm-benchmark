@@ -67,7 +67,8 @@ shared by three separate `docker run` invocations:
 | test verify | `docker run …` (`ReferenceAgent::run_tests_in_docker`) | `{temp}:/workspace` | test stdout, success |
 
 Host-side only afterwards: `collect_pi_trace` copies the JSONL/HTML into
-`results_dir/pi-{model}/`, and `ResultPersister::save_result`
+`results_dir/result_directory("pi", model)/` (a slashed model is sanitised, not nested), and
+`ResultPersister::save_result`
 (`crates/benchmark-core/src/persistence/mod.rs:104`) writes
 `result_{agent}_{lang}_{ex}.json` with the attempts / overwrite-if-faster merge logic.
 The temp dir is deleted. AoC adds `AOC_VALIDATOR_URL` (`http://host.docker.internal:<port>/api/aoc/validate`)

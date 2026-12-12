@@ -45,11 +45,13 @@ Every route, in router order.
 | GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score |
 | GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=`). Exercism only: AoC 2015 results are neither rows nor selectable models |
 | GET | `/exercise-detail` | `exercise_detail` | Exercise detail (legacy) |
-| GET | `/results/{agent}/{dir}/{lang}/{ex}` | `result_detail_page` | One result, full detail |
-| GET | `/results/{agent}/{dir}/{lang}/{ex}/trace` | `result_detail_trace` | The agent trace for one result |
+| GET | `/results/{agent}/{model}/{lang}/{ex}` | `result_detail_page` | One result, full detail |
+| GET | `/results/{agent}/{model}/{lang}/{ex}/trace` | `result_detail_trace` | The agent trace for one result |
 
-`{dir}` is the result directory (`{agent}-{model}`, e.g. `pi-qwen3-coder`), kept as a separate
-path segment from `{agent}` so the URL stays RESTful while the on-disk layout stays flat.
+`{agent}` and `{model}` are separate path segments, e.g. `pi/qwen3-coder`. A model label
+containing `/` is percent-encoded as one segment (`pi/desktop%2Fsplash-qwen4-35b`); Axum decodes
+it back to the original model string. The on-disk directory is sanitised (`{agent}-{model}` with
+`/` replaced by `-`), so the URL never exposes or depends on a nested directory.
 
 ### Benchmark sessions
 

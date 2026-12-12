@@ -3,11 +3,29 @@
 use super::{CachedResult, IndividualResult, ResultFilter, ResultService};
 
 use anyhow::Result;
-use benchmark_types::util::recover_poisoned;
+use benchmark_types::util::{recover_poisoned, result_directory};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
+
+/// Build a public result URL. Every path segment is percent-encoded so a model containing `/`
+/// (e.g. `desktop/splash-qwen4-35b`) stays one segment; the route extractor decodes it back to
+/// the original model string. The on-disk directory is sanitised separately.
+fn result_url(agent: &str, model: &str, language: &str, exercise: &str, trace: bool) -> String {
+    let path = format!(
+        "/results/{}/{}/{}/{}",
+        urlencoding::encode(agent),
+        urlencoding::encode(model),
+        urlencoding::encode(language),
+        urlencoding::encode(exercise)
+    );
+    if trace {
+        format!("{path}/trace")
+    } else {
+        path
+    }
+}
 
 impl ResultService {
     /// Check if a cached result matches every filter in `filter`.
@@ -37,16 +55,22 @@ impl ResultService {
         metadata.insert("directory".to_string(), cached.directory.clone());
         metadata.insert(
             "detailUrl".to_string(),
-            format!(
-                "/results/{}/{}/{}/{}",
-                cached.agent, cached.model, cached.language, cached.exercise
+            result_url(
+                &cached.agent,
+                &cached.model,
+                &cached.language,
+                &cached.exercise,
+                false,
             ),
         );
         metadata.insert(
             "traceUrl".to_string(),
-            format!(
-                "/results/{}/{}/{}/{}/trace",
-                cached.agent, cached.model, cached.language, cached.exercise
+            result_url(
+                &cached.agent,
+                &cached.model,
+                &cached.language,
+                &cached.exercise,
+                true,
             ),
         );
         metadata.insert("path".to_string(), cached.path.clone());
@@ -196,19 +220,19 @@ impl ResultService {
 
                 results.push(IndividualResult {
                     filename: cached_result.filename.clone(),
-                    detail_url: format!(
-                        "/results/{}/{}/{}/{}",
-                        cached_result.agent,
-                        cached_result.model,
-                        cached_result.language,
-                        cached_result.exercise
+                    detail_url: result_url(
+                        &cached_result.agent,
+                        &cached_result.model,
+                        &cached_result.language,
+                        &cached_result.exercise,
+                        false,
                     ),
-                    trace_url: format!(
-                        "/results/{}/{}/{}/{}/trace",
-                        cached_result.agent,
-                        cached_result.model,
-                        cached_result.language,
-                        cached_result.exercise
+                    trace_url: result_url(
+                        &cached_result.agent,
+                        &cached_result.model,
+                        &cached_result.language,
+                        &cached_result.exercise,
+                        true,
                     ),
                     path: cached_result.path.clone(),
                     agent: cached_result.agent.clone(),
@@ -285,6 +309,40 @@ impl ResultService {
     pub fn get_result_by_key(&self, key: &str) -> Option<HashMap<String, String>> {
         let cached = recover_poisoned(self.cached_results.read());
         cached.get(key).map(Self::to_metadata_map)
+    }
+
+    /// Get trace content for a result identified by its public fields, rather than by
+    /// reconstructing the internal directory name. This keeps trace lookup working for legacy
+    /// nested directories and for sanitised flat ones alike.
+    pub fn get_trace_content_for(
+        &self,
+        agent: &str,
+        model: &str,
+        language: &str,
+        exercise: &str,
+    ) -> Result<Option<String>> {
+        let key = {
+            let cached = recover_poisoned(self.cached_results.read());
+            cached
+                .values()
+                .find(|c| {
+                    c.agent == agent
+                        && c.model == model
+                        && c.language == language
+                        && c.exercise == exercise
+                })
+                .map(|c| format!("{}/{}/{}", c.directory, c.language, c.exercise))
+        };
+        match key {
+            Some(key) => self.get_trace_content(&key),
+            None => {
+                info!(
+                    "TRACE MISS: no cached result for agent='{}' model='{}' language='{}' exercise='{}'",
+                    agent, model, language, exercise
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Get the rendered HTML trace for a result.
@@ -388,7 +446,7 @@ impl ResultService {
         language: &str,
         results_dir: &Path,
     ) -> bool {
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let result_path = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise_name
@@ -418,5 +476,28 @@ impl ResultService {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::result_url;
+
+    #[test]
+    fn result_url_percent_encodes_model_slashes() {
+        assert_eq!(
+            result_url(
+                "pi",
+                "desktop/splash-qwen4-35b",
+                "rust",
+                "gigasecond",
+                false
+            ),
+            "/results/pi/desktop%2Fsplash-qwen4-35b/rust/gigasecond"
+        );
+        assert_eq!(
+            result_url("pi", "desktop/splash-qwen4-35b", "rust", "gigasecond", true),
+            "/results/pi/desktop%2Fsplash-qwen4-35b/rust/gigasecond/trace"
+        );
     }
 }
