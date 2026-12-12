@@ -4,7 +4,7 @@ use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFacto
 use benchmark_types::agent::{Agent, AgentError, AgentResult};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
-use benchmark_types::util::recover_poisoned;
+use benchmark_types::util::{recover_poisoned, result_directory};
 use benchmark_types::ExerciseSource;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -274,7 +274,7 @@ impl PiAgent {
             if file_name.ends_with(".jsonl") {
                 // Copy JSONL trace files — NO agent in trace filename (per Java convention)
                 let target_name = format!("trace_{}_{}.jsonl", exercise.language, exercise.name);
-                let target_dir = results_dir.join(format!("pi-{}", model));
+                let target_dir = results_dir.join(result_directory("pi", model));
                 let _ = fs::create_dir_all(&target_dir);
                 let target_path = target_dir.join(&target_name);
                 fs::copy(path, &target_path)?;
@@ -285,7 +285,7 @@ impl PiAgent {
                     "log_pi_{}_{}_{}",
                     exercise.language, exercise.name, file_name
                 );
-                let target_dir = results_dir.join(format!("pi-{}", model));
+                let target_dir = results_dir.join(result_directory("pi", model));
                 let _ = fs::create_dir_all(&target_dir);
                 let target_path = target_dir.join(&target_name);
                 let _ = fs::copy(path, &target_path);
@@ -382,7 +382,7 @@ impl PiAgent {
                     // Copy to results directory with standard naming
                     let html_target_name =
                         format!("trace_{}_{}.html", exercise.language, exercise.name);
-                    let target_dir = results_dir.join(format!("pi-{}", model));
+                    let target_dir = results_dir.join(result_directory("pi", model));
                     let _ = fs::copy(&host_html_file, target_dir.join(&html_target_name));
                     info!(
                         "Copied HTML trace to results directory: {}",

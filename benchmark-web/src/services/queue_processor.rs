@@ -10,6 +10,7 @@ use crate::services::session_manager::SessionManager;
 use anyhow::Result;
 use benchmark_core::exercise_runner::ExerciseRunner;
 use benchmark_types::config::QuickBenchConfig;
+use benchmark_types::util::result_directory;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -383,7 +384,7 @@ impl QueueProcessor {
         language: &str,
         exercise: &str,
     ) -> u64 {
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let path = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise

@@ -50,6 +50,10 @@ Result directories are named `{agent}-{model}`:
 - **agent**: `reference`, `pi` or `claude`
 - **model**: the model label from `--model` or `model` in `config.yaml`. The reference agent always
   records `reference` here, because it does not call a model at all
+- A model label containing `/` is sanitised in the directory name: `/` (and `\`, NUL/control
+  characters, `..`) become `-`. For example `desktop/splash-qwen4-35b` is stored under
+  `pi-desktop-splash-qwen4-35b/`, never a nested `pi-desktop/splash-qwen4-35b/` tree. The original
+  label stays in the result JSON and in URLs.
 
 ### Examples
 

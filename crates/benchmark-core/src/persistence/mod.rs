@@ -1,4 +1,5 @@
 use benchmark_types::agent::AgentResult;
+use benchmark_types::util::result_directory;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ impl ResultPersister {
         results_dir: &Path,
     ) -> Result<PathBuf, std::io::Error> {
         // Compute the subdirectory: {agent}-{model}
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let target_dir = results_dir.join(&subdir);
         fs::create_dir_all(&target_dir)?;
 
@@ -182,7 +183,7 @@ impl ResultPersister {
         results_dir: &Path,
     ) -> Result<PathBuf, std::io::Error> {
         // Compute the subdirectory: {agent}-{model}
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let target_dir = results_dir.join(&subdir);
         fs::create_dir_all(&target_dir)?;
 
@@ -228,7 +229,7 @@ impl ResultPersister {
         language: &str,
         results_dir: &Path,
     ) -> bool {
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let result_path = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise_name
@@ -245,7 +246,7 @@ impl ResultPersister {
         language: &str,
         results_dir: &Path,
     ) -> bool {
-        let subdir = format!("{}-{}", agent_name, model);
+        let subdir = result_directory(agent_name, model);
         let result_path = results_dir.join(&subdir).join(format!(
             "result_{}_{}_{}.json",
             agent_name, language, exercise_name
@@ -412,6 +413,30 @@ mod tests {
         assert!(temp_dir.exists());
 
         let _ = std::fs::remove_dir_all(temp_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn test_save_result_sanitises_slashed_model() {
+        let persister = ResultPersister::new();
+        let temp_dir = create_temp_dir();
+        let result = create_test_result("test", "rust", true);
+
+        let saved_path = persister
+            .save_result(&result, "pi", "desktop/splash-qwen4-35b", &temp_dir)
+            .unwrap();
+
+        assert_eq!(
+            saved_path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "pi-desktop-splash-qwen4-35b"
+        );
+        assert!(!temp_dir.join("pi-desktop").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

@@ -622,7 +622,8 @@ impl OutputConfig {
         } else {
             "unknown"
         };
-        let model_part = if !model.is_empty() { model } else { "default" };
+        let model_part =
+            crate::util::sanitize_path_component(if !model.is_empty() { model } else { "default" });
 
         // Sort languages alphabetically and join with hyphens
         let mut sorted_langs = languages.to_vec();

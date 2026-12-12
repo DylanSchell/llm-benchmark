@@ -265,6 +265,18 @@ impl BenchmarkService {
         self.result_service.get_trace_content(key)
     }
 
+    /// Get trace content for a result identified by its public agent/model/language/exercise.
+    pub fn get_trace_content_for(
+        &self,
+        agent: &str,
+        model: &str,
+        language: &str,
+        exercise: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.result_service
+            .get_trace_content_for(agent, model, language, exercise)
+    }
+
     /// Calculate composite scores for results.
     pub fn calculate_scores(
         &self,

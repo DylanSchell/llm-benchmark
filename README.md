@@ -321,7 +321,7 @@ harness driving it from the app pod, results on a Longhorn volume) is documented
 
 ## Results
 
-Results land in a subdirectory of `output.results_dir` named after the agent and model — `{agent}-{model}`, so `reference-reference` or `pi-qwen3-coder`:
+Results land in a subdirectory of `output.results_dir` named after the agent and model — `{agent}-{model}`, so `reference-reference` or `pi-qwen3-coder`. A `/` in the model label is replaced by `-` in the directory name (the original label stays in the result JSON), so `desktop/splash-qwen4-35b` becomes `pi-desktop-splash-qwen4-35b`:
 
 ```
 benchmark-results/

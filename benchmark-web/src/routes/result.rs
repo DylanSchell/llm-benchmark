@@ -218,7 +218,7 @@ pub async fn result_detail_page(
 ) -> axum::response::Html<String> {
     // Internal implementation detail: reconstruct directory name for cache lookup
     // This is NOT exposed in the URL - the URL keeps agent and model separate
-    let dir = format!("{}-{}", agent, model);
+    let dir = benchmark_types::util::result_directory(&agent, &model);
     tracing::debug!(
         "RESULT DETAIL: agent={}, model={}, internal_dir={}, lang={}, ex={}",
         agent,
@@ -283,11 +283,12 @@ pub async fn result_detail_trace(
     Extension(state): Extension<AppState>,
     Path((agent, model, lang, ex)): Path<(String, String, String, String)>,
 ) -> impl IntoResponse {
-    // Internal: reconstruct directory name for cache key lookup
-    // URL keeps agent and model separate; directory is an implementation detail
-    let dir = format!("{}-{}", agent, model);
-    let key = format!("{}/{}/{}", dir, lang, ex);
-    match state.service.get_trace_content(&key) {
+    // Look the result up by its public fields. Reconstructing an internal directory name is
+    // fragile: a model containing `/` used to produce a nested directory and a different key.
+    match state
+        .service
+        .get_trace_content_for(&agent, &model, &lang, &ex)
+    {
         Ok(Some(content)) => (
             axum::http::StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -345,4 +346,45 @@ pub fn register(app: Router<()>) -> Router<()> {
         .route("/recent-results-fragment", get(recent_results_fragment))
         .route("/api/individual-results", get(get_individual_results))
         .route("/exercise-detail", get(exercise_detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn encoded_model_slash_stays_one_path_segment() {
+        let app: Router<()> = Router::new().route(
+            "/results/{agent}/{model}/{lang}/{ex}",
+            get(
+                |Path((agent, model, lang, ex)): Path<(String, String, String, String)>| async move {
+                    format!("{agent}|{model}|{lang}|{ex}")
+                },
+            ),
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/results/pi/desktop%2Fsplash-qwen4-35b/rust/gigasecond")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).unwrap(),
+            "pi|desktop/splash-qwen4-35b|rust|gigasecond"
+        );
+    }
 }
