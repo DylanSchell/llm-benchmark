@@ -162,7 +162,9 @@ It stays the same binary and becomes a scheduler + UI:
 7. deletes the Job (or lets its bounded sleep + TTL collect it if the app lost track).
 
 RBAC: ServiceAccount + Role for `jobs` (create/get/list/delete), `pods` (get/list, to learn the
-pod name/IP), `pods/exec` (create), `pods/log`.
+pod name/IP), `pods/exec` (**get + create**), `pods/log`. The exec subresource authorizes as
+`get` in this cluster even though the client opens the stream with POST; `create` alone returns
+403 and every in-cluster exercise fails at the first exec.
 
 ---
 
@@ -289,9 +291,13 @@ non-empty default so `CONFIG_PATH` is honoured. Versions 1.6.1 and 1.6.2 respect
    local `docker run` (`reference`/`rust`/`alphametics`), and three ignored live-cluster tests
    (`live_pod_sandbox_creates_execs_and_collects`,
    `live_reference_exercise_runs_in_a_pod`,
-   `live_mirror_assets_are_injected_and_reachable`) pass. The full web path was also exercised
-   from a host binary against the cluster: schedule -> session -> Job -> result file, with the
-   Job and pod deleted afterwards.
+   `live_mirror_assets_are_injected_and_reachable`) pass. The full web path was exercised both
+   from a host binary and from the deployed app pod: schedule -> session -> Job -> test run ->
+   result file, with the Job and pod deleted afterwards.
+7. Rollout: merged as v1.6.3, CI built the arm64 app image, Flux pinned the digest, the configmap
+   was flipped to `cluster` + mirror on, and the app pod restarted. A live in-cluster
+   `reference`/`rust`/`alphametics` run completed (`cargo test` passed in 22 s) and its Job/pod
+   were deleted.
 
 Config keys are documented in `docs/CONFIGURATION.md`:
 
@@ -351,6 +357,13 @@ workspace, org secrets, deploy lane.
   `activeDeadlineSeconds`/`ttlSecondsAfterFinished` collect; the next app does not know its name.
 - **Cluster Job cleanup on cancel**: the app deletes the Job when the token fires or the
   whole-command timeout expires. The pod's own `sleep 3600` is the fallback, not the normal path.
+  A *failed* exec still relies on Drop (a spawned delete); a failed Job whose pod outlives the app
+  is bounded by the same sleep/deadline. An error-path delete is a follow-up.
+- **Retry timeout for the reference agent**: `compute_retry_timeout` uses the previous result's
+  `duration`, which for the reference agent is the 3 ms file copy, so `retry=true` caps the
+  container at 1 s and the test command is killed. Pre-existing (local and cluster); fix by
+  returning `None` for `agent_name == "reference"`. Validation of the in-cluster run used a
+  temporary duration override to avoid it.
 - **Dependency mirror is a runtime dependency**: with `sandbox.mode: cluster` and
   `docker.dependency_mirror.enabled: true`, the app refuses to start if `/deps` assets are missing
   or `/healthz` is down. Cluster results are only comparable with mirrored local results.
