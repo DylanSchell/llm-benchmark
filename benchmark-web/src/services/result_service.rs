@@ -536,6 +536,20 @@ mod tests {
         assert_eq!(result.model_time_ms, 1900);
         assert_eq!(result.tool_time_ms, 300);
         drop(cached);
+
+        // The backfill is persisted: remove the trace, reload, and the fields remain.
+        let patched = std::fs::read_to_string(run_dir.join("result_pi_rust_leap.json")).unwrap();
+        assert!(patched.contains("\"model_time_ms\": 1900"));
+        assert!(patched.contains("\"tool_time_ms\": 300"));
+        std::fs::remove_file(run_dir.join("trace_rust_leap.jsonl")).unwrap();
+        let reloaded = ResultService::empty(dir.clone());
+        reloaded.load_all_results();
+        let cached = benchmark_types::util::recover_poisoned(reloaded.cached_results.read());
+        let result = cached.get("pi-sonnet/rust/leap").expect("reloaded result");
+        assert_eq!(result.model_time_ms, 1900);
+        assert_eq!(result.tool_time_ms, 300);
+        drop(cached);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
