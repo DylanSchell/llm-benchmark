@@ -5,9 +5,9 @@
 # share the agent image's base or the runner sandbox's base: pi is copied out of the agent image
 # and runs on trixie.
 #
-# It is used twice in the cluster:
-#   * the dashboard Deployment runs `llm-benchmark web` from it;
-#   * the harness initContainer copies /usr/local/bin/llm-benchmark out of it into the sandbox.
+# It is used once in the cluster: the dashboard Deployment runs `llm-benchmark web` from it. The
+# harness stays in the app pod and drives each exercise Job with the kube exec API; it is never
+# injected into the sandbox (the agent image is).
 #
 # pi is inherited from the agent image on purpose: ResultService shells out to `pi --export` on
 # demand for historical JSONL traces that have no HTML, and the dashboard must keep serving them.

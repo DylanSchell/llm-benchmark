@@ -77,6 +77,27 @@ api_key: ""
 # are left alone. Minimum 120: 200 GB of weights at ~2 GB/s is already ~100 s.
 model_load_timeout_secs: 600
 
+# Where exercise commands run.
+#
+# local (default) keeps the historical `docker run` path. cluster runs one Kubernetes Job per
+# exercise and drives it with the kube exec API; it is only meaningful inside the app pod, which
+# carries the ServiceAccount and RBAC. In cluster mode the pod cannot resolve host.docker.internal,
+# so set OPENAI_BASE_URL under docker.environment (or inference_endpoint) to the endpoint the pod
+# can reach.
+sandbox:
+  mode: "local"
+  # Clean toolchain image for an exercise pod (no agent CLI). Unused locally.
+  # image: "forgejo.schell.io/dylan/llm-benchmark-sandbox:latest"
+  # Agent image injected into the pod's /agent and /agent-ext emptyDirs.
+  # agent_image: "forgejo.schell.io/dylan/llm-benchmark-agent:latest"
+  # namespace: "llm-benchmark"
+  # service_account: "llm-benchmark"
+  # image_pull_secret: "forgejo-registry"
+  # Upper bound on one exercise pod, enforced by activeDeadlineSeconds.
+  # job_timeout_secs: 3600
+  # How long a finished Job lingers before Kubernetes deletes it.
+  # job_ttl_secs: 300
+
 # Docker configuration
 docker:
   # Name of the custom Docker image with build tools
@@ -163,6 +184,30 @@ docker:
 These variables reach the agent CLI *inside* the container, so they are not interchangeable
 with the host-side `inference_endpoint`. See
 [Two places an endpoint lives](#two-places-an-endpoint-lives).
+
+### `sandbox`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `mode` | string | `local` | `local` = `docker run`; `cluster` = one Job per exercise driven by kube exec |
+| `image` | string | `forgejo.schell.io/dylan/llm-benchmark-sandbox:latest` | Clean toolchain image for an exercise pod. Required in cluster mode |
+| `agent_image` | string | `forgejo.schell.io/dylan/llm-benchmark-agent:latest` | Agent image whose pi + extensions are injected into the pod. Required in cluster mode |
+| `namespace` | string | `llm-benchmark` | Namespace the Jobs are created in. Required in cluster mode |
+| `service_account` | string | `llm-benchmark` | ServiceAccount the exercise pod runs as |
+| `image_pull_secret` | string | `forgejo-registry` | Registry pull secret named by the Job; empty means none |
+| `job_timeout_secs` | int | `3600` | Upper bound on one exercise pod (`activeDeadlineSeconds`). Minimum 10 in cluster mode |
+| `job_ttl_secs` | int | `300` | How long a finished Job lingers before Kubernetes deletes it |
+
+Cluster mode is a runtime decision, not a deployment detail: it changes *where* commands execute,
+so results from a cluster run are only comparable with other runs on the same cluster. The app
+creates one Job per exercise and keeps the harness itself; the sandbox image carries no agent. The
+agent image is injected by an initContainer. The app deletes the Job after collecting the result;
+a lost app leaves a pod bounded by `sleep 3600`, `activeDeadlineSeconds` and the TTL.
+
+In cluster mode the pod is on another node, where `host.docker.internal` does not resolve. Set
+`docker.environment`'s `OPENAI_BASE_URL` (or `ANTHROPIC_BASE_URL` for an Anthropic-family model)
+to the endpoint the pod can reach; when it is unset, the app uses `inference_endpoint` verbatim
+rather than the docker default.
 
 ### `output`
 
@@ -290,8 +335,10 @@ Also available: `llm-benchmark report` and `llm-benchmark token-report`.
 
 ## Validation
 
-`Config::validate()` runs on `run` (not on `web`) and exits 1 with a message. The complete set
-of rules:
+`Config::validate()` runs on `run` and exits 1 with a message. `web` also runs it when
+`sandbox.mode` is `cluster` (an empty image or namespace would fail at the first Job); a local
+dashboard keeps its historical tolerance for a partially-written config. The complete set of
+rules:
 
 | Rule | Message |
 |---|---|
@@ -300,6 +347,13 @@ of rules:
 | `docker.timeout >= 10` | `docker.timeout must be at least 10 seconds, got: {n}` |
 | `docker.memory` non-empty | `docker.memory is required` |
 | `output.results_dir` non-empty | `output.results_dir is required` |
+| cluster: `sandbox.image` non-empty | `sandbox.image is required` |
+| cluster: `sandbox.agent_image` non-empty | `sandbox.agent_image is required` |
+| cluster: `sandbox.namespace` non-empty | `sandbox.namespace is required` |
+| cluster: `sandbox.job_timeout_secs >= 10` | `sandbox.job_timeout_secs must be at least 10 seconds, got: {n}` |
+
+The cluster rules run only when `sandbox.mode` is `cluster`, so a local install keeps validating
+with the defaults that never mention a Job.
 
 Nothing else is validated: a nonexistent `results_dir` is created on demand, `docker.memory`
 is not checked against Docker's syntax, and `inference_endpoint` is not checked for

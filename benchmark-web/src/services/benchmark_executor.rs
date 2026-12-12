@@ -2,6 +2,7 @@
 //! Executes benchmark runs for a given session.
 //! Integrates with benchmark-core's ExerciseRunner and ResultPersister.
 
+use crate::cluster::{PodDependencyMirror, PodSandboxConfig, PodSandboxFactory};
 use crate::models::session::BenchmarkSession;
 use crate::models::status::RunStatus;
 use crate::services::result_service::ResultService;
@@ -13,10 +14,12 @@ use benchmark_core::agent::{
 use benchmark_core::docker::DockerClient;
 use benchmark_core::exercise_runner::ExerciseRunner;
 use benchmark_core::persistence::ResultPersister;
+use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_types::agent::Agent;
 use benchmark_types::agent::AgentResult;
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::config::Config;
+use benchmark_types::config::SandboxMode;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -63,10 +66,14 @@ struct RunRequest<'a> {
 #[derive(Clone)]
 pub struct BenchmarkExecutor {
     config: ExecutorConfig,
-    pub(crate) docker_client: Arc<DockerClient>,
+    /// Local `docker run` or cluster pod; agents ask it for one sandbox per exercise.
+    sandbox_factory: Arc<dyn SandboxFactory>,
     pub(crate) exercise_runner: Arc<ExerciseRunner>,
     pub(crate) persister: Arc<ResultPersister>,
     config_ref: Arc<Config>,
+    /// The validator URL the agent sees: host.docker.internal locally, the Service DNS name
+    /// in cluster mode.
+    aoc_validator_url: String,
     result_service: Option<Arc<ResultService>>,
 }
 
@@ -89,20 +96,73 @@ impl BenchmarkExecutor {
         benchmark_core::endpoint::resolve_endpoints(&mut loaded).await;
         let config_ref = Arc::new(loaded);
 
+        // Local web startup has historically tolerated a partially-written config; cluster mode
+        // must not, because an empty image or namespace would fail at the first Job. Validate
+        // only in cluster mode so a local dashboard keeps starting on a bare install.
+        if config_ref.sandbox.mode == SandboxMode::Cluster {
+            config_ref
+                .validate()
+                .context("cluster sandbox configuration is invalid")?;
+        }
+
         let docker_config = benchmark_core::docker::DockerConfig::from(&config_ref.docker);
         let docker_client = Arc::new(DockerClient::new(docker_config));
+
+        // The execution boundary is chosen once at startup. Local mode keeps the historical
+        // DockerClient path; cluster mode creates one Job per exercise and drives it by exec.
+        let sandbox_factory: Arc<dyn SandboxFactory> = match config_ref.sandbox.mode {
+            SandboxMode::Local => Arc::new(DockerSandboxFactory::new((*docker_client).clone())),
+            SandboxMode::Cluster => {
+                let mut environment = docker_client.get_config().environment().clone();
+                // `DockerConfig::from` fills in a `host.docker.internal:8080` default for the
+                // container-on-the-host case. A pod on another node cannot resolve that name, so
+                // when the user has not set OPENAI_BASE_URL explicitly, use the configured
+                // inference endpoint verbatim.
+                if !config_ref
+                    .docker
+                    .environment_map()
+                    .contains_key("OPENAI_BASE_URL")
+                {
+                    if let Some(endpoint) = config_ref.inference_endpoint.as_ref() {
+                        environment.insert("OPENAI_BASE_URL".to_string(), endpoint.clone());
+                    }
+                }
+                let mut pod_config =
+                    PodSandboxConfig::from_config(&config_ref.sandbox, environment)
+                        .with_per_command_timeout(config_ref.docker.per_command_timeout);
+                if let Some(mirror) =
+                    PodDependencyMirror::from_config(&config_ref.docker.dependency_mirror)
+                {
+                    pod_config = pod_config.with_dependency_mirror(mirror);
+                }
+                Arc::new(
+                    PodSandboxFactory::new(pod_config)
+                        .await
+                        .context("failed to initialise cluster sandbox mode")?,
+                )
+            }
+        };
+
         let exercise_runner = Arc::new(ExerciseRunner::new_with_docker(
             config_ref.clone(),
             Arc::clone(&docker_client),
         ));
         let persister = Arc::new(ResultPersister::new());
 
+        let aoc_validator_url = match config_ref.sandbox.mode {
+            SandboxMode::Local => crate::services::aoc_validator::validator_url(config.web_port),
+            SandboxMode::Cluster => {
+                crate::services::aoc_validator::validator_url_in_cluster(config.web_port)
+            }
+        };
+
         Ok(Self {
             config,
-            docker_client,
+            sandbox_factory,
             exercise_runner,
             persister,
             config_ref,
+            aoc_validator_url,
             result_service: None,
         })
     }
@@ -157,18 +217,21 @@ impl BenchmarkExecutor {
             // Create agent based on agent name, wiring up message processors for streaming
             let agent: Arc<dyn Agent + Send + Sync> = match agent_name.as_str() {
                 "reference" => {
-                    let ref_agent = ReferenceAgent::new((*self.docker_client).clone());
+                    let ref_agent =
+                        ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
                     ref_agent.set_output_consumer(output_consumer);
                     Arc::new(ref_agent)
                 }
                 "pi" => {
-                    let mut pi_agent = PiAgent::new((*self.docker_client).clone());
+                    let mut pi_agent =
+                        PiAgent::with_sandbox_factory(self.sandbox_factory.clone());
                     let pi_processor = PiMessageProcessor::new(Some(output_consumer));
                     pi_agent.set_message_processor(pi_processor);
                     Arc::new(pi_agent)
                 }
                 _ => {
-                    let mut claude_agent = ClaudeAgent::new((*self.docker_client).clone());
+                    let mut claude_agent =
+                        ClaudeAgent::with_sandbox_factory(self.sandbox_factory.clone());
                     let claude_processor = ClaudeMessageProcessor::new(Some(output_consumer));
                     claude_agent.set_message_processor(claude_processor);
                     Arc::new(claude_agent)
@@ -461,7 +524,7 @@ impl BenchmarkExecutor {
             .unwrap_or_else(|| "benchmark".to_string());
         let day = benchmark_types::aoc::AocDay::new(day_num, user);
 
-        let validator_url = crate::services::aoc_validator::validator_url(self.config.web_port);
+        let validator_url = self.aoc_validator_url.clone();
         session.emit_output(&format!(
             "Running AoC day {} (user={})\n",
             day.day, day.user

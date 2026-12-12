@@ -6,6 +6,7 @@ pub mod exercise_runner;
 pub mod model_load;
 pub mod parallel;
 pub mod persistence;
+pub mod sandbox;
 
 use crate::agent::{ClaudeAgent, PiAgent, ReferenceAgent};
 use crate::docker::{DockerClient, DockerConfig};

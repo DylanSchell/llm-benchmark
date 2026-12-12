@@ -1,3 +1,27 @@
+# Changelog — v1.6.3: cluster execution (P3) — one Job per exercise, driven by kube exec
+
+Adds the execution boundary that lets the dashboard run exercises on the k3s cluster without a
+docker daemon: `sandbox.mode: cluster` creates one Kubernetes Job per exercise, injects pi from the
+agent image with an initContainer, and drives the pod with the kube exec API.
+
+- **Sandbox trait** — `benchmark-core/src/sandbox.rs` names the three operations the agents used
+  from `DockerClient` (`run`, `run_with_callback`, `run_with_env`) plus the environment accessor.
+  `DockerSandbox`/`DockerSandboxFactory` delegate byte-for-byte to today's `docker run`; local mode
+  is unchanged.
+- **Cluster path** — `benchmark-web/src/cluster/` builds the Job, tars the materialised exercise
+  into `/workspace`, streams stdout/stderr into the existing message processors, enforces the
+  per-Bash-call watchdog with a kube-exec `pkill`, tars the result/traces back out, and deletes the
+  Job. A lost app leaves a pod bounded by `sleep 3600`, `activeDeadlineSeconds` and the TTL.
+- **AoC validator** — a pod cannot resolve `host.docker.internal`, so cluster runs use the dashboard
+  Service DNS name (`http://llm-benchmark:<port>/api/aoc/validate`).
+- **Dependency mirror** — the app tars the Gradle init script and Maven settings from `/deps` into
+  each pod and sets `LLMB_DEP_MIRROR_URL`; the mirror is an in-cluster nginx Deployment with a
+  Longhorn cache PVC.
+- **Config** — new `sandbox` block (`mode`, images, namespace, ServiceAccount, pull secret, Job
+  timeout, TTL). Cluster rules validate only in cluster mode, so a local install keeps its defaults.
+- **Versioning** — source-only change; `docker/runner.lock` moves to 1.6.3 with the unchanged
+  docker-input hash.
+
 # Changelog — v1.6.2: `web` honours CONFIG_PATH
 
 `--config` had `default_value = "config.yaml"`, so the flag always looked passed and

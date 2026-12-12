@@ -84,6 +84,15 @@ pub fn validator_url(web_port: u16) -> String {
     format!("http://host.docker.internal:{web_port}/api/aoc/validate")
 }
 
+/// The validator URL as a pod in the same namespace reaches it.
+///
+/// A pod cannot resolve `host.docker.internal` (that name is Docker's, injected into containers on
+/// the host). The dashboard's Service is `llm-benchmark` in the namespace the Jobs run in, so the
+/// cluster path uses the Service DNS name and the same port.
+pub fn validator_url_in_cluster(web_port: u16) -> String {
+    format!("http://llm-benchmark:{web_port}/api/aoc/validate")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +155,14 @@ mod tests {
             validator_url(8081),
             "http://host.docker.internal:8081/api/aoc/validate"
         );
+    }
+
+    #[test]
+    fn cluster_validator_url_uses_the_service_dns_name() {
+        assert_eq!(
+            validator_url_in_cluster(8081),
+            "http://llm-benchmark:8081/api/aoc/validate"
+        );
+        assert!(!validator_url_in_cluster(8081).contains("host.docker.internal"));
     }
 }

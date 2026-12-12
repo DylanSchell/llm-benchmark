@@ -1,13 +1,14 @@
 # Migrating llm-benchmark to the k3s cluster
 
-Status: **P1 and P2 done (2026-12-11); P3 next.** Images are pushed, the dashboard is live at
-`llm-benchmark.schell.io` with the canonical results copied, and CI runs green on the Forgejo
-runner. This is the migration record; the cluster-side infrastructure (runner, BuildKit, registry,
+Status: **P1, P2 and P3 done (2026-12-12); P4 optional.** Images are pushed, the dashboard is live
+at `llm-benchmark.schell.io` with the canonical results copied, CI runs green on the Forgejo
+runner, and cluster execution (one Job per exercise, driven by kube exec) is implemented and
+validated against the live cluster. This is the migration record; the cluster-side infrastructure (runner, BuildKit, registry,
 Flux) is documented in the home-network repo:
 [`docs/k8s-cluster.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-cluster.md)
 and [`docs/k8s-build-handoff.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-build-handoff.md).
 
-## Current state (2026-12-11)
+## Current state (2026-12-12)
 
 | Piece | State |
 |---|---|
@@ -16,7 +17,7 @@ and [`docs/k8s-build-handoff.md`](https://git.schell.io/dylan/home-network/src/b
 | Results | 5.7 GB / 18176 files copied into the 20 Gi PVC at `/data/results`; the dashboard renders the copied models. The loader is memory-hungry: 1 Gi OOMKilled it, the Deployment limit is now 4 Gi. |
 | Runner | `capacity: 6`; each job pod requests 1 CPU / 2 Gi and may burst to 4 CPU / 4 Gi; BuildKit cache PVC 40 Gi. |
 | CI | `ci.yml` + `docker.yml` green on the k3s runner; `main` protected (no direct push; 1 approval; admins bypass). |
-| P3 | not started; see the design below. |
+| P3 | done: `Sandbox`/`SandboxFactory`, `PodSandbox`, `benchmark-web/src/cluster/`, `sandbox.mode: cluster`; dependency mirror manifests; AoC validator on Service DNS; local regression run. |
 
 Scope: run the dashboard and exercise execution on the k3s cluster (Turing Pi, arm64),
 managed by Flux from `thecollective-gitops`, while keeping the local `docker` execution
@@ -255,20 +256,56 @@ Two fixes landed during bring-up: the app image moved to `debian:trixie-slim` (t
 glibc >= 2.39, bookworm has 2.36) with pi copied out of the agent image; and `--config` lost its
 non-empty default so `CONFIG_PATH` is honoured. Versions 1.6.1 and 1.6.2 respectively.
 
-**P3 — runtime.** The settled shape: one Job per exercise (sandbox image, pi injected via
-initContainer, `sleep 3600` main container, `backoffLimit: 0`, `activeDeadlineSeconds`,
-`ttlSecondsAfterFinished`); the harness stays in the app pod and drives it with the kube exec API
-(materialise, pi, tests, collect).
+**P3 — runtime.** Done. The shape that landed:
 
-1. `Sandbox` trait: `run`, `run_with_callback`, `run_with_env` (the three methods the agents use);
-   `DockerSandbox` = today's `DockerClient`, unchanged; `PodSandbox` = kube exec in the exercise
-   pod (stream stdout, `exec pkill` watchdog, exec tar in/out).
-2. `benchmark-web/src/services/job_scheduler.rs`: `ExecutionMode::{Local, Cluster}`; Job creation
-   with the injected agent + workspace emptyDir; exec materialise/pi/tests/collect; cancellation
-   = delete the Job; gate serialisation.
-3. Dependency mirror Deployment + assets injected into the sandbox; AoC validator URL in-cluster;
-   endpoint config for `https://llama-swap.schell.io/v1`.
-4. Local-mode regression: `cargo test --workspace` plus a real local `docker run`.
+1. `crates/benchmark-core/src/sandbox.rs` defines `Sandbox` (`run`, `run_with_callback`,
+   `run_with_env`, `environment`) and `SandboxFactory` (`create`, `environment`).
+   `DockerSandbox`/`DockerSandboxFactory` delegate to today's `DockerClient`; the agents
+   (`reference`, `pi`, `claude`) now hold a factory and create one sandbox at the start of
+   `run_exercise_with_timeout`, so a cluster run gets a fresh Job per exercise even when the agent
+   object is cloned by `run_all_exercises`.
+2. `benchmark-web/src/cluster/` implements `PodSandboxFactory`/`PodSandbox`:
+   - `job.rs` builds the Job (`backoffLimit: 0`, `activeDeadlineSeconds`, `ttlSecondsAfterFinished`,
+     initContainer copying `/opt/pi` and `/opt/agent-ext`, `sleep 3600` sandbox container);
+   - `exec.rs` wraps the kube exec API (streaming lines, exit code from the exec status cause,
+     stdin for tar);
+   - `tar.rs` tars the host workspace into `/workspace` and `.pi`/`.claude` into `/home/runner`,
+     then collects them back after each command;
+   - the per-Bash-call watchdog reuses `StreamParser` with a `ProcessKiller` that execs `pkill`
+     in the pod;
+   - cancellation and a whole-command timeout delete the Job; `Drop` deletes it on normal exit.
+3. Dependency mirror: `apps/llm-benchmark/dependency-mirror-*.yaml` in `thecollective-gitops`
+   deploy nginx with a 20 Gi Longhorn cache and a Service at
+   `http://llm-benchmark-dependency-mirror:8088/maven2`. The app mounts the Gradle init script and
+   Maven settings from a ConfigMap at `/deps`, and `PodSandbox` tars them into each pod before the
+   first command and sets `LLMB_DEP_MIRROR_URL`. The factory probes `/healthz` at startup.
+4. AoC: cluster runs use `http://llm-benchmark:<port>/api/aoc/validate` (Service DNS), because a
+   pod cannot resolve `host.docker.internal`.
+5. Endpoint: the configmap sets `OPENAI_BASE_URL=https://llama-swap.schell.io/v1` (and
+   `ANTHROPIC_BASE_URL` for the Anthropic passthrough); the executor replaces the docker default
+   only when the user has not set `OPENAI_BASE_URL` explicitly.
+6. Regression: `cargo test --workspace --lib --bins --tests --locked`, `./build.sh lint`, a real
+   local `docker run` (`reference`/`rust`/`alphametics`), and two ignored live-cluster tests
+   (`live_pod_sandbox_creates_execs_and_collects`,
+   `live_reference_exercise_runs_in_a_pod`) both pass.
+
+Config keys are documented in `docs/CONFIGURATION.md`:
+
+```yaml
+sandbox:
+  mode: "cluster"          # local (default) or cluster
+  image: "…-sandbox:1.6.2"
+  agent_image: "…-agent:1.6.2"
+  namespace: "llm-benchmark"
+  service_account: "llm-benchmark"
+  image_pull_secret: "forgejo-registry"
+  job_timeout_secs: 3600
+  job_ttl_secs: 300
+```
+
+Cluster-mode validation runs only when `sandbox.mode` is `cluster`, so a local install keeps the
+fresh-install defaults valid. The app image must be rebuilt (v1.6.3) before the configmap is
+switched to `mode: cluster`.
 
 **P4 — thecollective onboarding** (optional, last): repo into the collective's project store /
 workspace, org secrets, deploy lane.
@@ -286,7 +323,13 @@ workspace, org secrets, deploy lane.
 - **Dependency mirror**: `config.yaml` has it enabled and the repo states mirrored ≠ unmirrored.
   Cluster runs need the mirror Deployment (or they are not comparable).
 - **Session loss**: sessions/queue are in-memory; an app roll loses them, while the Job keeps
-  running and still writes artifacts.
+  running and still writes artifacts. A lost app also leaves a bounded pod (`sleep 3600`) that
+  `activeDeadlineSeconds`/`ttlSecondsAfterFinished` collect; the next app does not know its name.
+- **Cluster Job cleanup on cancel**: the app deletes the Job when the token fires or the
+  whole-command timeout expires. The pod's own `sleep 3600` is the fallback, not the normal path.
+- **Dependency mirror is a runtime dependency**: with `sandbox.mode: cluster` and
+  `docker.dependency_mirror.enabled: true`, the app refuses to start if `/deps` assets are missing
+  or `/healthz` is down. Cluster results are only comparable with mirrored local results.
 - **Capacity**: SWE-Lite's ~300 instance images at 1.5–4 GB are ~0.5–1 TB in the forgejo registry
   (mac-mini-desktop has ~1 TB free); full SWE-bench does not fit. Lite barely does.
 - **Licensing**: publishable images are pi-only (`INSTALL_CLAUDE=0`); the Claude agent stays local.

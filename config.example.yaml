@@ -24,6 +24,27 @@ api_key: ""
 # already ~100 s before the context is even allocated.
 model_load_timeout_secs: 600
 
+# Where exercise commands run.
+#
+# local (default) keeps the historical `docker run` path. cluster runs one Kubernetes Job per
+# exercise and drives it with the kube exec API; it is only meaningful inside the app pod, which
+# carries the ServiceAccount and RBAC. In cluster mode the pod cannot resolve host.docker.internal,
+# so set OPENAI_BASE_URL under docker.environment (or inference_endpoint) to the endpoint the pod
+# can reach.
+sandbox:
+  mode: "local"
+  # Clean toolchain image for an exercise pod (no agent CLI). Unused locally.
+  # image: "forgejo.schell.io/dylan/llm-benchmark-sandbox:latest"
+  # Agent image injected into the pod's /agent and /agent-ext emptyDirs.
+  # agent_image: "forgejo.schell.io/dylan/llm-benchmark-agent:latest"
+  # namespace: "llm-benchmark"
+  # service_account: "llm-benchmark"
+  # image_pull_secret: "forgejo-registry"
+  # Upper bound on one exercise pod, enforced by activeDeadlineSeconds.
+  # job_timeout_secs: 3600
+  # How long a finished Job lingers before Kubernetes deletes it.
+  # job_ttl_secs: 300
+
 # Docker configuration
 docker:
   # Name of the custom Docker image with build tools

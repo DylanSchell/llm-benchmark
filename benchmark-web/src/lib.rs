@@ -2,6 +2,7 @@
 //! Axum-based web server with REST API and SSE streaming.
 
 mod assets;
+mod cluster;
 mod config;
 mod metrics;
 mod models;

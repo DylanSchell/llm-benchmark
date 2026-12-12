@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
@@ -6,6 +7,60 @@ use tracing::{debug, info, warn};
 /// Live tool-call timers: `(tool_call_id, original_command, started_at)`. A `None` id marks a
 /// timer started without one, which can only be cancelled FIFO-style.
 type ActiveTimers = std::sync::Arc<Mutex<Vec<(Option<String>, String, tokio::time::Instant)>>>;
+
+/// Where a timed-out command is killed.
+///
+/// The watchdog's timer logic is shared by both execution paths; only the mechanism differs. A
+/// local run execs `pkill` into its container; a cluster run execs the same command into the
+/// exercise pod. Keeping this a trait avoids teaching the watchdog about Kubernetes.
+#[async_trait::async_trait]
+pub trait ProcessKiller: Send + Sync {
+    /// SIGTERM then SIGKILL processes whose command line matches `pattern`.
+    ///
+    /// `pattern` is already regex-escaped; implementations must not re-escape it.
+    async fn terminate(&self, pattern: &str) -> Result<(), anyhow::Error>;
+}
+
+/// Kills processes inside a Docker container with `docker exec`.
+#[derive(Debug, Clone)]
+pub struct DockerProcessKiller {
+    container: String,
+}
+
+impl DockerProcessKiller {
+    pub fn new(container: impl Into<String>) -> Self {
+        Self {
+            container: container.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessKiller for DockerProcessKiller {
+    async fn terminate(&self, pattern: &str) -> Result<(), anyhow::Error> {
+        let _ = docker_exec(
+            &self.container,
+            &[
+                "sh",
+                "-c",
+                &format!("pkill -TERM -f '{}' 2>/dev/null || true", pattern),
+            ],
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+
+        docker_exec(
+            &self.container,
+            &[
+                "sh",
+                "-c",
+                &format!("pkill -9 -f '{}' 2>/dev/null || true", pattern),
+            ],
+        )
+        .await
+    }
+}
 
 /// Watches for Bash tool calls that exceed a configured timeout and kills them
 /// inside the Docker container using `docker exec`.
@@ -21,8 +76,11 @@ type ActiveTimers = std::sync::Arc<Mutex<Vec<(Option<String>, String, tokio::tim
 /// before the call finishes, the watchdog terminates the matching process inside
 /// the container.
 pub struct CommandWatchdog {
-    container_name: String,
+    /// Human-readable target, used in log lines (container name or pod name).
+    label: String,
     timeout_secs: u32,
+    /// How a timed-out process is killed. Shared with every clone.
+    killer: std::sync::Arc<dyn ProcessKiller>,
     /// Maps tool call id -> (original_command, start_time).
     /// The id uniquely identifies the tool call (Claude `tool_use.id` /
     /// pi `toolCall.id`); `None` marks timers started without an id, which
@@ -41,12 +99,29 @@ impl CommandWatchdog {
     /// * `container_name` - The Docker container to exec into for killing processes.
     /// * `timeout_secs` - Maximum seconds allowed for any single Bash tool call.
     pub fn new(container_name: &str, timeout_secs: u32) -> Self {
+        Self::with_killer(
+            container_name,
+            Arc::new(DockerProcessKiller::new(container_name)),
+            timeout_secs,
+        )
+    }
+
+    /// Create a watchdog whose timed-out commands are killed by `killer`.
+    ///
+    /// `label` names the target in log lines. This is the constructor a cluster sandbox uses with
+    /// a kube-exec killer.
+    pub fn with_killer(
+        label: &str,
+        killer: std::sync::Arc<dyn ProcessKiller>,
+        timeout_secs: u32,
+    ) -> Self {
         let active_timers = std::sync::Arc::new(Mutex::new(Vec::new()));
 
         // Spawn a periodic ticker to call check_timeouts every ~1s.
         let wd_for_ticker = Self {
-            container_name: container_name.to_string(),
+            label: label.to_string(),
             timeout_secs,
+            killer: killer.clone(),
             active_timers: active_timers.clone(),
             ticker_handle: std::sync::Arc::new(Mutex::new(None)),
         };
@@ -58,8 +133,9 @@ impl CommandWatchdog {
         });
 
         Self {
-            container_name: container_name.to_string(),
+            label: label.to_string(),
             timeout_secs,
+            killer,
             active_timers,
             ticker_handle: std::sync::Arc::new(Mutex::new(Some(ticker_handle))),
         }
@@ -199,46 +275,22 @@ impl CommandWatchdog {
         // Escape regex metacharacters for pkill -f
         let pattern = regex::escape(&pattern);
 
-        // Phase 1: SIGTERM
         info!(
-            "Sending SIGTERM to process matching '{}' in container '{}'",
+            "Killing process matching '{}' in '{}'",
             crate::safe_truncate(line, 100),
-            self.container_name
+            self.label
         );
 
-        let _term_result = docker_exec(
-            &self.container_name,
-            &[
-                "sh",
-                "-c",
-                &format!("pkill -TERM -f '{}' 2>/dev/null || true", pattern),
-            ],
-        )
-        .await;
-
-        // Phase 2: SIGKILL after brief grace
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-
-        let kill_result = docker_exec(
-            &self.container_name,
-            &[
-                "sh",
-                "-c",
-                &format!("pkill -9 -f '{}' 2>/dev/null || true", pattern),
-            ],
-        )
-        .await;
-
-        match kill_result {
+        match self.killer.terminate(&pattern).await {
             Ok(_) => {
                 info!(
-                    "Killed process matching '{}' in container '{}' via SIGKILL",
+                    "Killed process matching '{}' in '{}'",
                     crate::safe_truncate(line, 100),
-                    self.container_name
+                    self.label
                 );
             }
             Err(e) => {
-                warn!("Failed to SIGKILL process matching '{}': {}", line, e);
+                warn!("Failed to kill process matching '{}': {}", line, e);
             }
         }
     }
@@ -265,9 +317,9 @@ impl CommandWatchdog {
 
         for (_i, original) in &timed_out {
             warn!(
-                "Command watchdog timeout: killing process matching '{}' in container '{}'",
+                "Command watchdog timeout: killing process matching '{}' in '{}'",
                 crate::safe_truncate(original, 120),
-                self.container_name
+                self.label
             );
             self.kill_process_by_command(original).await;
         }
@@ -336,8 +388,9 @@ impl CommandWatchdog {
     /// Clone the inner state for use in spawned tasks.
     fn clone_inner(&self) -> Self {
         Self {
-            container_name: self.container_name.clone(),
+            label: self.label.clone(),
             timeout_secs: self.timeout_secs,
+            killer: self.killer.clone(),
             active_timers: self.active_timers.clone(),
             ticker_handle: std::sync::Arc::new(Mutex::new(None)),
         }
@@ -347,8 +400,9 @@ impl CommandWatchdog {
 impl Clone for CommandWatchdog {
     fn clone(&self) -> Self {
         Self {
-            container_name: self.container_name.clone(),
+            label: self.label.clone(),
             timeout_secs: self.timeout_secs,
+            killer: self.killer.clone(),
             active_timers: self.active_timers.clone(),
             ticker_handle: std::sync::Arc::new(Mutex::new(None)),
         }
@@ -371,7 +425,7 @@ impl Drop for CommandWatchdog {
 impl std::fmt::Debug for CommandWatchdog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandWatchdog")
-            .field("container_name", &self.container_name)
+            .field("label", &self.label)
             .field("timeout_secs", &self.timeout_secs)
             .finish()
     }
