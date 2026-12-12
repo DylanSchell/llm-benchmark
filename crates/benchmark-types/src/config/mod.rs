@@ -28,6 +28,10 @@ pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
 
+    /// Where exercise commands run: local `docker run` or a kube-exec pod in the cluster.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+
     #[serde(default = "default_parallelism")]
     pub parallelism: u32,
 
@@ -80,6 +84,131 @@ fn default_parallelism() -> u32 {
     1
 }
 
+/// Where an exercise's commands execute.
+///
+/// `Local` is the historical `docker run` path and stays byte-for-byte unchanged. `Cluster` runs
+/// one Job per exercise and drives it with the kube exec API; it is only meaningful inside the
+/// app pod, which is where the ServiceAccount and RBAC live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxMode {
+    #[default]
+    Local,
+    Cluster,
+}
+
+impl std::str::FromStr for SandboxMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "cluster" => Ok(Self::Cluster),
+            other => Err(format!(
+                "Unsupported sandbox mode: '{}'. Supported: local, cluster",
+                other
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => write!(f, "local"),
+            Self::Cluster => write!(f, "cluster"),
+        }
+    }
+}
+
+/// Cluster execution settings, used only when `sandbox.mode` is `cluster`.
+///
+/// The images are separate on purpose: the sandbox image carries the language toolchains and no
+/// agent, the agent image carries pi and its extensions. The app injects the agent into the
+/// sandbox with an initContainer. See docs/K8S_MIGRATION.md.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SandboxConfig {
+    /// `local` (default) or `cluster`.
+    #[serde(default)]
+    pub mode: SandboxMode,
+
+    /// Clean toolchain image for an exercise pod. Unused in local mode.
+    #[serde(default = "default_sandbox_image")]
+    pub image: String,
+
+    /// Agent image injected into the pod's `/agent` and `/agent-ext` emptyDirs.
+    #[serde(default = "default_agent_image")]
+    pub agent_image: String,
+
+    /// Namespace the Jobs are created in.
+    #[serde(default = "default_cluster_namespace")]
+    pub namespace: String,
+
+    /// ServiceAccount the pod runs as (only for image-pull and exec RBAC; the app does the exec).
+    #[serde(default = "default_cluster_service_account")]
+    pub service_account: String,
+
+    /// Registry pull secret referenced by the Job. Empty means "no imagePullSecrets".
+    #[serde(default = "default_cluster_pull_secret")]
+    pub image_pull_secret: String,
+
+    /// Upper bound on a single exercise pod, enforced by `activeDeadlineSeconds`.
+    #[serde(default = "default_cluster_job_timeout")]
+    pub job_timeout_secs: u32,
+
+    /// How long a finished Job lingers before Kubernetes deletes it.
+    #[serde(default = "default_cluster_job_ttl")]
+    pub job_ttl_secs: u32,
+}
+
+fn default_sandbox_image() -> String {
+    "forgejo.schell.io/dylan/llm-benchmark-sandbox:latest".to_string()
+}
+
+fn default_agent_image() -> String {
+    "forgejo.schell.io/dylan/llm-benchmark-agent:latest".to_string()
+}
+
+fn default_cluster_namespace() -> String {
+    "llm-benchmark".to_string()
+}
+
+fn default_cluster_service_account() -> String {
+    "llm-benchmark".to_string()
+}
+
+fn default_cluster_pull_secret() -> String {
+    "forgejo-registry".to_string()
+}
+
+fn default_cluster_job_timeout() -> u32 {
+    3600
+}
+
+fn default_cluster_job_ttl() -> u32 {
+    300
+}
+
+// Hand-written rather than derived, per the rule at the top of this file: `derive(Default)` would
+// ignore every `#[serde(default = "...")]` above, which is exactly the fresh-install bug this
+// file exists to prevent.
+#[allow(clippy::derivable_impls)]
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::Local,
+            image: default_sandbox_image(),
+            agent_image: default_agent_image(),
+            namespace: default_cluster_namespace(),
+            service_account: default_cluster_service_account(),
+            image_pull_secret: default_cluster_pull_secret(),
+            job_timeout_secs: default_cluster_job_timeout(),
+            job_ttl_secs: default_cluster_job_ttl(),
+        }
+    }
+}
+
 /// The endpoint used when nothing is configured and no local server answers the probe.
 /// Also the first port the probe tries after 8000.
 pub fn default_inference_endpoint() -> String {
@@ -90,6 +219,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            sandbox: SandboxConfig::default(),
             parallelism: default_parallelism(),
             docker: DockerConfig::default(),
             output: OutputConfig::default(),
@@ -142,6 +272,18 @@ pub enum ConfigError {
 
     #[error("output.results_dir is required")]
     ResultsDirMissing,
+
+    #[error("sandbox.image is required")]
+    SandboxImageMissing,
+
+    #[error("sandbox.agent_image is required")]
+    SandboxAgentImageMissing,
+
+    #[error("sandbox.namespace is required")]
+    SandboxNamespaceMissing,
+
+    #[error("sandbox.job_timeout_secs must be at least {minimum} seconds, got {value}")]
+    SandboxJobTimeoutTooLow { minimum: u32, value: u32 },
 
     /// Enabled without a URL is not a half-configured mirror, it is a mirror that will fail
     /// every exercise in the suite, so it is rejected at startup rather than at first resolve.
@@ -244,6 +386,26 @@ impl Config {
         // Validate output configuration
         if self.output.results_dir.as_os_str().is_empty() {
             return Err(ConfigError::ResultsDirMissing);
+        }
+
+        // Cluster settings are only checked when cluster mode is selected; a local install must
+        // keep validating with defaults that never mention a cluster.
+        if self.sandbox.mode == SandboxMode::Cluster {
+            if self.sandbox.image.trim().is_empty() {
+                return Err(ConfigError::SandboxImageMissing);
+            }
+            if self.sandbox.agent_image.trim().is_empty() {
+                return Err(ConfigError::SandboxAgentImageMissing);
+            }
+            if self.sandbox.namespace.trim().is_empty() {
+                return Err(ConfigError::SandboxNamespaceMissing);
+            }
+            if self.sandbox.job_timeout_secs < 10 {
+                return Err(ConfigError::SandboxJobTimeoutTooLow {
+                    minimum: 10,
+                    value: self.sandbox.job_timeout_secs,
+                });
+            }
         }
 
         Ok(())
@@ -967,6 +1129,54 @@ mod tests {
         assert!(config.model.is_none());
         assert!(config.api_key.is_none());
         assert_eq!(config.model_load_timeout_secs, 600);
+
+        assert_eq!(
+            config.sandbox.mode,
+            SandboxMode::Local,
+            "a fresh install must not silently try to create Jobs"
+        );
+        assert_eq!(config.sandbox.image, default_sandbox_image());
+        assert_eq!(config.sandbox.agent_image, default_agent_image());
+        assert_eq!(config.sandbox.namespace, "llm-benchmark");
+        assert_eq!(config.sandbox.job_timeout_secs, 3600);
+        assert_eq!(config.sandbox.job_ttl_secs, 300);
+    }
+
+    #[test]
+    fn sandbox_mode_parses_and_defaults_to_local() {
+        assert_eq!(
+            "cluster".parse::<SandboxMode>().unwrap(),
+            SandboxMode::Cluster
+        );
+        assert_eq!("local".parse::<SandboxMode>().unwrap(), SandboxMode::Local);
+        assert!("kubernetes".parse::<SandboxMode>().is_err());
+
+        let parsed: Config = serde_yaml::from_str("sandbox:\n  mode: cluster").unwrap();
+        assert_eq!(parsed.sandbox.mode, SandboxMode::Cluster);
+        let parsed: Config = serde_yaml::from_str("parallelism: 1").unwrap();
+        assert_eq!(parsed.sandbox.mode, SandboxMode::Local);
+    }
+
+    /// Cluster mode has its own startup rules; a local config must keep validating with the
+    /// cluster defaults that never mention a Job.
+    #[test]
+    fn cluster_sandbox_settings_are_validated_only_in_cluster_mode() {
+        Config::default()
+            .validate()
+            .expect("local defaults are valid");
+
+        let mut cluster = Config::default();
+        cluster.sandbox.mode = SandboxMode::Cluster;
+        cluster
+            .validate()
+            .expect("the documented cluster defaults are valid");
+
+        cluster.sandbox.agent_image = String::new();
+        let error = cluster.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("sandbox.agent_image"),
+            "the error must name the field, got: {error}"
+        );
     }
 
     /// A model swap must be allowed to take minutes: with a few hundred GB of weights on

@@ -53,9 +53,9 @@ The runner image is built and versioned independently of the binaries; see
 |---|---|---|
 | `src/` (root) | Launcher binary | `Cli`/`Commands` (clap), `src/web.rs` maps web flags to env vars |
 | `benchmark-cli` | One-shot CLI runner | `RunArgs`, `runner::create_agent` |
-| `benchmark-web` | Axum dashboard | `AppState`, services, routes, `metrics`, `assets` |
+| `benchmark-web` | Axum dashboard | `AppState`, services, routes, `cluster` (Job + kube exec), `metrics`, `assets` |
 | `crates/benchmark-types` | Shared types, no I/O | `config`, `exercise`, `agent`, `exercise_source`, `cancellation`, `reasoning`, `model`, `util` |
-| `crates/benchmark-core` | Execution engine | `docker`, `exercise_runner`, `agent`, `endpoint`, `parallel`, `persistence` |
+| `crates/benchmark-core` | Execution engine | `docker`, `sandbox`, `exercise_runner`, `agent`, `endpoint`, `parallel`, `persistence` |
 | `crates/benchmark-exercises` | Embedded exercise bundle | `EmbeddedSource` (`rust-embed`), `build.rs` |
 | `crates/benchmark-exercises-build` | Build-time exercise assembler | fetch, prune, lock, verify |
 | `benchmark-reporter` | Markdown report generator | `ReportArgs` |
@@ -119,6 +119,8 @@ benchmark-web/src/
                            # result_service/, benchmark_service
     result_service/        # mod.rs (types + cache), load.rs, query.rs,
                            # statistics.rs, scoring.rs, trace.rs
+  cluster/                 # mod.rs (PodSandbox/Factory), job.rs (Job manifest),
+                           # exec.rs (kube exec), tar.rs (workspace sync)
 
 crates/benchmark-types/src/
   config/mod.rs            # Config and friends, defaults, validation
@@ -136,6 +138,7 @@ crates/benchmark-core/src/
   agent/{reference,claude,pi}.rs + *_message_processor.rs
   agent/{exercise_files,test_patches}.rs
   docker/{client,stream_parser,watchdog}.rs
+  sandbox.rs              # Sandbox/SandboxFactory trait, DockerSandbox
   endpoint.rs              # local model-server discovery
   model_load.rs            # pre-exercise "is the model resident?" gate
   parallel/mod.rs          # ParallelExecutor (semaphore)
@@ -315,12 +318,19 @@ means touching all three.
 coordinates `SessionManager`, `QueueProcessor`, `ResultService` and `ExerciseRunner`. Handlers hold
 `AppState` and never reach into a subservice directly.
 
-### 3. Infrastructure boundary — `DockerClient`
+### 3. Infrastructure boundary — `Sandbox` over `DockerClient`
 
-All container interaction goes through `benchmark-core/src/docker/client.rs`, which builds and
-spawns the `docker` CLI. Agents receive a `DockerClient` and never build a command line
-themselves. The trade-off is deliberate: keeping the CLI means inheriting registry auth, the
-credential helper, streaming and `host.docker.internal` rather than reimplementing them.
+`benchmark-core/src/sandbox.rs` names the execution boundary: `Sandbox` has the three operations
+the agents used from `DockerClient` (`run`, `run_with_callback`, `run_with_env`) plus
+`environment`, and `SandboxFactory` creates one sandbox per exercise. Agents hold a factory and
+build a `SandboxCommand`; they never construct a `docker run` or a kube exec request.
+
+`DockerSandbox`/`DockerSandboxFactory` delegate to `benchmark-core/src/docker/client.rs`, which
+builds and spawns the `docker` CLI. That keeps the local path byte-for-byte as it was: registry
+auth, the credential helper, streaming and `host.docker.internal` are inherited rather than
+reimplemented. `PodSandbox` (`benchmark-web/src/cluster/`) implements the same trait with the
+kube exec API: one Job per exercise, tar in/out of the pod workspace, a kube-exec `pkill`
+watchdog, and Job deletion on cancel or drop.
 
 ### 4. Semaphore-bounded concurrency — `ParallelExecutor`
 
@@ -365,6 +375,11 @@ Worth being explicit about, because the previous revision implied otherwise:
   The client pre-pulls through `ensure_image_present` so the download is not charged against the
   run's timeout, with its own budget (`docker.pull_timeout`, default 1800s).
 - One container per exercise, one `docker run` process per exercise.
+
+In cluster mode the same contract is a Job plus execs: the sandbox image is the Job's container
+(`sleep 3600`), pi is injected from the agent image by an initContainer, the app tars the exercise
+into `/workspace`, and the per-Bash-call watchdog execs `pkill` in the pod. See
+[docs/K8S_MIGRATION.md](K8S_MIGRATION.md).
 
 Timeouts, from shortest to longest:
 
@@ -443,9 +458,9 @@ value), and the exercise manifest is checked the same way.
 |---|---|---|
 | Unit tests | `#[cfg(test)]` in each crate | Config defaults and validation, endpoint probing against real ephemeral TCP servers, the model-load gate against a fake llama-swap, container-state classification, the exercise assembler, mode restoration, template rendering |
 | Integration tests | `benchmark-web/tests/` | `template_rendering.rs`, and `html_equality.rs`, which spawns a real server and compares rendered HTML |
-| Network-gated tests | `benchmark-exercises-build` | Cloning a pinned track; the fidelity check against a local polyglot checkout |
+| Network-gated tests | `benchmark-exercises-build`, `benchmark-web/src/cluster/` | Cloning a pinned track; the fidelity check against a local polyglot checkout; two live-cluster tests (Job create/exec/tar and a reference exercise in a pod) |
 
-Current count: **403 tests pass — 245 unit and 158 integration — with 10 `#[ignore]`d** (some need
+Current count: **454 tests pass — 294 unit and 160 integration — with 11 `#[ignore]`d** (some need
 network, one needs a `POLYGLOT_DIR` checkout of the aggregator this project deliberately does not
 use).
 
@@ -490,6 +505,9 @@ ghcr.io/dylanschell/llm-benchmark-runner:<version>          sandbox + agent, loc
   `config.yaml`/`DockerConfig::default_image()`; the cluster uses the three separate images.
   The sandbox/agent/app images are built arm64 for the cluster by CI; the local runner is
   published multi-arch (`linux/amd64`, `linux/arm64`) as an OCI index.
+- Cluster execution uses those three images directly: `sandbox.mode: cluster` creates one Job per
+  exercise from the sandbox image, injects pi/extensions from the agent image, and the app pod
+  (app image) drives it with kube exec. `llm-benchmark-runner` is never used in the cluster.
 - `Cargo.toml` is the single source of truth for the version; `docker/runner.lock` pairs the image
   inputs with it, and `build.sh docker-verify` fails if the two disagree. A version bump therefore
   requires an image rebuild.

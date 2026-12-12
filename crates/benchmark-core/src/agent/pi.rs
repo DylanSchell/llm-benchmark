@@ -1,5 +1,6 @@
 use crate::agent::{reference::ReferenceAgent, PiMessageProcessor};
 use crate::docker::DockerClient;
+use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFactory};
 use benchmark_types::agent::{Agent, AgentError, AgentResult};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
@@ -15,16 +16,23 @@ use walkdir::WalkDir;
 /// Pi agent that uses the pi coding agent to solve exercises.
 /// Extends ReferenceAgent behavior with Pi-specific setup.
 pub struct PiAgent {
-    docker_client: DockerClient,
+    sandbox_factory: Arc<dyn SandboxFactory>,
     message_processor: Arc<Mutex<PiMessageProcessor>>,
     /// Session cancellation signal — aborts in-flight Docker runs when fired.
     cancellation_token: Mutex<Option<CancellationToken>>,
 }
 
 impl PiAgent {
+    /// Create a local (`docker run`) pi agent. Kept as the convenience constructor the CLI and
+    /// tests use; cluster callers use [`Self::with_sandbox_factory`].
     pub fn new(docker_client: DockerClient) -> Self {
+        Self::with_sandbox_factory(Arc::new(DockerSandboxFactory::new(docker_client)))
+    }
+
+    /// Create a pi agent over any sandbox factory (local docker or cluster pod).
+    pub fn with_sandbox_factory(sandbox_factory: Arc<dyn SandboxFactory>) -> Self {
         Self {
-            docker_client,
+            sandbox_factory,
             message_processor: Arc::new(Mutex::new(PiMessageProcessor::new(None))),
             cancellation_token: Mutex::new(None),
         }
@@ -69,8 +77,9 @@ impl PiAgent {
         let pi_agent_dir = temp_work_dir.join(".pi").join("agent");
         fs::create_dir_all(&pi_agent_dir)?;
 
-        // Read environment configuration from Docker config
-        let env_vars = self.docker_client.get_config().environment().clone();
+        // Read environment configuration from the sandbox. A local docker factory returns the
+        // DockerConfig environment; a cluster factory returns the pod's environment.
+        let env_vars = self.sandbox_factory.environment().clone();
 
         // Claude/Opus/Sonnet/Haiku models are routed through the llama-swap
         // Anthropic Messages passthrough; everything else keeps using the
@@ -232,6 +241,7 @@ impl PiAgent {
     /// Collects trace information from pi session files and exports to HTML.
     async fn collect_pi_trace(
         &self,
+        sandbox: &Arc<dyn Sandbox>,
         temp_work_dir: &Path,
         results_dir: &Path,
         exercise: &Exercise,
@@ -323,22 +333,25 @@ impl PiAgent {
                 // Run: pi --export <jsonl_file> <html_file>
                 // No .pi volume mount — just /workspace where the JSONL was copied.
                 let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
-                let export_result = self
-                    .docker_client
-                    .run_command_with_limits_and_volume(
-                        None,
-                        Some("/workspace"),
-                        &[
-                            "pi",
-                            "--export",
-                            container_jsonl_path.to_str().unwrap(),
-                            container_html_path.to_str().unwrap(),
-                        ],
-                        Some(60),
-                        None,
-                        Some(&temp_work_dir.to_string_lossy()),
+                let host_dir = temp_work_dir.to_string_lossy().to_string();
+                let export_command = [
+                    "pi",
+                    "--export",
+                    container_jsonl_path.to_str().unwrap(),
+                    container_html_path.to_str().unwrap(),
+                ];
+                let export_result = sandbox
+                    .run(SandboxCommand {
+                        container_image: None,
+                        work_dir: Some("/workspace"),
+                        command: &export_command,
+                        prompt: None,
+                        timeout_seconds: Some(60),
+                        memory_limit: None,
+                        volume_host_dir: Some(&host_dir),
+                        enable_pi_volume: false,
                         cancellation,
-                    )
+                    })
                     .await;
 
                 if let Ok(ref result) = export_result {
@@ -398,6 +411,21 @@ impl PiAgent {
         Ok(html_traces.first().cloned().unwrap_or_default())
     }
 
+    /// The npm global root holding pi's extensions inside this sandbox.
+    ///
+    /// The local runner image installs them under `/usr/lib/node_modules` (Debian NodeSource's
+    /// global root). The cluster sandbox injects the agent image's extensions into
+    /// `/agent-ext/lib/node_modules` and names it with `LLMB_PI_NPM_GLOBAL`, because mounting an
+    /// emptyDir over `/usr/lib/node_modules` would hide the JavaScript toolchain's own global
+    /// packages (jest, babel) that the sandbox image installs there.
+    fn npm_global(&self) -> String {
+        self.sandbox_factory
+            .environment()
+            .get("LLMB_PI_NPM_GLOBAL")
+            .cloned()
+            .unwrap_or_else(|| "/usr/lib/node_modules".to_string())
+    }
+
     /// Builds the command line arguments for invoking pi.
     /// Includes --thinking flag when thinking_level is specified.
     /// Extensions are loaded via --extension flags pointing to globally installed npm packages.
@@ -411,8 +439,8 @@ impl PiAgent {
         // Package "pi" fields from package.json:
         //   @mrclrchtr/supi-bash-timeout: extensions: ["./src/extension.ts"]
         // Debian NodeSource installs to /usr/lib/node_modules (not /usr/local).
-        // This must match the npm global root inside the Debian runner image.
-        const NPM_GLOBAL: &str = "/usr/lib/node_modules";
+        // This must match the npm global root inside the sandbox.
+        let npm_global = self.npm_global();
 
         let mut command = vec![
             "pi".to_string(),
@@ -426,7 +454,7 @@ impl PiAgent {
             model.to_string(),
             // bash-timeout extension — injects default timeouts on bash tool calls
             "--extension".to_string(),
-            format!("{NPM_GLOBAL}/@mrclrchtr/supi-bash-timeout/src/extension.ts"),
+            format!("{npm_global}/@mrclrchtr/supi-bash-timeout/src/extension.ts"),
         ];
 
         // Add thinking level if specified
@@ -478,6 +506,9 @@ impl Agent for PiAgent {
         // Create models.json with the correct model + thinking level.
         self.create_models_json(work_dir, model, thinking_level)?;
 
+        // One sandbox per AoC day.
+        let sandbox = self.sandbox_factory.create().await?;
+
         // Build and run the pi command.
         let command = self.build_pi_command(&prompt, model, thinking_level);
         let prompt_arg = command.last().map(|s| s.as_str());
@@ -499,22 +530,24 @@ impl Agent for PiAgent {
         let mut extra_env = std::collections::HashMap::new();
         extra_env.insert("AOC_VALIDATOR_URL".to_string(), validator_url.to_string());
 
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume_with_callback_and_env(
-                None,
-                Some("/workspace"),
-                &command_refs,
-                prompt_arg,
-                None,
-                None,
-                Some(&work_dir.to_string_lossy()),
+        let host_dir = work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_env(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some("/workspace"),
+                    command: &command_refs,
+                    prompt: prompt_arg,
+                    timeout_seconds: None,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    enable_pi_volume: true,
+                    cancellation,
+                },
                 Some(std::sync::Arc::new(move |line| {
                     let proc = recover_poisoned(processor.lock());
                     proc.process(line);
                 })),
-                true, // enable .pi volume mount for session data
-                cancellation,
                 Some(&extra_env),
             )
             .await?;
@@ -540,6 +573,7 @@ impl Agent for PiAgent {
         let model_str = model.to_string();
         let _trace = self
             .collect_pi_trace(
+                &sandbox,
                 work_dir,
                 results_dir,
                 &Exercise {
@@ -615,6 +649,11 @@ impl Agent for PiAgent {
         // Create models.json with the correct model and thinking level from queue
         self.create_models_json(&temp_work_dir, &model, thinking_level)?;
 
+        // One sandbox per exercise. The pi run, its trace export and the test command share it,
+        // so a cluster run keeps one pod for the whole exercise and a local run keeps the
+        // historical fresh-container-per-command shape.
+        let sandbox = self.sandbox_factory.create().await?;
+
         // Build and run pi command
         let command = self.build_pi_command(&prompt, &model, thinking_level);
         // Prompt is the last element — pass separately so it's never in logs
@@ -625,7 +664,7 @@ impl Agent for PiAgent {
             .collect();
 
         // Log environment and configuration for debugging
-        let env_vars = self.docker_client.get_config().environment().clone();
+        let env_vars = self.sandbox_factory.environment().clone();
         info!(
             "Running Pi agent for exercise: {} (language: {})",
             exercise.name, exercise.language
@@ -677,22 +716,24 @@ impl Agent for PiAgent {
             "/workspace".to_string()
         };
         let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume_with_callback(
-                None,
-                Some(&container_work_dir),
-                &command_refs,
-                prompt_arg,
-                timeout_override_secs,
-                None,
-                Some(&temp_work_dir.to_string_lossy()),
+        let host_dir = temp_work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_callback(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some(&container_work_dir),
+                    command: &command_refs,
+                    prompt: prompt_arg,
+                    timeout_seconds: timeout_override_secs,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    enable_pi_volume: true,
+                    cancellation,
+                },
                 Some(std::sync::Arc::new(move |line| {
                     let proc = recover_poisoned(processor.lock());
                     proc.process(line);
                 })),
-                true, // enable .pi volume mount for session data (matches Java)
-                cancellation,
             )
             .await?;
 
@@ -735,7 +776,7 @@ impl Agent for PiAgent {
         // Collect trace from pi session files — use the agent-model subdirectory
         let model_str = model.to_string();
         let _trace = self
-            .collect_pi_trace(&temp_work_dir, results_dir, exercise, &model_str)
+            .collect_pi_trace(&sandbox, &temp_work_dir, results_dir, exercise, &model_str)
             .await
             .unwrap_or_default();
 
@@ -744,9 +785,9 @@ impl Agent for PiAgent {
         // runTestsInDocker() after runAgent(). Without this, a pi that
         // crashes or can't connect still exits 0 and is incorrectly
         // marked as success.
-        let test_agent = ReferenceAgent::new(self.docker_client.clone());
+        let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
         let test_result = test_agent
-            .run_tests_in_docker(exercise, &temp_work_dir)
+            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir)
             .await;
 
         // Cleanup

@@ -1,5 +1,6 @@
 use crate::agent::{reference::ReferenceAgent, ClaudeMessageProcessor};
 use crate::docker::DockerClient;
+use crate::sandbox::{DockerSandboxFactory, SandboxCommand, SandboxFactory};
 use benchmark_types::agent::{Agent, AgentError, AgentResult};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
@@ -13,16 +14,23 @@ use tracing::{error, info};
 
 /// Claude agent that invokes Claude Code CLI to solve exercises.
 pub struct ClaudeAgent {
-    docker_client: DockerClient,
+    sandbox_factory: Arc<dyn SandboxFactory>,
     message_processor: Arc<Mutex<ClaudeMessageProcessor>>,
     /// Session cancellation signal — aborts in-flight Docker runs when fired.
     cancellation_token: Mutex<Option<CancellationToken>>,
 }
 
 impl ClaudeAgent {
+    /// Create a local (`docker run`) Claude agent. Kept as the convenience constructor the CLI
+    /// and tests use; cluster callers use [`Self::with_sandbox_factory`].
     pub fn new(docker_client: DockerClient) -> Self {
+        Self::with_sandbox_factory(Arc::new(DockerSandboxFactory::new(docker_client)))
+    }
+
+    /// Create a Claude agent over any sandbox factory (local docker or cluster pod).
+    pub fn with_sandbox_factory(sandbox_factory: Arc<dyn SandboxFactory>) -> Self {
         Self {
-            docker_client,
+            sandbox_factory,
             message_processor: Arc::new(Mutex::new(ClaudeMessageProcessor::new(None))),
             cancellation_token: Mutex::new(None),
         }
@@ -159,6 +167,9 @@ impl Agent for ClaudeAgent {
         let prompt = crate::aoc_runner::AocRunner::new(day.user.clone(), _results_dir)
             .build_prompt(day, validator_url);
 
+        // One sandbox per AoC day.
+        let sandbox = self.sandbox_factory.create().await?;
+
         let command = vec![
             "claude",
             "--allow-dangerously-skip-permissions",
@@ -178,22 +189,24 @@ impl Agent for ClaudeAgent {
         let mut extra_env = std::collections::HashMap::new();
         extra_env.insert("AOC_VALIDATOR_URL".to_string(), validator_url.to_string());
 
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume_with_callback_and_env(
-                None,
-                Some("/workspace"),
-                &command,
-                Some(&prompt),
-                None,
-                None,
-                Some(&work_dir.to_string_lossy()),
+        let host_dir = work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_env(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some("/workspace"),
+                    command: &command,
+                    prompt: Some(&prompt),
+                    timeout_seconds: None,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    enable_pi_volume: false,
+                    cancellation,
+                },
                 Some(std::sync::Arc::new(move |line| {
                     let proc = recover_poisoned(processor.lock());
                     proc.process(line);
                 })),
-                false, // no .pi volume mount for Claude agent
-                cancellation,
                 Some(&extra_env),
             )
             .await?;
@@ -252,6 +265,8 @@ impl ClaudeAgent {
         prompt: &str,
         timeout_override_secs: Option<u64>,
     ) -> Result<AgentResult, AgentError> {
+        // One sandbox per exercise: the Claude run and its test verification share it.
+        let sandbox = self.sandbox_factory.create().await?;
         let _start_time = Instant::now();
         let start_dt = chrono::Utc::now();
 
@@ -270,22 +285,24 @@ impl ClaudeAgent {
 
         let processor = Arc::clone(&self.message_processor);
         let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume_with_callback(
-                None,
-                Some("/workspace"),
-                &command,
-                Some(prompt),
-                timeout_override_secs,
-                None,
-                Some(&temp_work_dir.to_string_lossy()),
+        let host_dir = temp_work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_callback(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some("/workspace"),
+                    command: &command,
+                    prompt: Some(prompt),
+                    timeout_seconds: timeout_override_secs,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    enable_pi_volume: false,
+                    cancellation,
+                },
                 Some(std::sync::Arc::new(move |line| {
                     let proc = recover_poisoned(processor.lock());
                     proc.process(line);
                 })),
-                false, // no .pi volume mount for Claude agent
-                cancellation,
             )
             .await?;
 
@@ -315,9 +332,9 @@ impl ClaudeAgent {
         // Run tests in Docker to verify the agent's solution.
         // This mirrors the Java flow where runReferenceSolution() calls
         // runTestsInDocker() after runAgent().
-        let test_agent = ReferenceAgent::new(self.docker_client.clone());
+        let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
         let test_result = test_agent
-            .run_tests_in_docker(exercise, temp_work_dir)
+            .run_tests_with_sandbox(&sandbox, exercise, temp_work_dir)
             .await;
 
         // Cleanup temporary work directory (prevents disk accumulation over many runs)

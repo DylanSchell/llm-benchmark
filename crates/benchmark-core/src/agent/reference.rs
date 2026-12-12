@@ -1,4 +1,5 @@
 use crate::docker::DockerClient;
+use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFactory};
 use benchmark_types::agent::{Agent, AgentError, AgentResult};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
@@ -15,7 +16,7 @@ type OutputConsumer = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Reference agent that copies reference implementation and runs tests.
 pub struct ReferenceAgent {
-    docker_client: DockerClient,
+    sandbox_factory: Arc<dyn SandboxFactory>,
     /// Optional callback for live output streaming.
     output_consumer: Arc<Mutex<Option<OutputConsumer>>>,
     /// Session cancellation signal — aborts in-flight Docker runs when fired.
@@ -23,9 +24,16 @@ pub struct ReferenceAgent {
 }
 
 impl ReferenceAgent {
+    /// Create a local (`docker run`) reference agent. Kept as the convenience constructor the
+    /// CLI and tests use; cluster callers use [`Self::with_sandbox_factory`].
     pub fn new(docker_client: DockerClient) -> Self {
+        Self::with_sandbox_factory(Arc::new(DockerSandboxFactory::new(docker_client)))
+    }
+
+    /// Create a reference agent over any sandbox factory (local docker or cluster pod).
+    pub fn with_sandbox_factory(sandbox_factory: Arc<dyn SandboxFactory>) -> Self {
         Self {
-            docker_client,
+            sandbox_factory,
             output_consumer: Arc::new(Mutex::new(None)),
             cancellation_token: Mutex::new(None),
         }
@@ -236,6 +244,21 @@ impl ReferenceAgent {
         exercise: &Exercise,
         temp_work_dir: &Path,
     ) -> Result<(), AgentError> {
+        let sandbox = self.sandbox_factory.create().await?;
+        self.prepare_workspace_with_sandbox(&sandbox, exercise, temp_work_dir)
+            .await
+    }
+
+    /// Prepare the workspace in an already-created sandbox.
+    ///
+    /// The per-exercise sandbox is passed in rather than created here so a cluster run keeps
+    /// every command of one exercise in the same pod.
+    pub async fn prepare_workspace_with_sandbox(
+        &self,
+        sandbox: &Arc<dyn Sandbox>,
+        exercise: &Exercise,
+        temp_work_dir: &Path,
+    ) -> Result<(), AgentError> {
         let prepare_command = Self::get_prepare_command(exercise, temp_work_dir);
         if prepare_command.is_empty() {
             debug!("No workspace preparation needed for {}", exercise.language);
@@ -252,20 +275,20 @@ impl ReferenceAgent {
         ));
 
         let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume(
-                None,
-                Some("/workspace"),
-                &prepare_command
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<&str>>(),
-                None,
-                None,
-                Some(&temp_work_dir.to_string_lossy()),
+        let host_dir = temp_work_dir.to_string_lossy().to_string();
+        let command_refs: Vec<&str> = prepare_command.iter().map(|s| s.as_str()).collect();
+        let result = sandbox
+            .run(SandboxCommand {
+                container_image: None,
+                work_dir: Some("/workspace"),
+                command: &command_refs,
+                prompt: None,
+                timeout_seconds: None,
+                memory_limit: None,
+                volume_host_dir: Some(&host_dir),
+                enable_pi_volume: false,
                 cancellation,
-            )
+            })
             .await?;
 
         if !result.completed || result.exit_code != 0 {
@@ -411,6 +434,18 @@ impl ReferenceAgent {
         exercise: &Exercise,
         temp_work_dir: &Path,
     ) -> Result<AgentResult, AgentError> {
+        let sandbox = self.sandbox_factory.create().await?;
+        self.run_tests_with_sandbox(&sandbox, exercise, temp_work_dir)
+            .await
+    }
+
+    /// Run the exercise's test command in an already-created sandbox.
+    pub async fn run_tests_with_sandbox(
+        &self,
+        sandbox: &Arc<dyn Sandbox>,
+        exercise: &Exercise,
+        temp_work_dir: &Path,
+    ) -> Result<AgentResult, AgentError> {
         let start_time = Instant::now();
 
         // For C++, files are in a subdirectory named after the exercise
@@ -436,17 +471,19 @@ impl ReferenceAgent {
         debug!("Command: {}", command.join(" "));
 
         let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
-        let result = self
-            .docker_client
-            .run_command_with_limits_and_volume(
-                None,
-                Some(&container_work_dir),
-                &command,
-                None,
-                None,
-                Some(&temp_work_dir.to_string_lossy()),
+        let host_dir = temp_work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run(SandboxCommand {
+                container_image: None,
+                work_dir: Some(&container_work_dir),
+                command: &command,
+                prompt: None,
+                timeout_seconds: None,
+                memory_limit: None,
+                volume_host_dir: Some(&host_dir),
+                enable_pi_volume: false,
                 cancellation,
-            )
+            })
             .await?;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -650,8 +687,14 @@ impl Agent for ReferenceAgent {
 
         super::exercise_files::materialize_exercise(source, exercise, &temp_work_dir)?;
 
+        // One sandbox per exercise: a cluster run must not reuse a pod between exercises.
+        let sandbox = self.sandbox_factory.create().await?;
+
         // Prepare workspace (npm install, uv pip install, etc.)
-        if let Err(e) = self.prepare_workspace(exercise, &temp_work_dir).await {
+        if let Err(e) = self
+            .prepare_workspace_with_sandbox(&sandbox, exercise, &temp_work_dir)
+            .await
+        {
             warn!("Workspace preparation failed: {}", e);
             // Continue anyway - tests might still work
         }
@@ -670,7 +713,9 @@ impl Agent for ReferenceAgent {
         let _ = self.copy_fresh_tests(source, exercise, &temp_work_dir);
         let _ = self.patch_tests(exercise, &temp_work_dir);
 
-        let test_result = self.run_tests_in_docker(exercise, &temp_work_dir).await?;
+        let test_result = self
+            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir)
+            .await?;
 
         // Cleanup
         let _ = fs::remove_dir_all(&temp_work_dir);
