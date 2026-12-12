@@ -74,6 +74,8 @@ impl ResultService {
             ),
         );
         metadata.insert("path".to_string(), cached.path.clone());
+        metadata.insert("modelTimeMs".to_string(), cached.model_time_ms.to_string());
+        metadata.insert("toolTimeMs".to_string(), cached.tool_time_ms.to_string());
         metadata.insert(
             "timestamp".to_string(),
             cached.timestamp.clone().unwrap_or_default(),
@@ -253,7 +255,18 @@ impl ResultService {
                     total_tokens: cached_result.input_tokens + cached_result.output_tokens,
                     input_chars: cached_result.input_chars,
                     output_chars: cached_result.output_chars,
-                    tokens_per_sec: None, // Will be calculated after duration is populated
+                    model_time_ms: cached_result.model_time_ms,
+                    model_time: (cached_result.model_time_ms > 0).then(|| {
+                        Self::format_duration(cached_result.model_time_ms as f64 / 1000.0)
+                    }),
+                    sort_model_time: (cached_result.model_time_ms > 0)
+                        .then_some(cached_result.model_time_ms as f64 / 1000.0),
+                    tool_time_ms: cached_result.tool_time_ms,
+                    tool_time: (cached_result.tool_time_ms > 0)
+                        .then(|| Self::format_duration(cached_result.tool_time_ms as f64 / 1000.0)),
+                    sort_tool_time: (cached_result.tool_time_ms > 0)
+                        .then_some(cached_result.tool_time_ms as f64 / 1000.0),
+                    tokens_per_sec: None, // Will be calculated after model/wall duration is known
                     turn_count: cached_result.turn_count,
                     tool_call_count: cached_result.tool_call_count,
                     total_exercises: cached_result.total_exercises,
@@ -290,9 +303,14 @@ impl ResultService {
                         if let Ok(dur) = dur_str.parse::<f64>() {
                             result.duration = Some(Self::format_duration(dur));
                             result.sort_duration = Some(dur);
-                            // Calculate tokens per second
-                            if dur > 0.0 {
-                                result.tokens_per_sec = Some(result.output_tokens as f64 / dur);
+                            // Model time is the fair throughput denominator; wall time
+                            // includes tool/build overhead. Fall back to wall for old
+                            // results without a trace.
+                            let speed_seconds =
+                                result.sort_model_time.filter(|d| *d > 0.0).unwrap_or(dur);
+                            if speed_seconds > 0.0 {
+                                result.tokens_per_sec =
+                                    Some(result.output_tokens as f64 / speed_seconds);
                             }
                         } else {
                             result.duration = Some(dur_str.clone());

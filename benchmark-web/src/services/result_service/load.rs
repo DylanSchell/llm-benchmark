@@ -320,6 +320,19 @@ impl ResultService {
             }
         });
 
+        // Backfill model/tool time for old result files that predate these fields. New
+        // results carry them; a trace is the source of truth when they are absent.
+        let (model_time_ms, tool_time_ms) = if agent_result.model_time_ms > 0
+            || agent_result.tool_time_ms > 0
+        {
+            (agent_result.model_time_ms, agent_result.tool_time_ms)
+        } else if let Some(ref trace_path) = trace_path {
+            let timings = benchmark_core::trace_timing::parse_trace_timings(Path::new(trace_path));
+            (timings.model_time_ms, timings.tool_time_ms)
+        } else {
+            (0, 0)
+        };
+
         // Use tokens from deserialized result if present, otherwise parse from trace file
         let (input_tokens, output_tokens, cached_input_tokens, uncached_input_tokens) =
             if agent_result.input_tokens > 0 || agent_result.output_tokens > 0 {
@@ -375,6 +388,8 @@ impl ResultService {
             results: vec![single_result],
             trace_path: trace_path.clone(),
             has_trace_file: trace_path.is_some(),
+            model_time_ms,
+            tool_time_ms,
             input_tokens,
             output_tokens,
             cached_input_tokens,

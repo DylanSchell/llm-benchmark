@@ -242,7 +242,9 @@ LLM_BENCHMARK_LIVE_ENDPOINT=http://localhost:8080/v1 \
 ### Scoring and ranking
 
 `ResultService::calculate_scores` measures each successful run against the best successful run of
-*that* exercise, as a ratio: `speed = fastest_duration / duration`, `tokens = fewest_tokens / tokens`.
+*that* exercise, as a ratio: `speed = fastest_model_time / model_time`, `tokens = fewest_tokens / tokens`.
+Model time comes from the trace (`model_time_ms`); wall time is a fallback for old results that lack a
+timing trace.
 A ratio rather than a min-max spread, because a spread is field-relative — it pins the slowest run to
 zero and moves every model's score when a competitor is added or filtered out. Twice as slow is 50%
 in any view.
@@ -251,14 +253,15 @@ in any view.
 first, then everything else. The tier is a sort key and not a weight, because no weighting can
 express "flawless beats flawed" — under the old `0.7/0.2/0.1` sum a model failing a fifth of the set
 out-earned a flawless one on speed. Inside a tier the composite is `0.95·speed + 0.05·tokens`, or
-`0.70·correctness + 0.25·speed + 0.05·tokens` below the tier boundary: wall-clock decides, and the
+`0.70·correctness + 0.25·speed + 0.05·tokens` below the tier boundary: model time decides, and the
 whole token range is worth less than a 5% difference in it.
 
 The success-rate denominator is the authoritative expected-exercise list from `ExerciseRunner`, never
 the cached set, so skipping exercises cannot flatter a model; speed and token scores average over
 successful runs only, so a failure costs a model correctness once rather than correctness and speed.
-`total_duration` is the opposite cut — wall-clock summed over every attempt, the same set `total_tokens`
-counts — and the ranking table prints it under the speed score, where seeing both is the point: the
+`total_duration` is wall time summed over every attempt, the same set `total_tokens` counts, and
+`total_model_time`/`total_tool_time` are reported separately; the ranking table prints the split,
+where seeing both is the point: the
 percentage says how fast a model was on what it passed, the time says what the run cost.
 Two kinds of result are excluded from both functions. AoC 2015 days are not exercises on a track, so
 their successes cannot be counted against an Exercism denominator. The reference agent's baselines are

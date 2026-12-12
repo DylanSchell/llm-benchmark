@@ -36,6 +36,14 @@ pub struct ScoredResultView {
     pub duration: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_time_seconds: Option<f64>,
     pub output_tokens: u64,
     pub input_chars: u64,
     pub output_chars: u64,
@@ -63,6 +71,10 @@ pub struct ModelScoreView {
     /// Wall-clock across every attempt, failures included.
     pub total_duration: f64,
     pub total_duration_formatted: String,
+    pub total_model_time: f64,
+    pub total_model_time_formatted: String,
+    pub total_tool_time: f64,
+    pub total_tool_time_formatted: String,
     pub total_tokens: u64,
     pub total_chars: u64,
     pub total_runs: u32,
@@ -156,6 +168,10 @@ pub async fn get_scored_results(
                 composite_score: r.composite_score,
                 duration: r.duration,
                 duration_seconds: r.duration_seconds,
+                model_time: r.model_time,
+                model_time_seconds: r.model_time_seconds,
+                tool_time: r.tool_time,
+                tool_time_seconds: r.tool_time_seconds,
                 output_tokens: r.output_tokens,
                 input_chars: r.input_chars,
                 output_chars: r.output_chars,
@@ -196,6 +212,10 @@ pub async fn get_model_scores(
                 avg_token_score: s.avg_token_score,
                 total_duration: s.total_duration,
                 total_duration_formatted: s.total_duration_formatted,
+                total_model_time: s.total_model_time,
+                total_model_time_formatted: s.total_model_time_formatted,
+                total_tool_time: s.total_tool_time,
+                total_tool_time_formatted: s.total_tool_time_formatted,
                 total_tokens: s.total_tokens,
                 total_chars: s.total_chars,
                 total_runs: s.total_runs,

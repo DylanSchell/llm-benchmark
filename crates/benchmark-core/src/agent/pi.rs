@@ -238,6 +238,19 @@ impl PiAgent {
         Ok(())
     }
 
+    /// Parse the copied JSONL trace for model and tool timing.
+    fn trace_timings(
+        results_dir: &Path,
+        model: &str,
+        language: &str,
+        exercise: &str,
+    ) -> crate::trace_timing::TraceTimings {
+        let path = results_dir
+            .join(result_directory("pi", model))
+            .join(format!("trace_{}_{}.jsonl", language, exercise));
+        crate::trace_timing::parse_trace_timings(&path)
+    }
+
     /// Collects trace information from pi session files and exports to HTML.
     async fn collect_pi_trace(
         &self,
@@ -591,6 +604,12 @@ impl Agent for PiAgent {
             )
             .await
             .unwrap_or_default();
+        let timings = Self::trace_timings(
+            results_dir,
+            &model_str,
+            day.language(),
+            &day.exercise_name(),
+        );
 
         let error_message = if !pi_success {
             Some(format!(
@@ -613,6 +632,8 @@ impl Agent for PiAgent {
             .end_time(end_dt.to_rfc3339())
             .error_message(error_message)
             .container_id(result.container_id)
+            .model_time_ms(timings.model_time_ms)
+            .tool_time_ms(timings.tool_time_ms)
             .build())
     }
 
@@ -779,6 +800,8 @@ impl Agent for PiAgent {
             .collect_pi_trace(&sandbox, &temp_work_dir, results_dir, exercise, &model_str)
             .await
             .unwrap_or_default();
+        let timings =
+            Self::trace_timings(results_dir, &model_str, &exercise.language, &exercise.name);
 
         // Run tests in Docker to verify the agent's solution.
         // This mirrors the Java flow where runReferenceSolution() calls
@@ -838,6 +861,8 @@ impl Agent for PiAgent {
                     .map(|t| t.container_id.clone())
                     .unwrap_or(result.container_id),
             )
+            .model_time_ms(timings.model_time_ms)
+            .tool_time_ms(timings.tool_time_ms)
             .build())
     }
 

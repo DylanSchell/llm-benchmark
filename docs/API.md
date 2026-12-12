@@ -43,7 +43,7 @@ Every route, in router order.
 | GET | `/test` | `test_page` | Test/scratch page |
 | GET | `/results` | `results_page` | Results browser |
 | GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score |
-| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=`). Exercism only: AoC 2015 results are neither rows nor selectable models |
+| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=wall|model|tool|tokens|turns|toolcalls`). `speed` is accepted as the legacy wall-time alias. Exercism only: AoC 2015 results are neither rows nor selectable models |
 | GET | `/exercise-detail` | `exercise_detail` | Exercise detail (legacy) |
 | GET | `/results/{agent}/{model}/{lang}/{ex}` | `result_detail_page` | One result, full detail |
 | GET | `/results/{agent}/{model}/{lang}/{ex}/trace` | `result_detail_trace` | The agent trace for one result |
@@ -131,10 +131,13 @@ has for checking its progress — it never sees the generator or the solver.
 
 Both accept `language`, `agent` and `quick` filters. `/api/model-scores` returns models already in
 rank order — `perfect: true` (every expected exercise passed) first, then `avg_composite_score`
-descending — because ranking is tiered, `avg_composite_score` is comparable only within a tier. Speed
-and token scores are ratios to the best successful run of each exercise; `total_duration` (seconds, with
-`total_duration_formatted` for display) sums wall-clock over every attempt, failures included, unlike
-those averages. `/api/scored-results` carries the per-run `duration` string plus `duration_seconds`. Advent of Code 2015 results
+descending — because ranking is tiered, `avg_composite_score` is comparable only within a tier. Model
+speed and token scores are ratios to the best successful run of each exercise, measured on model time
+(`model_time_ms`) with wall time as the fallback for old results. `total_duration` (seconds, with
+`total_duration_formatted` for display) sums wall time over every attempt, failures included, unlike
+those averages; `total_model_time`/`total_tool_time` and their formatted twins report the split.
+`/api/scored-results` carries per-run `duration`/`duration_seconds`, `model_time`/`model_time_seconds`
+and `tool_time`/`tool_time_seconds`. Advent of Code 2015 results
 and the reference agent's baselines are excluded from both endpoints — the reference calls no model and
 is correct by construction, so scoring it would set the ratio every real model is measured against.
 See [ARCHITECTURE.md](ARCHITECTURE.md#scoring-and-ranking).

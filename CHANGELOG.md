@@ -1,3 +1,26 @@
+# Changelog — v1.6.5: model-time scoring, trace timing backfill, watchdog panic fix
+
+Separates the model's API time from tool/build time, so cluster runs are not scored as slower models
+just because the RK3588s nodes are slower.
+
+- **Watchdog panic fix** — `CommandWatchdog::on_tool_call_started_sync` used
+  `tokio::sync::Mutex::blocking_lock()` inside a tokio runtime, which panicked
+  ("Cannot block the current thread from within a runtime"). That killed the stdout reader, left the
+  kube-exec join hanging and prevented the per-Bash timer from ever arming. Timers now use
+  `std::sync::Mutex` with poison recovery; a tokio-runtime regression test covers the sync path.
+- **Timing fields** — `AgentResult` persists `model_time_ms` and `tool_time_ms`. Pi extracts them from
+  assistant `message.durationMs` and tool-result `message.durationMs`; old traces fall back to the
+  timestamp gap. Existing result files are backfilled by the dashboard loader from their trace.
+- **Compare page** — metric choices are now Wall Time, Model Time, Tool Time, Tokens, Turns and Tool
+  Calls (`speed` remains the legacy wall alias). The summary header shows each run's total for the
+  selected metric.
+- **Scoring** — speed is measured on model time instead of wall time; the ranking table reports model
+  time, tool time and wall time separately. Tokens remain the tie-breaker.
+- **Result pages** — the individual results table and result detail page show sortable Wall Time,
+  Model Time and Tool Time columns/cards. Token throughput uses model time when available.
+- **Versioning** — source-only change; `docker/runner.lock` moves to 1.6.5 with the unchanged
+  docker-input hash.
+
 # Changelog — v1.6.4: model names containing `/` stay flat in result storage
 
 A model such as `desktop/splash-qwen4-35b` used to become a nested

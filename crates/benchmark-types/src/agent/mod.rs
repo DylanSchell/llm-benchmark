@@ -348,6 +348,13 @@ pub struct AgentResult {
     pub cached_input_tokens: u64,
     #[serde(default, rename = "uncachedInputTokens")]
     pub uncached_input_tokens: u64,
+    /// Sum of assistant API-call durations from the agent trace, in milliseconds.
+    /// Zero for agents that do not emit timing traces or for old results awaiting backfill.
+    #[serde(default, alias = "modelTimeMs")]
+    pub model_time_ms: u64,
+    /// Sum of tool-result execution durations from the agent trace, in milliseconds.
+    #[serde(default, alias = "toolTimeMs")]
+    pub tool_time_ms: u64,
 }
 
 fn default_attempts() -> u64 {
@@ -397,6 +404,8 @@ pub struct AgentResultBuilder {
     output_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
     uncached_input_tokens: Option<u64>,
+    model_time_ms: u64,
+    tool_time_ms: u64,
 }
 
 impl AgentResultBuilder {
@@ -494,6 +503,16 @@ impl AgentResultBuilder {
         self
     }
 
+    pub fn model_time_ms(mut self, model_time_ms: u64) -> Self {
+        self.model_time_ms = model_time_ms;
+        self
+    }
+
+    pub fn tool_time_ms(mut self, tool_time_ms: u64) -> Self {
+        self.tool_time_ms = tool_time_ms;
+        self
+    }
+
     pub fn build(self) -> AgentResult {
         let now = chrono::Utc::now();
         AgentResult {
@@ -515,6 +534,8 @@ impl AgentResultBuilder {
             output_tokens: self.output_tokens.unwrap_or(0),
             cached_input_tokens: self.cached_input_tokens.unwrap_or(0),
             uncached_input_tokens: self.uncached_input_tokens.unwrap_or(0),
+            model_time_ms: self.model_time_ms,
+            tool_time_ms: self.tool_time_ms,
         }
     }
 }
@@ -606,5 +627,24 @@ mod tests {
         let result: AgentResult =
             serde_json::from_str(json).expect("null errorMessage should work");
         assert!(result.error_message.is_none());
+    }
+    /// Timing fields serialize in snake_case and accept camelCase aliases.
+    #[test]
+    fn timing_fields_round_trip() {
+        let result = AgentResult::builder()
+            .exercise_name("foo".to_string())
+            .language("rust".to_string())
+            .success(true)
+            .model_time_ms(1200)
+            .tool_time_ms(300)
+            .build();
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("\"model_time_ms\":1200"));
+        assert!(json.contains("\"tool_time_ms\":300"));
+
+        let alias = r#"{"exerciseName":"foo","language":"rust","success":true,"exitCode":0,"output":"","duration":1.0,"startTime":"","endTime":"","modelTimeMs":9,"toolTimeMs":4}"#;
+        let parsed: AgentResult = serde_json::from_str(alias).unwrap();
+        assert_eq!(parsed.model_time_ms, 9);
+        assert_eq!(parsed.tool_time_ms, 4);
     }
 }
