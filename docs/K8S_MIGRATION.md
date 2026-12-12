@@ -286,9 +286,12 @@ non-empty default so `CONFIG_PATH` is honoured. Versions 1.6.1 and 1.6.2 respect
    `ANTHROPIC_BASE_URL` for the Anthropic passthrough); the executor replaces the docker default
    only when the user has not set `OPENAI_BASE_URL` explicitly.
 6. Regression: `cargo test --workspace --lib --bins --tests --locked`, `./build.sh lint`, a real
-   local `docker run` (`reference`/`rust`/`alphametics`), and two ignored live-cluster tests
+   local `docker run` (`reference`/`rust`/`alphametics`), and three ignored live-cluster tests
    (`live_pod_sandbox_creates_execs_and_collects`,
-   `live_reference_exercise_runs_in_a_pod`) both pass.
+   `live_reference_exercise_runs_in_a_pod`,
+   `live_mirror_assets_are_injected_and_reachable`) pass. The full web path was also exercised
+   from a host binary against the cluster: schedule -> session -> Job -> result file, with the
+   Job and pod deleted afterwards.
 
 Config keys are documented in `docs/CONFIGURATION.md`:
 
