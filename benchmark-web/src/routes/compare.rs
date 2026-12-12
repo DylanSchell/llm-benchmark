@@ -83,16 +83,29 @@ pub async fn compare_page(
 
     let a_key = params.a.clone().unwrap_or_default();
     let b_key = params.b.clone().unwrap_or_default();
-    let metric = params.metric.clone().unwrap_or_else(|| "speed".to_string());
+    // `speed` is the pre-split name for wall time; keep old links working.
+    let metric = match params.metric.as_deref() {
+        Some("model") => "model",
+        Some("tool") => "tool",
+        Some("tokens") => "tokens",
+        Some("turns") => "turns",
+        Some("toolcalls") => "toolcalls",
+        _ => "wall",
+    }
+    .to_string();
 
     let (metric_label, metric_fmt) = match metric.as_str() {
+        "model" => ("Model Time", "duration"),
+        "tool" => ("Tool Time", "duration"),
         "tokens" => ("Total Tokens", "count"),
         "turns" => ("Turns", "count"),
         "toolcalls" => ("Tool Calls", "count"),
-        _ => ("Duration", "duration"),
+        _ => ("Wall Time", "duration"),
     };
 
     let mut rows: Vec<CompareRow> = Vec::new();
+    let mut a_total = String::new();
+    let mut b_total = String::new();
 
     if !a_key.is_empty() && !b_key.is_empty() {
         // Parse agent/model from keys
@@ -150,10 +163,28 @@ pub async fn compare_page(
                     let disp = if v > 0 { v.to_string() } else { String::new() };
                     (disp, sort)
                 }
-                _ => {
-                    // speed (default) — use duration
-                    (r.duration.clone().unwrap_or_default(), r.sort_duration)
-                }
+                "model" => (
+                    r.model_time.clone().unwrap_or_default(),
+                    r.sort_model_time.filter(|d| *d > 0.0),
+                ),
+                "tool" => (
+                    r.tool_time.clone().unwrap_or_default(),
+                    r.sort_tool_time.filter(|d| *d > 0.0),
+                ),
+                _ => (
+                    // wall time (default)
+                    r.duration.clone().unwrap_or_default(),
+                    r.sort_duration,
+                ),
+            }
+        }
+
+        /// Format the summed value for the summary header.
+        fn format_total(metric: &str, total: f64) -> String {
+            match metric {
+                "tokens" => format_tokens_compact(total as u64),
+                "turns" | "toolcalls" => format!("{:.0}", total),
+                _ => crate::services::result_service::ResultService::format_duration(total),
             }
         }
 
@@ -284,6 +315,19 @@ pub async fn compare_page(
                 .cmp(&b.language)
                 .then_with(|| a.exercise.cmp(&b.exercise))
         });
+
+        let a_total_value: f64 = rows
+            .iter()
+            .filter(|r| r.sort_a > 0.0)
+            .map(|r| r.sort_a)
+            .sum();
+        let b_total_value: f64 = rows
+            .iter()
+            .filter(|r| r.sort_b > 0.0)
+            .map(|r| r.sort_b)
+            .sum();
+        a_total = format_total(&metric, a_total_value);
+        b_total = format_total(&metric, b_total_value);
     }
 
     // Compute speed comparison counts (done in Rust, not Tera — Tera's {% set %}
@@ -311,9 +355,13 @@ pub async fn compare_page(
     ctx.insert("a_faster_count", &a_faster_count);
     ctx.insert("b_faster_count", &b_faster_count);
     ctx.insert("tie_count", &tie_count);
+    // Totals were computed inside the comparison block; they are empty when no
+    // two models are selected.
     ctx.insert("metric", &metric);
     ctx.insert("metric_label", &metric_label);
     ctx.insert("metric_fmt", &metric_fmt);
+    ctx.insert("a_total", &a_total);
+    ctx.insert("b_total", &b_total);
 
     axum::response::Html(templates.render("compare.tera", &ctx))
 }

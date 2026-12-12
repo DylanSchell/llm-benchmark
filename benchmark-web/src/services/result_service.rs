@@ -71,6 +71,12 @@ pub struct CachedResult {
     pub turn_count: u64,
     #[serde(default)]
     pub tool_call_count: u64,
+    /// Assistant API-call time from the trace, in milliseconds.
+    #[serde(default)]
+    pub model_time_ms: u64,
+    /// Tool-result execution time from the trace, in milliseconds.
+    #[serde(default)]
+    pub tool_time_ms: u64,
     // Timestamps for wall-clock computation
     #[serde(default)]
     pub start_time: String,
@@ -122,6 +128,20 @@ pub struct IndividualResult {
     pub turn_count: u64,
     #[serde(default)]
     pub tool_call_count: u64,
+    /// Model API-call time, in milliseconds.
+    #[serde(default)]
+    pub model_time_ms: u64,
+    /// Formatted model time (`"-"` when unknown).
+    pub model_time: Option<String>,
+    /// Model time in seconds, for numeric sorting.
+    pub sort_model_time: Option<f64>,
+    /// Tool execution time, in milliseconds.
+    #[serde(default)]
+    pub tool_time_ms: u64,
+    /// Formatted tool time (`"-"` when unknown).
+    pub tool_time: Option<String>,
+    /// Tool time in seconds, for numeric sorting.
+    pub sort_tool_time: Option<f64>,
     // Exercise count fields (from CachedResult)
     pub total_exercises: i32,
     pub successful: i32,
@@ -339,11 +359,21 @@ pub struct ScoredResult {
     pub composite_score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
-    /// Wall-clock in seconds — the numeric twin of `duration`, so aggregation and
+    /// Wall time in seconds — the numeric twin of `duration`, so aggregation and
     /// API consumers never have to re-parse a display string. `None` when the run
     /// recorded no usable duration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<f64>,
+    /// Model API-call time in seconds — the speed axis used for scoring.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time_seconds: Option<f64>,
+    /// Tool execution time in seconds — displayed, not scored as the leading factor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_time_seconds: Option<f64>,
     pub output_tokens: u64,
     pub input_chars: u64,
     pub output_chars: u64,
@@ -363,13 +393,20 @@ pub struct ModelScore {
     pub avg_success_rate: f64,
     pub avg_speed_score: f64,
     pub avg_token_score: f64,
-    /// Wall-clock summed over **every** attempt, failures included: the same set
+    /// Wall time summed over **every** attempt, failures included: the same set
     /// of runs `total_tokens` counts, and the time the operator actually waited
     /// out. `avg_speed_score` above it averages successful runs only, so the two
-    /// are deliberately measured over different sets.
+    /// are deliberately measured over different sets. Model and tool totals are
+    /// separate; speed is scored on model time.
     pub total_duration: f64,
     /// `total_duration` rendered by [`ResultService::format_duration`].
     pub total_duration_formatted: String,
+    /// Model time summed over every attempt, failures included.
+    pub total_model_time: f64,
+    pub total_model_time_formatted: String,
+    /// Tool time summed over every attempt, failures included.
+    pub total_tool_time: f64,
+    pub total_tool_time_formatted: String,
     pub total_tokens: u64,
     pub total_chars: u64,
     pub total_runs: u32,
@@ -460,5 +497,45 @@ mod tests {
             count, 1,
             "recursive loader must find category-nested results"
         );
+    }
+    #[test]
+    fn backfills_model_and_tool_time_from_trace() {
+        let dir = std::env::temp_dir().join(format!("rs-timing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_dir = dir.join("pi-sonnet");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("result_pi_rust_leap.json"),
+            r#"{
+                "exerciseName": "leap",
+                "language": "rust",
+                "success": true,
+                "exitCode": 0,
+                "output": "",
+                "duration": 5.0,
+                "startTime": "2026-01-01T00:00:00+00:00",
+                "endTime": "2026-01-01T00:00:05+00:00",
+                "model": "sonnet"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            run_dir.join("trace_rust_leap.jsonl"),
+            r#"{"type":"session","timestamp":"2026-01-01T00:00:01.000Z"}
+{"type":"message","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","durationMs":1200}}
+{"type":"message","timestamp":"2026-01-01T00:00:02.300Z","message":{"role":"toolResult","toolName":"bash","durationMs":300}}
+{"type":"message","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"assistant","durationMs":700}}
+"#,
+        )
+        .unwrap();
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let cached = benchmark_types::util::recover_poisoned(service.cached_results.read());
+        let result = cached.get("pi-sonnet/rust/leap").expect("loaded result");
+        assert_eq!(result.model_time_ms, 1900);
+        assert_eq!(result.tool_time_ms, 300);
+        drop(cached);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

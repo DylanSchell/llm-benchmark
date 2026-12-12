@@ -89,6 +89,8 @@ verbatim from a real run:
   "input_tokens": 0,
   "language": "java",
   "model": "reference",
+  "model_time_ms": 0,
+  "tool_time_ms": 0,
   "output": "\n",
   "output_tokens": 0,
   "startTime": "2026-09-14T11:36:50.836231+00:00",
@@ -118,6 +120,21 @@ verbatim from a real run:
 | `output_tokens` | int | Completion tokens produced |
 | `cachedInputTokens` | int | Input tokens served from the provider's cache |
 | `uncachedInputTokens` | int | Input tokens that were not cached |
+| `model_time_ms` | int | Sum of assistant API-call durations from the trace, in milliseconds. `0` when no timing trace exists |
+| `tool_time_ms` | int | Sum of tool-result execution durations from the trace, in milliseconds. `0` when no timing trace exists |
+
+### Timing fields
+
+`model_time_ms` and `tool_time_ms` are extracted from `trace_{language}_{exercise}.jsonl`:
+
+- assistant `message.durationMs` contributes to model time;
+- `message.role == "toolResult"` `message.durationMs` contributes to tool time;
+- older pi traces predate `durationMs`; the timestamp gap from the previous event is the fallback.
+
+They are separate from `duration`: wall time includes setup, pi startup/shutdown, model calls, tool
+calls and trace serialisation. Model time is the fair model-speed axis; tool time is the build/test
+cost. Existing result files that predate these fields are backfilled by the dashboard loader from
+their trace; new results persist the fields directly.
 
 Things that have caught people out:
 
@@ -186,7 +203,7 @@ The first line is always `session`:
 | `session` | `version`, `id`, `timestamp`, `cwd` | Once, first. `version` is the session-format version (currently `3`) |
 | `model_change` | `id`, `parentId`, `timestamp`, `provider`, `modelId` | The model the session runs against |
 | `thinking_level_change` | `id`, `parentId`, `timestamp`, `thinkingLevel` | pi's thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
-| `message` | `id`, `parentId`, `timestamp`, `message` | A user, assistant or tool-result turn |
+| `message` | `id`, `parentId`, `timestamp`, `message` | A user, assistant or tool-result turn. Assistant and `toolResult` messages carry `message.durationMs` in current pi versions |
 | `custom` / `custom_message` | `id`, `parentId`, `timestamp`, … | Agent-specific extras |
 
 Everything except `session` carries `id` and `parentId`; `parentId` is `null` only at the root of

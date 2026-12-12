@@ -29,7 +29,15 @@
             </div>
             <div class="stat-card">
                 <div class="stat-value" style="font-size: 1.5rem;">{{ duration | default(value="-") }}</div>
-                <div class="stat-label">Duration</div>
+                <div class="stat-label">Wall Time</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" style="font-size: 1.5rem;">{{ model_time | default(value="-") }}</div>
+                <div class="stat-label">Model Time</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value" style="font-size: 1.5rem;">{{ tool_time | default(value="-") }}</div>
+                <div class="stat-label">Tool Time</div>
             </div>
             {% if output_tokens %}
             <div class="stat-card">
@@ -74,8 +82,20 @@
                     {% endif %}
                     {% if duration %}
                     <tr>
-                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;"><strong>Duration:</strong></td>
+                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;"><strong>Wall Time:</strong></td>
                         <td style="padding: 0.5rem; border-bottom: 1px solid #eee;">{{ duration }}</td>
+                    </tr>
+                    {% endif %}
+                    {% if model_time %}
+                    <tr>
+                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;"><strong>Model Time:</strong></td>
+                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;">{{ model_time }}</td>
+                    </tr>
+                    {% endif %}
+                    {% if tool_time %}
+                    <tr>
+                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;"><strong>Tool Time:</strong></td>
+                        <td style="padding: 0.5rem; border-bottom: 1px solid #eee;">{{ tool_time }}</td>
                     </tr>
                     {% endif %}
                     {% if uncached_input_tokens or cached_input_tokens or output_tokens %}

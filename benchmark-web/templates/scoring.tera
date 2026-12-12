@@ -14,14 +14,15 @@
             above every model that failed or missed one, no matter how fast the latter were. Inside a tier, the composite score decides.
         </p>
         <ul style="margin-left: 1.5rem; color: #555;">
-            <li><strong>Speed</strong> - against the fastest successful run of that exercise: twice as slow scores 50%</li>
+            <li><strong>Model Speed</strong> - against the fastest successful model time of that exercise: twice the model time scores 50%. Tool/build time is displayed but not scored</li>
             <li><strong>Token Efficiency</strong> - against the cheapest successful run of that exercise: twice the tokens scores 50%</li>
             <li><strong>Correctness</strong> - share of expected exercises passed; a missing exercise counts as a failure</li>
         </ul>
         <p style="margin-top: 0.75rem; color: #555;">
             Composite = <strong>95% Speed + 5% Tokens</strong> for a flawless model, <strong>70% Correctness + 25% Speed + 5% Tokens</strong>
             for every other model. Tokens are a tie-breaker on purpose: their entire range is worth less than a 5% difference in
-            wall-clock, so finishing faster always wins over spending fewer tokens.
+            model time, so thinking faster always wins over spending fewer tokens. Wall time and tool time are shown for
+            operational visibility; they are not the speed axis.
         </p>
         <p style="margin-top: 0.75rem; font-size: 0.875rem; color: #7f8c8d;">
             <em>Note: Composite scores are comparable within a tier only &mdash; the tier boundary is the ranking rule, so a flawless
@@ -115,7 +116,10 @@
                     <th>Model</th>
                     <th style="width: 120px;">Composite Score</th>
                     <th style="width: 120px;">Success Rate</th>
-                    <th style="width: 120px;" title="Average speed against the fastest successful run of each exercise. Below it: total wall-clock across every run, failures included.">Speed Score</th>
+                    <th style="width: 120px;" title="Average model speed against the fastest successful model time of each exercise. Below it: total model time across every run, failures included.">Speed Score</th>
+                    <th style="width: 120px;">Model Time</th>
+                    <th style="width: 120px;">Tool Time</th>
+                    <th style="width: 120px;">Wall Time</th>
                     <th style="width: 120px;">Token Score</th>
                     <th style="width: 120px;">Total Tokens</th>
                     <th style="width: 120px;">Total Chars</th>
@@ -150,8 +154,11 @@
                         <div class="score-bar">
                             <div class="score-fill speed" style="width: {{ (model.avg_speed_score * 100) | default(value=0) }}%;"></div>
                         </div>
-                        <div class="sub-metric" title="Total execution time across all {{ model.total_runs }} run(s), failures included. The percentage above averages successful runs only.">{{ model.total_duration_formatted | default(value="-") }}</div>
+                        <div class="sub-metric" title="Total model time across all {{ model.total_runs }} run(s), failures included. The percentage above averages successful runs only.">{{ model.total_model_time_formatted | default(value="-") }}</div>
                     </td>
+                    <td style="text-align: right;">{{ model.total_model_time_formatted | default(value="-") }}</td>
+                    <td style="text-align: right;">{{ model.total_tool_time_formatted | default(value="-") }}</td>
+                    <td style="text-align: right;">{{ model.total_duration_formatted | default(value="-") }}</td>
                     <td>
                         <div>{{ (model.avg_token_score * 1000 | round / 10) }}%</div>
                         <div class="score-bar">
@@ -171,7 +178,7 @@
             {% endfor %}
             {% if model_scores | length == 0 %}
                 <tr>
-                    <td colspan="10" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                    <td colspan="13" style="text-align: center; color: #7f8c8d; padding: 2rem;">
                         No scoring data available. Try adjusting your filters or run some benchmarks first.
                     </td>
                 </tr>
@@ -210,7 +217,9 @@
                     <th onclick="sortScoreTable(this, 'model')" style="cursor: pointer;">Model ↕</th>
                     <th onclick="sortScoreTable(this, 'language')" style="cursor: pointer;">Language ↕</th>
                     <th onclick="sortScoreTable(this, 'exercise')" style="cursor: pointer;">Exercise ↕</th>
-                    <th onclick="sortScoreTable(this, 'duration')" style="cursor: pointer;">Duration ↕</th>
+                    <th onclick="sortScoreTable(this, 'wall')" style="cursor: pointer;">Wall Time ↕</th>
+                    <th onclick="sortScoreTable(this, 'model')" style="cursor: pointer;">Model Time ↕</th>
+                    <th onclick="sortScoreTable(this, 'tool')" style="cursor: pointer;">Tool Time ↕</th>
                     <th onclick="sortScoreTable(this, 'tokens')" style="cursor: pointer;">Tokens ↕</th>
                     <th onclick="sortScoreTable(this, 'chars')" style="cursor: pointer;">Chars ↕</th>
                     <th onclick="sortScoreTable(this, 'tokchar')" style="cursor: pointer;">Tok/Char ↕</th>
@@ -242,7 +251,9 @@
                     </td>
                     <td>{{ result.language }}</td>
                     <td>{{ result.exercise }}</td>
-                    <td>{{ result.duration | default(value="-") }}</td>
+                    <td data-sort="{{ result.duration_seconds | default(value=0) }}">{{ result.duration | default(value="-") }}</td>
+                    <td data-sort="{{ result.model_time_seconds | default(value=0) }}">{{ result.model_time | default(value="-") }}</td>
+                    <td data-sort="{{ result.tool_time_seconds | default(value=0) }}">{{ result.tool_time | default(value="-") }}</td>
                     <td data-sort="{{ result.output_tokens }}">
                         {{ result.output_tokens | format_number }}
                         {% if result.tokens_per_sec %}
@@ -268,7 +279,7 @@
             {% endfor %}
             {% if results | length == 0 %}
                 <tr>
-                    <td colspan="13" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                    <td colspan="15" style="text-align: center; color: #7f8c8d; padding: 2rem;">
                         No results found. Try adjusting your filters or run some benchmarks first.
                     </td>
                 </tr>

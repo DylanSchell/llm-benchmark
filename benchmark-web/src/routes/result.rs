@@ -127,6 +127,16 @@ pub async fn recent_results_fragment(
                 "timestamp".to_string(),
                 r.timestamp.clone().unwrap_or_default(),
             );
+            map.insert(
+                "model_time".to_string(),
+                r.model_time.clone().unwrap_or_default(),
+            );
+            map.insert(
+                "tool_time".to_string(),
+                r.tool_time.clone().unwrap_or_default(),
+            );
+            map.insert("model_time_ms".to_string(), r.model_time_ms.to_string());
+            map.insert("tool_time_ms".to_string(), r.tool_time_ms.to_string());
             map
         })
         .collect();
@@ -172,6 +182,16 @@ pub async fn get_individual_results(
                 r.timestamp.clone().unwrap_or_default(),
             );
             map.insert("has_trace_file".to_string(), r.has_trace_file.to_string());
+            map.insert(
+                "model_time".to_string(),
+                r.model_time.clone().unwrap_or_default(),
+            );
+            map.insert(
+                "tool_time".to_string(),
+                r.tool_time.clone().unwrap_or_default(),
+            );
+            map.insert("model_time_ms".to_string(), r.model_time_ms.to_string());
+            map.insert("tool_time_ms".to_string(), r.tool_time_ms.to_string());
             map
         })
         .collect();
@@ -260,6 +280,10 @@ pub async fn result_detail_page(
         ctx.insert("success", &r.success);
         ctx.insert("timestamp", &r.timestamp);
         ctx.insert("duration", &r.duration);
+        ctx.insert("model_time", &r.model_time);
+        ctx.insert("tool_time", &r.tool_time);
+        ctx.insert("model_time_ms", &r.model_time_ms);
+        ctx.insert("tool_time_ms", &r.tool_time_ms);
         ctx.insert("has_trace", &r.has_trace_file);
         ctx.insert("trace_url", &r.trace_url);
         // Token statistics

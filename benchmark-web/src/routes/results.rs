@@ -85,6 +85,16 @@ fn result_to_map(r: &crate::services::result_service::IndividualResult) -> HashM
         "duration".to_string(),
         r.duration.clone().unwrap_or_default(),
     );
+    map.insert(
+        "model_time".to_string(),
+        r.model_time.clone().unwrap_or_default(),
+    );
+    map.insert(
+        "tool_time".to_string(),
+        r.tool_time.clone().unwrap_or_default(),
+    );
+    map.insert("model_time_ms".to_string(), r.model_time_ms.to_string());
+    map.insert("tool_time_ms".to_string(), r.tool_time_ms.to_string());
     map
 }
 

@@ -1,3 +1,4 @@
+use benchmark_types::util::recover_poisoned;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -6,7 +7,8 @@ use tracing::{debug, info, warn};
 
 /// Live tool-call timers: `(tool_call_id, original_command, started_at)`. A `None` id marks a
 /// timer started without one, which can only be cancelled FIFO-style.
-type ActiveTimers = std::sync::Arc<Mutex<Vec<(Option<String>, String, tokio::time::Instant)>>>;
+type ActiveTimers =
+    std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, String, tokio::time::Instant)>>>;
 
 /// Where a timed-out command is killed.
 ///
@@ -115,7 +117,7 @@ impl CommandWatchdog {
         killer: std::sync::Arc<dyn ProcessKiller>,
         timeout_secs: u32,
     ) -> Self {
-        let active_timers = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let active_timers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
         // Spawn a periodic ticker to call check_timeouts every ~1s.
         let wd_for_ticker = Self {
@@ -156,7 +158,7 @@ impl CommandWatchdog {
             .trim()
             .to_string();
 
-        let mut timers = self.active_timers.lock().await;
+        let mut timers = recover_poisoned(self.active_timers.lock());
         timers.push((
             id.map(|s| s.to_string()),
             original.clone(),
@@ -178,7 +180,7 @@ impl CommandWatchdog {
             .trim()
             .to_string();
 
-        let mut timers = self.active_timers.blocking_lock();
+        let mut timers = recover_poisoned(self.active_timers.lock());
         timers.push((
             id.map(|s| s.to_string()),
             original.clone(),
@@ -210,7 +212,7 @@ impl CommandWatchdog {
     /// timer, so it is a no-op — this is the fix for tool_results that used
     /// to cancel the oldest (Bash) timer by FIFO.
     pub async fn cancel_timer(&self, id: &str) -> bool {
-        let mut timers = self.active_timers.lock().await;
+        let mut timers = recover_poisoned(self.active_timers.lock());
         let idx = timers
             .iter()
             .position(|(tid, _, _)| tid.as_deref() == Some(id));
@@ -226,7 +228,7 @@ impl CommandWatchdog {
 
     /// Synchronous version of cancel_timer for non-async contexts.
     pub fn cancel_timer_sync(&self, id: &str) -> bool {
-        let mut timers = self.active_timers.blocking_lock();
+        let mut timers = recover_poisoned(self.active_timers.lock());
         let idx = timers
             .iter()
             .position(|(tid, _, _)| tid.as_deref() == Some(id));
@@ -244,7 +246,7 @@ impl CommandWatchdog {
     /// Used by StreamParser when a tool result arrives but we can't match
     /// it to a specific command.
     pub async fn cancel_oldest_timer(&self) {
-        let mut timers = self.active_timers.lock().await;
+        let mut timers = recover_poisoned(self.active_timers.lock());
         if timers.is_empty() {
             return;
         }
@@ -255,7 +257,7 @@ impl CommandWatchdog {
     /// Synchronous version of cancel_oldest_timer for use from
     /// non-async contexts where FIFO ordering must be preserved.
     pub fn cancel_oldest_timer_sync(&self) {
-        let mut timers = self.active_timers.blocking_lock();
+        let mut timers = recover_poisoned(self.active_timers.lock());
         if timers.is_empty() {
             return;
         }
@@ -298,22 +300,24 @@ impl CommandWatchdog {
     /// Check for timed-out commands and kill them.
     /// This should be called periodically or integrated into the main event loop.
     pub async fn check_timeouts(&self) {
-        let mut timers = self.active_timers.lock().await;
-        let now = tokio::time::Instant::now();
-
-        let mut timed_out: Vec<(usize, String)> = Vec::new();
-        for (i, (_id, original, start)) in timers.iter().enumerate() {
-            if now.duration_since(*start) > Duration::from_secs(self.timeout_secs as u64) {
-                timed_out.push((i, original.clone()));
+        // The guard must not be held across the kill awaits: a std MutexGuard is not Send.
+        let timed_out: Vec<(usize, String)> = {
+            let mut timers = recover_poisoned(self.active_timers.lock());
+            let now = tokio::time::Instant::now();
+            let mut timed_out: Vec<(usize, String)> = Vec::new();
+            for (i, (_id, original, start)) in timers.iter().enumerate() {
+                if now.duration_since(*start) > Duration::from_secs(self.timeout_secs as u64) {
+                    timed_out.push((i, original.clone()));
+                }
             }
-        }
 
-        // Remove exactly the timed-out entries (by index, back to front so
-        // earlier indices stay valid) — not every timer sharing a prefix.
-        for (i, _) in timed_out.iter().rev() {
-            timers.remove(*i);
-        }
-        drop(timers);
+            // Remove exactly the timed-out entries (by index, back to front so
+            // earlier indices stay valid) — not every timer sharing a prefix.
+            for (i, _) in timed_out.iter().rev() {
+                timers.remove(*i);
+            }
+            timed_out
+        };
 
         for (_i, original) in &timed_out {
             warn!(
@@ -380,7 +384,7 @@ impl CommandWatchdog {
         }
         drop(handle);
 
-        let mut timers = self.active_timers.lock().await;
+        let mut timers = recover_poisoned(self.active_timers.lock());
         timers.clear();
         debug!("Watchdog closed, all timers cancelled");
     }
@@ -767,7 +771,7 @@ mod tests {
         watchdog.on_tool_call_started(Some("b"), "cmd b").await;
 
         assert!(watchdog.cancel_timer("a").await, "matching id must cancel");
-        let timers = watchdog.active_timers.lock().await;
+        let timers = recover_poisoned(watchdog.active_timers.lock());
         assert_eq!(timers.len(), 1, "only the matching timer is removed");
         assert_eq!(timers[0].0.as_deref(), Some("b"));
     }
@@ -778,7 +782,7 @@ mod tests {
         watchdog.on_tool_call_started(Some("a"), "cmd a").await;
 
         assert!(!watchdog.cancel_timer("zzz").await);
-        assert_eq!(watchdog.active_timers.lock().await.len(), 1);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 1);
     }
 
     #[tokio::test]
@@ -793,7 +797,7 @@ mod tests {
             .await;
 
         assert!(watchdog.cancel_timer("run1").await);
-        let timers = watchdog.active_timers.lock().await;
+        let timers = recover_poisoned(watchdog.active_timers.lock());
         assert_eq!(timers.len(), 1);
         assert_eq!(timers[0].0.as_deref(), Some("run2"));
     }
@@ -809,7 +813,7 @@ mod tests {
             "c1",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(watchdog.active_timers.lock().await.len(), 1);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 1);
 
         // Read result while Bash is still pending — must be a no-op.
         watchdog.forward_line(
@@ -818,7 +822,7 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
-            watchdog.active_timers.lock().await.len(),
+            recover_poisoned(watchdog.active_timers.lock()).len(),
             1,
             "non-Bash result must not cancel the Bash timer"
         );
@@ -829,7 +833,7 @@ mod tests {
             "c1",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(watchdog.active_timers.lock().await.len(), 0);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 0);
     }
 
     #[tokio::test]
@@ -840,7 +844,7 @@ mod tests {
             "c1",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(watchdog.active_timers.lock().await.len(), 1);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 1);
 
         // A read result (toolName != bash) must not cancel the Bash timer.
         watchdog.forward_line(
@@ -848,7 +852,7 @@ mod tests {
             "c1",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(watchdog.active_timers.lock().await.len(), 1);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 1);
 
         // The bash result cancels by id.
         watchdog.forward_line(
@@ -856,6 +860,13 @@ mod tests {
             "c1",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(watchdog.active_timers.lock().await.len(), 0);
+        assert_eq!(recover_poisoned(watchdog.active_timers.lock()).len(), 0);
+    }
+    #[tokio::test]
+    async fn sync_timer_start_does_not_panic_inside_runtime() {
+        let watchdog = CommandWatchdog::new("test-container", 120);
+        watchdog.on_tool_call_started_sync(Some("call-sync"), "echo hello");
+        assert!(watchdog.cancel_timer("call-sync").await);
+        watchdog.close().await;
     }
 }

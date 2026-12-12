@@ -26,9 +26,10 @@
 //! * **every other model** — correctness joins in, see `IMPERFECT_*`
 //!
 //! Any perfect model ranks above every non-perfect one regardless of composite
-//! score. Within a tier the composite decides, and wall-clock dominates it:
-//! tokens are worth less than a ~5% difference in speed, so a model that finishes
-//! faster is never passed by a model that merely spends fewer tokens.
+//! score. Within a tier the composite decides, and model time dominates it:
+//! tokens are worth less than a ~5% difference in model speed, so a model whose
+//! API calls are faster is never passed by a model that merely spends fewer
+//! tokens. Wall time and tool time are displayed but are not the speed axis.
 //!
 //! Two kinds of result are excluded. Advent of Code 2015 days are not exercises on
 //! a track, so their successes cannot be counted against an Exercism denominator
@@ -44,13 +45,13 @@ use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::recover_poisoned;
 use std::collections::HashMap;
 
-/// Weight of wall-clock within one correctness tier.
+/// Weight of model speed within one correctness tier.
 const SPEED_WEIGHT: f64 = 0.95;
 
 /// Weight of token efficiency within one correctness tier.
 ///
 /// Deliberately tiny: its whole range (`0.05`) is worth less than a 5% difference
-/// on the speed axis, which is what makes tokens a tie-breaker instead of a
+/// on the model-time axis, which is what makes tokens a tie-breaker instead of a
 /// second target to optimise. Raising this is how a model that is slower but
 /// cheaper starts winning, which is the balance the previous 20%/10% split got
 /// backwards.
@@ -68,12 +69,23 @@ const IMPERFECT_SPEED_WEIGHT: f64 = 0.25;
 const IMPERFECT_TOKEN_WEIGHT: f64 = 0.05;
 
 /// The reference runs a score is taken against: the best successful run of one
-/// exercise. A failure can never be a reference, so a slow model is not dragged
-/// down by a competitor that did not finish.
+/// exercise, measured on model time when available. A failure can never be a
+/// reference, so a slow model is not dragged down by a competitor that did not
+/// finish.
 #[derive(Default, Clone, Copy)]
 struct ExerciseReference {
     duration: Option<f64>,
     tokens: Option<u64>,
+}
+
+/// The speed axis: model time when the trace recorded it, wall time as a fallback for old
+/// results. Tool/build time is deliberately excluded so an RK3588s build does not score as a
+/// slower model.
+fn scoring_time(result: &IndividualResult) -> Option<f64> {
+    result
+        .sort_model_time
+        .filter(|d| *d > 0.0)
+        .or_else(|| result.sort_duration.filter(|d| *d > 0.0))
 }
 
 impl ResultService {
@@ -109,7 +121,7 @@ impl ResultService {
             let reference = references
                 .entry((r.language.clone(), r.exercise.clone()))
                 .or_default();
-            if let Some(duration) = r.sort_duration.filter(|d| *d > 0.0) {
+            if let Some(duration) = scoring_time(r) {
                 reference.duration = Some(
                     reference
                         .duration
@@ -141,7 +153,7 @@ impl ResultService {
                     .get(&(r.language.clone(), r.exercise.clone()))
                     .copied();
 
-                let speed_score = match (r.success, r.sort_duration.filter(|d| *d > 0.0)) {
+                let speed_score = match (r.success, scoring_time(&r)) {
                     (true, Some(duration)) => reference
                         .and_then(|b| b.duration)
                         .map_or(0.0, |best| best / duration),
@@ -177,6 +189,10 @@ impl ResultService {
                     composite_score,
                     duration: r.duration,
                     duration_seconds: r.sort_duration.filter(|d| *d > 0.0),
+                    model_time: r.model_time,
+                    model_time_seconds: r.sort_model_time.filter(|d| *d > 0.0),
+                    tool_time: r.tool_time,
+                    tool_time_seconds: r.sort_tool_time.filter(|d| *d > 0.0),
                     output_tokens: r.output_tokens,
                     input_chars: r.input_chars,
                     output_chars: r.output_chars,
@@ -207,10 +223,9 @@ impl ResultService {
     /// fastest on everything it passed. Missing exercises are already penalised
     /// once, by the denominator above.
     ///
-    /// `total_duration` is the opposite cut on purpose — wall-clock over *every*
-    /// attempt, the same set `total_tokens` counts — because that is the time the
-    /// run cost. The two are printed side by side in the ranking table precisely
-    /// because they answer different questions.
+    /// `total_duration` is wall time over *every* attempt, the same set
+    /// `total_tokens` counts, because that is the time the run cost. Model and tool
+    /// totals are reported separately; the speed score uses model time only.
     pub fn get_model_scores(
         &self,
         language: Option<&str>,
@@ -255,6 +270,8 @@ impl ResultService {
             /// Wall-clock over **every** attempt, not just the successful ones the
             /// two sums above average; see `ModelScore::total_duration`.
             duration: f64,
+            model_time: f64,
+            tool_time: f64,
             tokens: u64,
             input_chars: u64,
             output_chars: u64,
@@ -270,6 +287,8 @@ impl ResultService {
             e.input_chars += result.input_chars;
             e.output_chars += result.output_chars;
             e.duration += result.duration_seconds.unwrap_or(0.0);
+            e.model_time += result.model_time_seconds.unwrap_or(0.0);
+            e.tool_time += result.tool_time_seconds.unwrap_or(0.0);
 
             // Count this as a successful exercise if the run succeeded, and only
             // let successes carry a speed or token score.
@@ -327,6 +346,10 @@ impl ResultService {
                     avg_token_score: avg_token,
                     total_duration: a.duration,
                     total_duration_formatted: Self::format_duration(a.duration),
+                    total_model_time: a.model_time,
+                    total_model_time_formatted: Self::format_duration(a.model_time),
+                    total_tool_time: a.tool_time,
+                    total_tool_time_formatted: Self::format_duration(a.tool_time),
                     total_tokens: a.tokens,
                     total_chars: a.input_chars + a.output_chars,
                     total_runs: a.runs,
@@ -456,6 +479,33 @@ mod tests {
                 .language(language.to_string())
                 .success(success)
                 .duration_ms(duration_ms)
+                .output_tokens(tokens)
+                .model(model.to_string())
+                .build(),
+        }
+    }
+
+    /// A run with explicit wall/model/tool timings.
+    #[allow(clippy::too_many_arguments)] // fixture helper mirrors the timing dimensions
+    fn run_timed(
+        model: &str,
+        language: &str,
+        exercise: &str,
+        wall_ms: u64,
+        model_ms: u64,
+        tool_ms: u64,
+        tokens: u64,
+        success: bool,
+    ) -> FixtureRun {
+        FixtureRun {
+            agent: "pi",
+            result: AgentResult::builder()
+                .exercise_name(exercise.to_string())
+                .language(language.to_string())
+                .success(success)
+                .duration_ms(wall_ms)
+                .model_time_ms(model_ms)
+                .tool_time_ms(tool_ms)
                 .output_tokens(tokens)
                 .model(model.to_string())
                 .build(),
@@ -631,6 +681,58 @@ mod tests {
         assert!((thrifty.avg_token_score - 1.0).abs() < 1e-9);
         assert!((swift.avg_token_score - 0.25).abs() < 1e-9);
         assert!(swift.avg_composite_score > thrifty.avg_composite_score);
+    }
+
+    /// Speed uses model time, not wall time: a run whose build is slow but whose
+    /// model is fast must beat a run whose model is slow but whose build is fast.
+    #[test]
+    fn model_time_is_the_speed_axis_not_wall_time() {
+        let runs = [
+            run_timed(
+                "fast-model-slow-build",
+                "rust",
+                "one",
+                10_000,
+                2_000,
+                8_000,
+                100,
+                true,
+            ),
+            run_timed(
+                "slow-model-fast-build",
+                "rust",
+                "one",
+                4_000,
+                8_000,
+                0,
+                100,
+                true,
+            ),
+        ];
+
+        let scored = rows(&runs);
+        let fast_model = scored
+            .iter()
+            .find(|r| r.model == "fast-model-slow-build")
+            .unwrap();
+        let slow_model = scored
+            .iter()
+            .find(|r| r.model == "slow-model-fast-build")
+            .unwrap();
+
+        assert_eq!(fast_model.model_time_seconds, Some(2.0));
+        assert_eq!(fast_model.tool_time_seconds, Some(8.0));
+        assert!((fast_model.speed_score - 1.0).abs() < 1e-9);
+        assert!((slow_model.speed_score - 0.25).abs() < 1e-9);
+
+        let scores = model_scores(&runs, &expected(&["one"]));
+        let fast = scores
+            .iter()
+            .find(|s| s.name == "pi - fast-model-slow-build")
+            .unwrap();
+        assert_eq!(fast.total_model_time_formatted, "2s");
+        assert_eq!(fast.total_tool_time_formatted, "8s");
+        assert_eq!(fast.total_duration_formatted, "10s");
     }
 
     /// Total execution time is the wall-clock the operator actually waited out, so

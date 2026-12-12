@@ -33,7 +33,9 @@
             <div class="form-group" style="margin-bottom: 0; min-width: 200px;">
                 <label for="select-metric">Compare by</label>
                 <select id="select-metric" name="metric" onchange="this.form.submit()">
-                    <option value="speed" {% if metric == "speed" %}selected{% endif %}>Speed (Duration)</option>
+                    <option value="wall" {% if metric == "wall" %}selected{% endif %}>Wall Time</option>
+                    <option value="model" {% if metric == "model" %}selected{% endif %}>Model Time</option>
+                    <option value="tool" {% if metric == "tool" %}selected{% endif %}>Tool Time</option>
                     <option value="tokens" {% if metric == "tokens" %}selected{% endif %}>Tokens</option>
                     <option value="turns" {% if metric == "turns" %}selected{% endif %}>Turns</option>
                     <option value="toolcalls" {% if metric == "toolcalls" %}selected{% endif %}>Tool Calls</option>
@@ -68,6 +70,14 @@
             <div class="stat-card">
                 <div class="stat-value">{{ tie_count }}</div>
                 <div class="stat-label">Ties / Missing</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">{{ a_total | default(value="-") }}</div>
+                <div class="stat-label">{{ a_label | default(value=a) }} total {{ metric_label }}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">{{ b_total | default(value="-") }}</div>
+                <div class="stat-label">{{ b_label | default(value=b) }} total {{ metric_label }}</div>
             </div>
         </div>
     </div>
@@ -134,7 +144,7 @@
                             {% else %}
                                 <span style="color: #e74c3c;">&#x2717;</span>
                             {% endif %}
-                            {% if metric == "speed" and row.a_tps %}<span style="color: #7f8c8d; font-size: 0.8rem;"> ({{ row.tps_a_fmt }})</span>{% endif %}
+                            {% if metric == "model" and row.a_tps %}<span style="color: #7f8c8d; font-size: 0.8rem;"> ({{ row.tps_a_fmt }})</span>{% endif %}
                         {% else %}
                             <span style="color: #ccc;">-</span>
                         {% endif %}
@@ -147,7 +157,7 @@
                             {% else %}
                                 <span style="color: #e74c3c;">&#x2717;</span>
                             {% endif %}
-                            {% if metric == "speed" and row.b_tps %}<span style="color: #7f8c8d; font-size: 0.8rem;"> ({{ row.tps_b_fmt }})</span>{% endif %}
+                            {% if metric == "model" and row.b_tps %}<span style="color: #7f8c8d; font-size: 0.8rem;"> ({{ row.tps_b_fmt }})</span>{% endif %}
                         {% else %}
                             <span style="color: #ccc;">-</span>
                         {% endif %}
