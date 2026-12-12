@@ -1,3 +1,16 @@
+# Changelog — v1.6.6: persist the timing backfill once
+
+v1.6.5 backfilled `model_time_ms`/`tool_time_ms` from traces on every cache load, which re-read and
+re-parsed every old trace after each restart (about three minutes on the current results volume).
+
+- **One-time backfill** — when a result file lacks both timing fields, the loader parses its trace
+  once and atomically writes the fields back into the result JSON. It writes zeros too, which marks
+  the file as checked; later loads read the fields directly and do not touch the trace again.
+- **Presence, not value** — a missing field is detected in the raw JSON, so a genuine zero is not
+  mistaken for "not backfilled".
+- **Versioning** — source-only change; `docker/runner.lock` moves to 1.6.6 with the unchanged
+  docker-input hash.
+
 # Changelog — v1.6.5: model-time scoring, trace timing backfill, watchdog panic fix
 
 Separates the model's API time from tool/build time, so cluster runs are not scored as slower models

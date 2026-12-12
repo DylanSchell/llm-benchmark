@@ -187,6 +187,15 @@ impl ResultService {
     pub(super) fn load_cached_result(file_path: &Path) -> Result<Option<CachedResult>> {
         let content = fs::read_to_string(file_path)?;
 
+        // A missing field is distinguishable from a genuine zero only in the raw JSON.
+        // New results carry both fields; old results are backfilled once and then read
+        // directly, so a restart does not re-parse every trace.
+        let has_model_timing =
+            content.contains("\"model_time_ms\"") || content.contains("\"modelTimeMs\"");
+        let has_tool_timing =
+            content.contains("\"tool_time_ms\"") || content.contains("\"toolTimeMs\"");
+        let needs_timing_backfill = !(has_model_timing && has_tool_timing);
+
         // Deserialize as AgentResult (handles both camelCase and snake_case via serde aliases)
         let agent_result: benchmark_types::agent::AgentResult = match serde_json::from_str(&content)
         {
@@ -322,15 +331,24 @@ impl ResultService {
 
         // Backfill model/tool time for old result files that predate these fields. New
         // results carry them; a trace is the source of truth when they are absent.
-        let (model_time_ms, tool_time_ms) = if agent_result.model_time_ms > 0
-            || agent_result.tool_time_ms > 0
-        {
+        let (model_time_ms, tool_time_ms) = if !needs_timing_backfill {
             (agent_result.model_time_ms, agent_result.tool_time_ms)
         } else if let Some(ref trace_path) = trace_path {
             let timings = benchmark_core::trace_timing::parse_trace_timings(Path::new(trace_path));
+            // Persist the backfill once. Writing zeros too is deliberate: it marks the
+            // fields as checked so the next load does not parse the same trace again.
+            if let Err(e) =
+                Self::persist_timings(file_path, timings.model_time_ms, timings.tool_time_ms)
+            {
+                warn!(
+                    "Failed to persist timing backfill in {}: {}",
+                    file_path.display(),
+                    e
+                );
+            }
             (timings.model_time_ms, timings.tool_time_ms)
         } else {
-            (0, 0)
+            (agent_result.model_time_ms, agent_result.tool_time_ms)
         };
 
         // Use tokens from deserialized result if present, otherwise parse from trace file
@@ -409,6 +427,34 @@ impl ResultService {
     /// non-default category, `{results_dir}/{agent}-{model}/{category}/result_*.json`.
     /// Returns the `{agent}-{model}` component (the first path segment under the
     /// results dir), falling back to the immediate parent name.
+    /// Patch a result file with timing fields, atomically.
+    fn persist_timings(file_path: &Path, model_time_ms: u64, tool_time_ms: u64) -> Result<()> {
+        let content = fs::read_to_string(file_path)?;
+        let mut value: serde_json::Value = serde_json::from_str(&content)?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("result file is not a JSON object"))?;
+        object.insert(
+            "model_time_ms".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(model_time_ms)),
+        );
+        object.insert(
+            "tool_time_ms".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(tool_time_ms)),
+        );
+        let pretty = serde_json::to_string_pretty(&value)?;
+        let tmp = file_path.with_extension("json.tmp");
+        fs::write(&tmp, pretty)?;
+        fs::rename(&tmp, file_path)?;
+        tracing::debug!(
+            "Backfilled model_time_ms={} tool_time_ms={} in {}",
+            model_time_ms,
+            tool_time_ms,
+            file_path.display()
+        );
+        Ok(())
+    }
+
     pub(super) fn derive_run_directory(file_path: &Path) -> String {
         // Walk from the file's parent up to find a component that looks like a
         // run dir (`{agent}-{model}`) — i.e. not a known category name.
