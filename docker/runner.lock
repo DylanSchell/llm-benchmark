@@ -3,5 +3,5 @@
 # platforms is not a build input — it records what the last build targeted, so docker-push can
 # report (and check) the platform set it is about to publish.
 version=1.6.3
-inputHash=f809d9aef89251aded5a53e7a0b6396b70d68d4d1aeb7effd5a67268e04c0e7b
+inputHash=e0cca455e23dfa0764780c361aba1d9d5b74efd1ad7f58252269c61adb27db42
 platforms=linux/amd64,linux/arm64
