@@ -1,9 +1,10 @@
 # Migrating llm-benchmark to the k3s cluster
 
-Status: **P1, P2 and P3 done (2026-12-12); P4 optional.** Images are pushed, the dashboard is live
-at `llm-benchmark.schell.io` with the canonical results copied, CI runs green on the Forgejo
-runner, and cluster execution (one Job per exercise, driven by kube exec) is implemented and
-validated against the live cluster. This is the migration record; the cluster-side infrastructure (runner, BuildKit, registry,
+Status: **P1 and P2 done; P3 implemented and validated (2026-12-12), rollout pending the 1.6.3
+image.** Images are pushed, the dashboard is live at `llm-benchmark.schell.io` with the canonical
+results copied, and CI runs green on the Forgejo runner. P3 lives on
+`feature/k8s-migration-p3`: it is tested against the live cluster, but the configmap still says
+`sandbox.mode: local` until the app image carrying it is built and pinned. This is the migration record; the cluster-side infrastructure (runner, BuildKit, registry,
 Flux) is documented in the home-network repo:
 [`docs/k8s-cluster.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-cluster.md)
 and [`docs/k8s-build-handoff.md`](https://git.schell.io/dylan/home-network/src/branch/main/docs/k8s-build-handoff.md).
@@ -17,7 +18,7 @@ and [`docs/k8s-build-handoff.md`](https://git.schell.io/dylan/home-network/src/b
 | Results | 5.7 GB / 18176 files copied into the 20 Gi PVC at `/data/results`; the dashboard renders the copied models. The loader is memory-hungry: 1 Gi OOMKilled it, the Deployment limit is now 4 Gi. |
 | Runner | `capacity: 6`; each job pod requests 1 CPU / 2 Gi and may burst to 4 CPU / 4 Gi; BuildKit cache PVC 40 Gi. |
 | CI | `ci.yml` + `docker.yml` green on the k3s runner; `main` protected (no direct push; 1 approval; admins bypass). |
-| P3 | done: `Sandbox`/`SandboxFactory`, `PodSandbox`, `benchmark-web/src/cluster/`, `sandbox.mode: cluster`; dependency mirror manifests; AoC validator on Service DNS; local regression run. |
+| P3 | implemented: `Sandbox`/`SandboxFactory`, `PodSandbox`, `benchmark-web/src/cluster/`; dependency mirror deployed; AoC validator on Service DNS; local regression run. The configmap switch to `cluster` waits for the 1.6.3 image. |
 
 Scope: run the dashboard and exercise execution on the k3s cluster (Turing Pi, arm64),
 managed by Flux from `thecollective-gitops`, while keeping the local `docker` execution
@@ -256,7 +257,7 @@ Two fixes landed during bring-up: the app image moved to `debian:trixie-slim` (t
 glibc >= 2.39, bookworm has 2.36) with pi copied out of the agent image; and `--config` lost its
 non-empty default so `CONFIG_PATH` is honoured. Versions 1.6.1 and 1.6.2 respectively.
 
-**P3 — runtime.** Done. The shape that landed:
+**P3 — runtime.** Implemented and validated on `feature/k8s-migration-p3`. The shape that landed:
 
 1. `crates/benchmark-core/src/sandbox.rs` defines `Sandbox` (`run`, `run_with_callback`,
    `run_with_env`, `environment`) and `SandboxFactory` (`create`, `environment`).
@@ -304,8 +305,28 @@ sandbox:
 ```
 
 Cluster-mode validation runs only when `sandbox.mode` is `cluster`, so a local install keeps the
-fresh-install defaults valid. The app image must be rebuilt (v1.6.3) before the configmap is
-switched to `mode: cluster`.
+fresh-install defaults valid.
+
+**Rollout order.** The app pod's configmap is currently `sandbox.mode: local` and
+`docker.dependency_mirror.enabled: false`; the mirror Deployment is already healthy. Do not flip
+the configmap before the image exists — a 1.6.2 pod ignores the `sandbox` block and would try
+`docker run` inside the pod.
+
+1. Merge `feature/k8s-migration-p3`; Forgejo CI builds the arm64 app image and tags `:main` and
+   `:1.6.3`.
+2. Let Flux's `imagepolicy` pin the new digest in the Deployment (or wait for the automation
+   commit).
+3. Flip `apps/llm-benchmark/configmap.yaml` to `sandbox.mode: cluster`,
+   `docker.dependency_mirror.enabled: true`, `url:
+   http://llm-benchmark-dependency-mirror:8088/maven2`, `assets_dir: /deps`.
+4. Restart/reconcile, schedule one `reference`/`rust`/`alphametics` run from the dashboard, and
+   confirm a `bench-*` Job appears, completes, and is deleted. The two ignored live tests are the
+   local equivalent:
+
+   ```bash
+   KUBECONFIG=~/.kube/config-k3s cargo test -p benchmark-web --lib live_pod -- --ignored
+   KUBECONFIG=~/.kube/config-k3s cargo test -p benchmark-web --lib live_reference -- --ignored
+   ```
 
 **P4 — thecollective onboarding** (optional, last): repo into the collective's project store /
 workspace, org secrets, deploy lane.
