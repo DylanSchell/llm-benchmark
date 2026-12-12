@@ -257,7 +257,7 @@ impl PodSandboxFactory {
             Err(e) => {
                 // A failed wait must not leave the Job behind; the TTL is a fallback, not the
                 // normal path.
-                let _ = jobs.delete_opt(name, &DeleteParams::default()).await;
+                let _ = jobs.delete_opt(name, &DeleteParams::background()).await;
                 Err(e)
             }
         }
@@ -438,7 +438,7 @@ impl PodSandbox {
     async fn delete_job(&self) {
         let jobs: Api<Job> = Api::namespaced(self.client.clone(), &self.config.namespace);
         match jobs
-            .delete_opt(&self.job_name, &DeleteParams::default())
+            .delete_opt(&self.job_name, &DeleteParams::background())
             .await
         {
             Ok(_) => debug!("Deleted exercise Job {}", self.job_name),
@@ -532,7 +532,9 @@ impl Drop for PodSandbox {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let jobs: Api<Job> = Api::namespaced(client, &namespace);
-                let _ = jobs.delete_opt(&job_name, &DeleteParams::default()).await;
+                let _ = jobs
+                    .delete_opt(&job_name, &DeleteParams::background())
+                    .await;
             });
         }
     }
@@ -660,6 +662,32 @@ fn process_result(outcome: ExecOutcome, pod_name: String) -> ProcessResult {
 mod tests {
     use super::*;
 
+    /// Deletes any exercise Job this live test created. `PodSandbox`'s Drop is best-effort
+    /// (the test runtime may shut down before its spawned delete runs), so the test owns cleanup
+    /// explicitly and waits for it on a dedicated thread.
+    struct LiveJobsCleanup;
+
+    impl Drop for LiveJobsCleanup {
+        fn drop(&mut self) {
+            let _ = std::thread::spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("cleanup runtime");
+                runtime.block_on(async {
+                    let client = Client::try_default().await.expect("kube client");
+                    let jobs: Api<Job> = Api::namespaced(client, "llm-benchmark");
+                    let selector = ListParams::default()
+                        .labels("app.kubernetes.io/name=llm-benchmark-exercise");
+                    let _ = jobs
+                        .delete_collection(&DeleteParams::background(), &selector)
+                        .await;
+                });
+            })
+            .join();
+        }
+    }
+
     fn env() -> HashMap<String, String> {
         HashMap::from([
             ("OPENAI_BASE_URL".to_string(), "https://llm/v1".to_string()),
@@ -677,6 +705,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a kubeconfig and the cluster images"]
     async fn live_pod_sandbox_creates_execs_and_collects() {
+        let _cleanup = LiveJobsCleanup;
         let cfg = PodSandboxConfig {
             namespace: "llm-benchmark".to_string(),
             sandbox_image: "forgejo.schell.io/dylan/llm-benchmark-sandbox:1.6.2".to_string(),
@@ -732,6 +761,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a kubeconfig and the cluster images"]
     async fn live_reference_exercise_runs_in_a_pod() {
+        let _cleanup = LiveJobsCleanup;
         use benchmark_core::agent::ReferenceAgent;
         use benchmark_core::exercise_runner::ExerciseRunner;
         use benchmark_types::config::Config;
@@ -816,6 +846,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a kubeconfig and the cluster images"]
     async fn live_mirror_assets_are_injected_and_reachable() {
+        let _cleanup = LiveJobsCleanup;
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../dependency-proxy")
             .canonicalize()

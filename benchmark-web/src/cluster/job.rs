@@ -83,6 +83,9 @@ pub fn build_job(spec: &JobSpec<'_>) -> Result<Job, serde_json::Error> {
                 },
                 "spec": {
                     "restartPolicy": "Never",
+                    // The main container is a bounded sleep; a prompt cancel should not wait out
+                    // Kubernetes' default 30s grace period.
+                    "terminationGracePeriodSeconds": 1,
                     "serviceAccountName": spec.service_account,
                     "imagePullSecrets": pull_secrets,
                     "initContainers": [{
