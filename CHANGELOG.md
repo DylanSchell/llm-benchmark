@@ -1,3 +1,19 @@
+# Changelog — v1.6.7: raise pi's output cap, upgrade pi, drop unused deps
+
+The benchmark's generated `models.json` set `contextWindow` but not `maxTokens`, so pi applied its
+16384 default and sent `max_completion_tokens: 16384`. A reasoning model could spend the whole
+budget thinking and stop with `finish_reason: "length"` before emitting an answer.
+
+- **Output cap** — `create_models_json` now sets `maxTokens: 65536`, below the smallest
+  `max_tokens` advertised by the llama-swap models on the benchmark box (81920), so the server does
+  not clamp. This changes what agents may emit, so results can shift; it is a benchmark change, not
+  a refactor.
+- **pi 1.9.1 → 1.10.0** — checksums refreshed from the release's `SHA256SUMS`; the tarball layout
+  still yields `/opt/pi/pi`.
+- **Dependencies** — removed unused `tokio-util` and `home` from the workspace, `home` from
+  `benchmark-core`, and `anyhow`/`uuid` from `benchmark-types`.
+- **Versioning** — a pins change, so `docker/runner.lock` moves to 1.6.7; rebuild the runner image.
+
 # Changelog — v1.6.6: persist the timing backfill once
 
 v1.6.5 backfilled `model_time_ms`/`tool_time_ms` from traces on every cache load, which re-read and
