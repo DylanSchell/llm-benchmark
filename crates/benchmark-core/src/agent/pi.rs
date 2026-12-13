@@ -139,6 +139,15 @@ impl PiAgent {
             "contextWindow".to_string(),
             serde_json::Value::Number(serde_json::Number::from(262_144)),
         );
+        // pi's maxTokens default (16384) is below what reasoning models spend
+        // thinking: a splash run stopped with finish_reason "length" at
+        // reasoning_tokens == output_tokens == 16384 and never emitted an
+        // answer. 65536 stays under the smallest max_tokens advertised by the
+        // llama-swap models on the benchmark box (81920), so no server clamps.
+        model_map.insert(
+            "maxTokens".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(65_536)),
+        );
 
         if let Some(ref rc) = reasoning_config {
             // pi's hard gate for thinking support: without `reasoning: true`,
@@ -1107,6 +1116,23 @@ mod models_json_tests {
         );
         assert_eq!(model["thinkingLevelMap"]["low"], serde_json::json!("low"));
         assert_eq!(model["thinkingLevelMap"]["high"], serde_json::json!("max"));
+    }
+
+    #[test]
+    fn max_tokens_clears_pi_default_output_cap() {
+        let agent = PiAgent::new(test_client());
+        let dir = temp_work_dir("max-tokens");
+
+        agent
+            .create_models_json(&dir, "splash-qwen4-35b", None)
+            .unwrap();
+        let model = model_obj(&read_models_json(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // pi defaults maxTokens to 16384; reasoning models can spend the whole
+        // budget thinking and stop with finish_reason "length" before answering.
+        assert_eq!(model["maxTokens"], serde_json::json!(65_536u64));
+        assert_eq!(model["contextWindow"], serde_json::json!(262_144u64));
     }
 
     #[test]

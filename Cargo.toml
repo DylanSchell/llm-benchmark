@@ -58,7 +58,7 @@ name = "llm-benchmark"
 path = "src/main.rs"
 
 [workspace.package]
-version = "1.6.6"
+version = "1.6.7"
 edition = "2021"
 authors = ["llm-benchmark contributors"]
 license = "MIT"
@@ -71,7 +71,6 @@ serde_yaml = "0.9"
 
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }
-tokio-util = "0.7"
 
 # Logging / tracing
 tracing = "0.1"
@@ -123,4 +122,3 @@ tar = "0.4"
 # Miscellaneous
 regex = "1.10"
 rayon = "1.10"
-home = "0.5"
