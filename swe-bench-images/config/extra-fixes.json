@@ -24,6 +24,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-22835": [
@@ -31,6 +36,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23299": [
@@ -38,6 +48,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23314": [
@@ -45,6 +60,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23476": [
@@ -52,6 +72,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23562": [
@@ -59,6 +84,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23563": [
@@ -66,6 +96,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23913": [
@@ -73,6 +108,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23964": [
@@ -80,6 +120,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-23987": [
@@ -87,6 +132,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-24149": [
@@ -94,6 +144,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-24265": [
@@ -101,6 +156,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-24334": [
@@ -108,6 +168,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-24970": [
@@ -115,6 +180,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-25079": [
@@ -129,6 +199,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-25332": [
@@ -143,6 +218,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-25442": [
@@ -150,6 +230,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-25498": [
@@ -157,6 +242,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-26011": [
@@ -164,6 +254,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ],
   "matplotlib__matplotlib-26020": [
@@ -171,6 +266,11 @@
       "old": "  - wxpython=4.2.2=py311h356f471_6\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - libntlm=1.8=hb9d3cd8_0\n",
+      "new": "",
+      "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
     }
   ]
 }
