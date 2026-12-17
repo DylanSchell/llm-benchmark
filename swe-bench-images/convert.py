@@ -39,6 +39,27 @@ def load_fixes(path):
     return {k: v for k, v in data.items() if not k.startswith("_")}
 
 
+def fixes_for(iid, fixes, target="Dockerfile"):
+    """Fixes whose optional `file` field matches `target`.
+
+    Entries without a `file` field target the Dockerfile, so every historical
+    entry keeps working untouched. `eval.sh` runs the SAME editable install as
+    the image build for pip-based repos (astroid), so a build-only fix would
+    produce an image that builds but fails at grading time.
+    """
+    return [f for f in fixes.get(iid, []) if f.get("file", "Dockerfile") == target]
+
+
+def apply_fixes(s, iid, fixes, notes, warnings, target="Dockerfile"):
+    """Apply the per-instance documented fixes to text `s`."""
+    for fix in fixes_for(iid, fixes, target):
+        old, new = fix["old"], fix["new"]
+        if old not in s:
+            warnings.append(f"extra-fix anchor missing ({target}): {old!r}")
+        s = s.replace(old, new)
+    return s
+
+
 def convert_text(s, iid, fixes, notes, warnings):
     """Apply the arm64 adaptation to Dockerfile text `s`. Mutates notes/warnings."""
     # 1. platform: the upstream Dockerfile pins `FROM --platform=linux/amd64`. We
@@ -73,11 +94,7 @@ def convert_text(s, iid, fixes, notes, warnings):
     # 7.   git clone: UNCHANGED (direct github; guards removed in step 8).
 
     # per-instance documented fixes (from config/extra-fixes.json)
-    for fix in fixes.get(iid, []):
-        old, new = fix["old"], fix["new"]
-        if old not in s:
-            warnings.append(f"extra-fix anchor missing: {old!r}")
-        s = s.replace(old, new)
+    s = apply_fixes(s, iid, fixes, notes, warnings, "Dockerfile")
 
     # 5. conda build-pin relaxation: 3-part (=name=version=buildstring) -> 2-part,
     #    line-level (green-hand's lesson: never range-match across nested heredocs).
@@ -131,7 +148,20 @@ def convert_one(iid, tasks_root, contexts_dir, fixes, force=False):
     converted = convert_text(orig, iid, fixes, notes, warnings)
     (ctx_dir / "Dockerfile").write_text(converted)
 
-    if converted == orig:
+    # eval.sh gets its OWN pass over eval-targeted fixes. It is copied verbatim
+    # above, so without this the grading-time install would still carry whatever
+    # the image build had to work around (e.g. astroid's PEP 660 backend).
+    eval_src = ctx_dir / "eval.sh"
+    eval_changed = False
+    if eval_src.is_file() and fixes_for(iid, fixes, "eval.sh"):
+        eval_orig = eval_src.read_text(errors="replace")
+        eval_new = apply_fixes(eval_orig, iid, fixes, notes, warnings, "eval.sh")
+        if eval_new != eval_orig:
+            eval_src.write_text(eval_new)
+            eval_changed = True
+            notes.append("eval.sh patched")
+
+    if converted == orig and not eval_changed:
         warnings.append("no changes applied -- inspect manually")
 
     status = "OK" if not warnings else "WARN"
