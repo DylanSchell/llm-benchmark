@@ -319,9 +319,9 @@ build_one() {
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
         if [[ $DO_PUSH -eq 1 ]]; then
-            log "DRY-RUN: docker build -t ${rtag} ${ctx} && docker push ${rtag} && docker rmi ${rtag}"
+            log "DRY-RUN: docker build --platform=linux/arm64 -t ${rtag} ${ctx} && docker push ${rtag} && docker rmi ${rtag}"
         else
-            log "DRY-RUN: docker build --progress=plain -t ${tag} ${ctx}"
+            log "DRY-RUN: docker build --platform=linux/arm64 --progress=plain -t ${tag} ${ctx}"
         fi
         return 0
     fi
@@ -335,7 +335,7 @@ build_one() {
     fi
     start=$(date +%s)
     rc=0
-    docker build --progress=plain -t "$out_tag" "$ctx" > "${LOGS_DIR}/build-${iid}.log" 2>&1 || rc=$?
+    docker build --platform=linux/arm64 --progress=plain -t "$out_tag" "$ctx" > "${LOGS_DIR}/build-${iid}.log" 2>&1 || rc=$?
     if [[ $rc -eq 0 ]] && [[ $DO_PUSH -eq 1 ]]; then
         docker push "$rtag" >> "${LOGS_DIR}/build-${iid}.log" 2>&1 || rc=$?
     fi
@@ -387,7 +387,7 @@ warm_base() {
     local warm_tag="${NAME_PREFIX}.base-warmup:${IMAGE_TAG}"
     awk '/^RUN <</ { exit } { print }' "$src" > "$base_df"
     log "warming base cache from ${src} (prefix before first 'RUN <<EOF')"
-    if docker build --progress=plain -t "$warm_tag" -f "$base_df" "$(dirname "$src")" \
+    if docker build --platform=linux/arm64 --progress=plain -t "$warm_tag" -f "$base_df" "$(dirname "$src")" \
             > "${LOGS_DIR}/base-warmup.log" 2>&1; then
         log "base cache warm (${warm_tag})"
     else

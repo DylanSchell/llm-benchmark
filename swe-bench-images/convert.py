@@ -41,10 +41,17 @@ def load_fixes(path):
 
 def convert_text(s, iid, fixes, notes, warnings):
     """Apply the arm64 adaptation to Dockerfile text `s`. Mutates notes/warnings."""
-    # 1. platform flip
+    # 1. platform: the upstream Dockerfile pins `FROM --platform=linux/amd64`. We
+    #    STRIP the flag rather than rewriting it to arm64: a constant --platform on
+    #    FROM trips BuildKit's FromPlatformFlagConstDisallowed warning on every
+    #    build. The arch is a property of the BUILD, not the base image, so
+    #    build-images.sh passes `docker build --platform=linux/arm64` instead.
+    #    (All 323 Lite Dockerfiles are single-stage with no `AS` aliases, so there
+    #    is no per-stage platform ambiguity to resolve.)
     if "FROM --platform=linux/amd64" in s:
-        s = s.replace("FROM --platform=linux/amd64", "FROM --platform=linux/arm64")
-        notes.append("platform->arm64")
+        s = s.replace("FROM --platform=linux/amd64 ", "FROM ")
+        s = s.replace("FROM --platform=linux/amd64\n", "FROM\n")
+        notes.append("platform->build-flag")
     else:
         warnings.append("no amd64 platform pin found")
 
