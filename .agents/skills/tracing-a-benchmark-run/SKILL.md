@@ -1,6 +1,6 @@
 ---
 name: tracing-a-benchmark-run
-description: Follow a benchmark run from CLI flag or web request to persisted result. Use when debugging why an exercise hung, was cancelled, timed out, produced no result, or scored unexpectedly, or when changing the session/queue/executor path.
+description: Follow a benchmark run from CLI flag or web request to persisted result. Use when debugging why an exercise hung, was cancelled, timed out, produced no result, or scored unexpectedly, when changing the session/queue/executor path, or when the user asks to monitor a running exercise or its container.
 ---
 
 # Tracing a Benchmark Run
@@ -53,6 +53,23 @@ llm-benchmark web          src/web.rs → benchmark_web::run_web_server(WebOverr
   prompt. Keep it that way in any new `run_command_*` call.
 - AoC runs share this path but have no test suite: the agent validates against
   `/api/aoc/validate` on the host, reached through `AOC_VALIDATOR_URL` injected as extra env.
+
+## Inspecting a live (stalled) run
+
+When the user says "monitor it" or "it's stuck again", diagnose from real container and process
+state instead of guessing — all read-only:
+
+1. `docker ps` — confirm the container exists and its state (Up/Exited).
+2. Identify the agent process inside (usually PID 1, e.g. pi) and check it is alive:
+   `docker exec <c> ps aux`, `cat /proc/1/cmdline`, `cat /proc/1/status`.
+3. Check for zombie/orphan children:
+   `docker exec <c> ps -eo pid,ppid,stat,cmd | awk '$3 ~ /Z/'`.
+4. Check what it is waiting on: open FDs (`ls -l /proc/1/fd`), sockets (`ss -tp`), and whether
+   it is blocked in `epoll_wait`.
+5. Compare the container trace/output against the last assistant message to see whether the task
+   actually completed.
+6. Report findings and the likely root cause. Never kill or restart the user's server or
+   container unless explicitly asked — runs are hands-off.
 
 ## Local reproduction without an LLM
 

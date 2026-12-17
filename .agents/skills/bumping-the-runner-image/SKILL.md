@@ -62,6 +62,14 @@ then superseded runner tags (`:1.4.0` style) — leave `:latest` and the current
 local benchmark runs pull them. `docker image prune -a` deletes every image no container uses,
 including unrelated services on the same daemon; never run it without saying so first.
 
+The real ceiling is the Docker Desktop VM disk (~102 GB), not the host's; a multi-arch build
+needs roughly 14 GB of headroom, and a cold rebuild after cache loss re-downloads ~130 MB of
+Gradle plus toolchains. Before deleting anything, check what live runs depend on: `bench-*`
+containers, image tags referenced by config.yaml, containers referencing an image. Deleting a
+superseded local tag is safe when the registry keeps it; a local-only artifact is not. Report
+reclaimed space with before/after numbers and flag side effects (a daemon-wide build-cache prune
+slows other projects' next builds).
+
 ## When the build fails
 
 **apt "invalid signature" is a full disk, not a key.** This combination:
@@ -94,3 +102,8 @@ editing anything under `docker/`; if a clean container succeeds, nothing under `
   Checking for a newer digest is `docker buildx imagetools inspect …`.
 - A pin that changes what an agent prints or how it exits changes the benchmark results, not just
   the image. Say so in the PR description.
+- Debian NodeSource installs npm globals under `/usr/lib/node_modules`, not
+  `/usr/local/lib/node_modules` — the extension path in `crates/benchmark-core/src/agent/pi.rs`
+  must match, or the image silently ships agents without their toolchain. The pi package is
+  `@earendil-works/pi-coding-agent` (pinned in `docker/pin-agents.sh`), not the old
+  `@mariozechner/pi-coding-agent`.
