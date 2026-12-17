@@ -2124,6 +2124,11 @@
       "old": "  - setuptools=38.2.4=py36_0\n",
       "new": "",
       "why": "setuptools has no aarch64 build at the pinned version in this env -- verified PackagesNotFoundError in build-astropy__astropy-7746.log. Dropping the pin lets conda pick an aarch64-available setuptools."
+    },
+    {
+      "old": "      - markupsafe==1.0\n",
+      "new": "",
+      "why": "markupsafe 1.0 has no distribution for this Python on aarch64 -- verified 'No matching distribution found for markupsafe==1.0' in build-astropy__astropy-7746.log, after the conda solve already succeeded. astropy__astropy-6938 carries the identical removal and builds; this instance was missing it."
     }
   ],
   "pydata__xarray-3364": [
