@@ -18,5 +18,159 @@
       "new": "  - setuptools=57.*",
       "why": "The conda section needs setuptools=57.*; a conda-style spec in the pip section raises CondaValueError."
     }
+  ],
+  "matplotlib__matplotlib-22711": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-22835": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23299": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23314": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23476": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23562": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23563": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23913": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23964": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-23987": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-24149": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-24265": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-24334": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-24970": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25079": [
+    {
+      "old": "  - wxpython=4.2.2=py311hfdbb021_1\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25311": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25332": [
+    {
+      "old": "  - wxpython=4.2.2=py311hfdbb021_1\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25433": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25442": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-25498": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-26011": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
+  ],
+  "matplotlib__matplotlib-26020": [
+    {
+      "old": "  - wxpython=4.2.2=py311h356f471_6\n",
+      "new": "",
+      "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    }
   ]
 }
