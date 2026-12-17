@@ -1,0 +1,12 @@
+# Pilot instance set — validated end-to-end (build + golden-check + push) on 2026-12-17.
+# Covers the three risk classes the arm64 conversion had to survive:
+#   sympy__sympy-20590           clean converter-only path (sympy bin/test runner)
+#   matplotlib__matplotlib-18869 first-build / shared-base path (pytest, 6.86GB image)
+#   astropy__astropy-6938        gap-fill (absent from the epoch mirror) + documented fix
+#                                (pytest, exercises config/extra-fixes.json)
+#
+# Use as:  ./build-images.sh all --instances instances/pilot3.txt
+
+sympy__sympy-20590
+matplotlib__matplotlib-18869
+astropy__astropy-6938

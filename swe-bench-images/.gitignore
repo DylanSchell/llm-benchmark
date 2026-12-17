@@ -1,0 +1,8 @@
+# Work dir: task-repo clone, converted build contexts, logs, manifest.
+# Everything here is reproducible from the committed scripts + the TASKS_REF pin
+# in config/defaults.env, so it is regenerated, not stored.
+work/
+
+# Python bytecode from py_compile / imports during testing.
+__pycache__/
+*.pyc

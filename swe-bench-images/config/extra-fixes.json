@@ -1,0 +1,22 @@
+{
+  "_comment": [
+    "Per-instance Dockerfile fixes applied by convert.py BEFORE pin relaxation.",
+    "Each key is an instance id; each value is a list of {old, new} literal-string",
+    "replacements applied against the ORIGINAL (amd64) Dockerfile text. The 'why'",
+    "field is documentation only and is ignored by the converter. Anchors that do",
+    "not match are reported as warnings, never silently skipped.",
+    "Source: green-hand-shandong/swe-bench-lite-arm64 docs/swe-arm-adaptation-log.md."
+  ],
+  "astropy__astropy-6938": [
+    {
+      "old": "      - markupsafe==1.0",
+      "new": "      - markupsafe==1.1.1",
+      "why": "markupsafe==1.0 breaks against newer setuptools ('Feature' import error)."
+    },
+    {
+      "old": "  - setuptools=38.2.4=py36_0",
+      "new": "  - setuptools=57.*",
+      "why": "The conda section needs setuptools=57.*; a conda-style spec in the pip section raises CondaValueError."
+    }
+  ]
+}
