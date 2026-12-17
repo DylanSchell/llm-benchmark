@@ -634,6 +634,33 @@ and it lives in `Cargo.toml`. Cutting one:
 
 There is no release branch and no manual build — the workflow is the build.
 
+### Cluster rollout (Forgejo → Flux)
+
+The GitHub flow above publishes binaries and tarballs; getting a change *running on the cluster*
+is a separate path through Forgejo and Flux:
+
+1. Work on a feature branch — `main` on Forgejo is protected; a direct push is rejected
+   ("Not allowed to push to protected branch main").
+2. Push the branch and open the PR via the Forgejo API using the owner PAT (Vault path and helper:
+   `~/.pi/agent/credentials/forgejo.md`).
+3. Wait for PR CI (`.forgejo/workflows/ci.yml` triggers on `pull_request`).
+4. Merge via the API as admin with body `{"Do":"merge","force_merge":true,
+   "delete_branch_after_merge":true}`. The field is snake_case `force_merge` — a capitalized
+   `ForceMerge` is silently ignored and the merge fails with "Does not have enough approvals"
+   even with an owner token. If the merge returns an empty body, verify it landed (PR state +
+   `origin/main`) before proceeding.
+5. `.forgejo/workflows/docker.yml` runs only on push to `main` and builds the multi-arch cluster
+   images (app/agent/sandbox).
+6. Flux ImagePolicy pins the new digest and rolls the app Deployment.
+7. If the agent or sandbox images changed, update the pins in
+   `thecollective-gitops/apps/llm-benchmark` (`agent_image`, `sandbox`) and commit. The runner
+   image is local-only and unpublished — never pin it there.
+8. ConfigMap changes do NOT restart the Deployment:
+   `kubectl rollout restart deployment/llm-benchmark`.
+9. Verify live: the pod reports the expected version (`pi --version` inside the pod for
+   agent-image changes), the ingress returns HTTP 200, Flux is Ready, and no leftover exercise
+   Jobs/Pods remain.
+
 ---
 
 ## Related Documentation
