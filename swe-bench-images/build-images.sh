@@ -215,33 +215,43 @@ manifest_append() {
 cmd_fetch() {
     need git
     if [[ $DRY_RUN -eq 1 ]]; then
-        log "DRY-RUN: would clone/checkout ${TASKS_REPO_URL}@${TASKS_REF} into ${TASKS_DIR}"
+        log "DRY-RUN: would fetch+checkout pinned ${TASKS_REF} from ${TASKS_REPO_URL} into ${TASKS_DIR}"
         return 0
     fi
     mkdir -p "$WORK_DIR"
-    local current=""
+    # Fetch the PINNED ref explicitly (sha, branch, or tag) and check it out --
+    # never silently fall back to the default-branch HEAD. TASKS_REF is the
+    # reproducibility anchor (oracle review P0-5): a fresh `git clone --depth 1`
+    # only contains the default-branch tip, so once main advances past the pin the
+    # old code warned and continued at HEAD, recording the wrong commit and
+    # exiting 0. An unfetchable or unverifiable pin is now a hard error.
     if [[ -d "${TASKS_DIR}/.git" ]]; then
-        current="$(git -C "$TASKS_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-        if [[ "$current" == "$TASKS_REF" ]]; then
-            log "task repo already at pinned ${TASKS_REF:0:12}; nothing to do"
-            echo "$TASKS_REF" > "${WORK_DIR}/tasks.commit"
-            return 0
-        fi
-        log "refreshing ${TASKS_DIR} (current ${current:0:12} -> ${TASKS_REF:0:12})"
-        git -C "$TASKS_DIR" fetch --depth 1 origin "$TASKS_REF" 2>/dev/null \
-            || warn "fetch of ${TASKS_REF} failed; will try to use the existing checkout"
+        git -C "$TASKS_DIR" remote set-url origin "$TASKS_REPO_URL" 2>/dev/null \
+            || git -C "$TASKS_DIR" remote add origin "$TASKS_REPO_URL"
+    elif [[ -e "$TASKS_DIR" ]]; then
+        die "${TASKS_DIR} exists but is not a git repo; remove it or pick another --work-dir"
     else
-        log "cloning ${TASKS_REPO_URL} (shallow) into ${TASKS_DIR}"
-        git clone --depth 1 "$TASKS_REPO_URL" "$TASKS_DIR"
+        mkdir -p "$TASKS_DIR"
+        git -C "$TASKS_DIR" init -q
+        git -C "$TASKS_DIR" remote add origin "$TASKS_REPO_URL"
     fi
-    if ! git -C "$TASKS_DIR" checkout -q "$TASKS_REF" 2>/dev/null; then
-        warn "could not checkout ${TASKS_REF}; staying at $(git -C "$TASKS_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-        warn "(pinning an older sha on a shallow clone needs an unshallow; see README)"
+    if ! git -C "$TASKS_DIR" fetch --depth 1 origin "$TASKS_REF"; then
+        die "cannot fetch pinned ref '${TASKS_REF}' from ${TASKS_REPO_URL}. (sha pins require the server to allow fetch-by-sha; pin a branch/tag instead, or unshallow with: git -C ${TASKS_DIR} fetch --unshallow)"
     fi
-    local commit; commit="$(git -C "$TASKS_DIR" rev-parse HEAD)"
-    echo "$commit" > "${WORK_DIR}/tasks.commit"
+    if ! git -C "$TASKS_DIR" checkout -q FETCH_HEAD; then
+        die "cannot checkout fetched ref '${TASKS_REF}'"
+    fi
+    local head; head="$(git -C "$TASKS_DIR" rev-parse HEAD)"
+    # When the pin is a sha (full or abbreviated), the resolved HEAD must be it.
+    if [[ "$TASKS_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        case "$head" in
+            "$TASKS_REF"*) : ;;
+            *) die "pinned sha ${TASKS_REF} did not resolve to itself (HEAD=${head:0:12})" ;;
+        esac
+    fi
+    echo "$head" > "${WORK_DIR}/tasks.commit"
     [[ -d "$TASKS_ROOT" ]] || die "task repo has no tasks/ dir at ${TASKS_ROOT}"
-    log "task repo ready at ${commit:0:12} ($(( $(ls -1 "$TASKS_ROOT" | wc -l) )) task dirs)"
+    log "task repo ready at ${head:0:12} (pinned ${TASKS_REF:0:12}; $(( $(ls -1 "$TASKS_ROOT" | wc -l) )) task dirs)"
 }
 
 cmd_select() {
