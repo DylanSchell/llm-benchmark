@@ -37,6 +37,8 @@ INSTANCES_ARG=""
 DATASET=""
 FORCE=0
 DRY_RUN=0
+JOBS=1
+SKIP_DONE=0
 DO_VALIDATE=0
 DO_PUSH=0
 REGISTRY_OVERRIDE=""
@@ -95,8 +97,9 @@ Commands:
   convert               rewrite each Dockerfile for arm64 into work/contexts/<iid>/
   build                 docker build each context -> <name>.<iid>:<tag>
   validate              golden check: gold.patch + eval.sh in a container, grade vs tests.json
-  push                  tag + push each built image to \$REGISTRY (explicit; never automatic)
-  all                   fetch -> select -> convert -> build (+ validate/push when flagged)
+  push                  tag + push each locally-built image to \$REGISTRY (explicit; never automatic)
+  all                   fetch -> select -> convert -> build (+ validate when flagged;
+                        --push streams build->push->prune per image)
   clean                 remove the gitignored work dir
   help                  this message
 
@@ -110,9 +113,15 @@ Instance source (required by select/convert/build/validate/push; priority order)
 
 Options:
   --force               rebuild even if the image tag exists; refresh contexts
+  --skip-done           also skip images already present in the registry (the
+                        local-image skip is on by default; --force overrides both)
+  --jobs N              build up to N instances concurrently (default 1 = sequential);
+                        with N>1 the shared base is warmed once before fanning out
   --dry-run             print the plan, skip docker/git side effects
   --validate            (with 'all') also run the golden check after building
-  --push                (with 'all') also push after building
+  --push                stream: per image build -> push -> remove the local copy
+                        (with 'build' or 'all'); pair with --skip-done so anything
+                        already in the registry is skipped (no rebuild, no re-push)
   --registry URL        registry prefix for pushed images (default: ${REGISTRY})
   --tag TAG             image tag (default: ${IMAGE_TAG})
   --image-arch ARCH     arch segment of the image name (default: ${IMAGE_ARCH})
@@ -130,9 +139,15 @@ Examples:
   # Push what you built to the cluster registry (explicit):
   $(basename "$0") push --dataset lite --registry registry.schell.io
 
+  # Stream the whole Lite set (build -> push -> prune local per image):
+  $(basename "$0") all --dataset lite --push --skip-done --jobs 8
+
 Notes:
-  - Builds are sequential; per-image logs land in work/logs/build-<iid>.log.
+  - Builds are sequential by default; --jobs N parallelizes them (warming the
+    shared base once first). Per-image logs land in work/logs/build-<iid>.log.
   - 'push' is never automatic (matches ./build.sh docker-push discipline).
+  - With --push each image is removed locally right after it is pushed, so local
+    disk use stays bounded; the registry is the source of truth for --skip-done.
   - The work dir is gitignored; everything in it is reproducible from the
     pinned TASKS_REF + the committed converter and config/extra-fixes.json.
 EOF
@@ -149,6 +164,8 @@ parse_args() {
             --dataset)    DATASET="${2:?--dataset needs a name}"; shift 2 ;;
             --force)      FORCE=1; shift ;;
             --dry-run)    DRY_RUN=1; shift ;;
+            --jobs)       JOBS="${2:?--jobs needs a number}"; shift 2 ;;
+            --skip-done)  SKIP_DONE=1; shift ;;
             --validate)   DO_VALIDATE=1; shift ;;
             --push)       DO_PUSH=1; shift ;;
             --registry)   REGISTRY_OVERRIDE="${2:?--registry needs a URL}"; shift 2 ;;
@@ -162,6 +179,7 @@ parse_args() {
         esac
     done
 
+    [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer (got: '$JOBS')"
     [[ -n "$REGISTRY_OVERRIDE" ]] && REGISTRY="$REGISTRY_OVERRIDE"
     [[ -n "$TAG_OVERRIDE" ]]       && IMAGE_TAG="$TAG_OVERRIDE"
     [[ -n "$TASKS_REF_OVERRIDE" ]] && TASKS_REF="$TASKS_REF_OVERRIDE"
@@ -271,51 +289,167 @@ cmd_convert() {
 build_one() {
     local iid="$1"
     local tag; tag="$(local_tag "$iid")"
+    local rtag; rtag="$(remote_tag "$iid")"
     local ctx="${CONTEXTS_DIR}/${iid}"
     if [[ ! -f "${ctx}/Dockerfile" ]]; then
         warn "[${iid}] no converted Dockerfile at ${ctx}/Dockerfile -- run 'convert' first"
         return 1
     fi
-    if [[ $FORCE -ne 1 ]] && docker image inspect "$tag" >/dev/null 2>&1; then
-        log "[${iid}] already built (${tag}); skip (--force to rebuild)"
-        return 0
+    # --push streams each image (build -> push -> drop the local copy), so the
+    # registry -- not the local store -- is the source of truth for "already done".
+    # Without --push we build locally and also skip images already built locally.
+    if [[ $FORCE -ne 1 ]]; then
+        if [[ $DO_PUSH -eq 1 ]]; then
+            if [[ $SKIP_DONE -eq 1 ]] && [[ -n "$REGISTRY" ]] \
+                    && docker manifest inspect "$rtag" >/dev/null 2>&1; then
+                log "[${iid}] already in registry (${rtag}); skip (--skip-done; --force to rebuild)"
+                return 0
+            fi
+        else
+            if docker image inspect "$tag" >/dev/null 2>&1; then
+                log "[${iid}] already built (${tag}); skip (--force to rebuild)"
+                return 0
+            fi
+            if [[ $SKIP_DONE -eq 1 ]] && [[ -n "$REGISTRY" ]] \
+                    && docker manifest inspect "$rtag" >/dev/null 2>&1; then
+                log "[${iid}] already in registry (${rtag}); skip (--skip-done; --force to rebuild)"
+                return 0
+            fi
+        fi
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
-        log "DRY-RUN: docker build --progress=plain -t ${tag} ${ctx}"
+        if [[ $DO_PUSH -eq 1 ]]; then
+            log "DRY-RUN: docker build -t ${rtag} ${ctx} && docker push ${rtag} && docker rmi ${rtag}"
+        else
+            log "DRY-RUN: docker build --progress=plain -t ${tag} ${ctx}"
+        fi
         return 0
     fi
-    log "[${iid}] building ${tag}"
-    local start end elapsed rc size size_mb img_id
-    start=$(date +%s)
-    if docker build --progress=plain -t "$tag" "$ctx" > "${LOGS_DIR}/build-${iid}.log" 2>&1; then
-        rc=0
+    local start end elapsed rc size size_mb img_id out_tag stage verb
+    if [[ $DO_PUSH -eq 1 ]]; then
+        out_tag="$rtag"; stage="push"; verb="BUILD/PUSH"
+        log "[${iid}] building+pushing ${rtag} (local copy removed after push)"
     else
-        rc=$?
+        out_tag="$tag"; stage="build"; verb="BUILD"
+        log "[${iid}] building ${tag}"
+    fi
+    start=$(date +%s)
+    rc=0
+    docker build --progress=plain -t "$out_tag" "$ctx" > "${LOGS_DIR}/build-${iid}.log" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]] && [[ $DO_PUSH -eq 1 ]]; then
+        docker push "$rtag" >> "${LOGS_DIR}/build-${iid}.log" 2>&1 || rc=$?
     fi
     end=$(date +%s); elapsed=$((end - start))
-    size=$(docker image inspect "$tag" --format '{{.Size}}' 2>/dev/null || echo 0)
+    size=$(docker image inspect "$out_tag" --format '{{.Size}}' 2>/dev/null || echo 0)
     size_mb=$((size / 1024 / 1024))
-    img_id=$(docker image inspect "$tag" --format '{{.Id}}' 2>/dev/null || echo unknown)
+    img_id=$(docker image inspect "$out_tag" --format '{{.Id}}' 2>/dev/null || echo unknown)
+    # --push: once the image is in the registry, drop the local copy so disk stays
+    # bounded. On a failed push nothing was pushed, so we keep the local image for
+    # a retry to re-push.
+    if [[ $DO_PUSH -eq 1 ]] && [[ $rc -eq 0 ]]; then
+        docker rmi "$rtag" >/dev/null 2>&1 || true
+    fi
     if [[ $rc -eq 0 ]]; then
-        log "[${iid}] OK elapsed=${elapsed}s size=${size_mb}MB id=${img_id:7:19}"
-        manifest_append "$iid" "$tag" 0 "$elapsed" "$size_mb" "$img_id" build
+        if [[ $DO_PUSH -eq 1 ]]; then
+            log "[${iid}] OK pushed elapsed=${elapsed}s size=${size_mb}MB id=${img_id:7:19} (local rmi'd)"
+        else
+            log "[${iid}] OK elapsed=${elapsed}s size=${size_mb}MB id=${img_id:7:19}"
+        fi
+        manifest_append "$iid" "$out_tag" 0 "$elapsed" "$size_mb" "$img_id" "$stage"
     else
-        err "[${iid}] BUILD FAILED rc=${rc} elapsed=${elapsed}s -- see ${LOGS_DIR}/build-${iid}.log"
-        manifest_append "$iid" "$tag" "$rc" "$elapsed" 0 "$img_id" build
+        err "[${iid}] ${verb} FAILED rc=${rc} elapsed=${elapsed}s -- see ${LOGS_DIR}/build-${iid}.log"
+        manifest_append "$iid" "$out_tag" "$rc" "$elapsed" 0 "$img_id" "$stage"
         return 1
     fi
+}
+
+# Build the shared base prefix (ubuntu + apt + miniconda + conda init) once so
+# parallel instance builds cache-hit those layers instead of each rebuilding
+# them. The base is the Dockerfile prefix before the first BuildKit heredoc
+# RUN (the instance-specific conda-env step); it is identical across instances,
+# so one warm-up build primes the build cache for all of them.
+warm_base() {
+    local src="" iid
+    for iid in "${INSTANCES[@]}"; do
+        if [[ -f "${CONTEXTS_DIR}/${iid}/Dockerfile" ]]; then
+            src="${CONTEXTS_DIR}/${iid}/Dockerfile"; break
+        fi
+    done
+    if [[ -z "$src" ]]; then
+        warn "warm-up: no converted Dockerfile found; skipping (run 'convert' first)"
+        return 0
+    fi
+    if ! grep -q '^RUN <<' "$src"; then
+        warn "warm-up: no BuildKit heredoc ('RUN <<EOF') in ${src}; skipping base warm-up"
+        return 0
+    fi
+    local base_df="${LOGS_DIR}/base-warmup.Dockerfile"
+    local warm_tag="${NAME_PREFIX}.base-warmup:${IMAGE_TAG}"
+    awk '/^RUN <</ { exit } { print }' "$src" > "$base_df"
+    log "warming base cache from ${src} (prefix before first 'RUN <<EOF')"
+    if docker build --progress=plain -t "$warm_tag" -f "$base_df" "$(dirname "$src")" \
+            > "${LOGS_DIR}/base-warmup.log" 2>&1; then
+        log "base cache warm (${warm_tag})"
+    else
+        warn "base warm-up failed (see ${LOGS_DIR}/base-warmup.log); parallel builds will be slower"
+    fi
+}
+
+build_sequential() {
+    local overall_rc=0 iid
+    for iid in "${INSTANCES[@]}"; do
+        build_one "$iid" || overall_rc=1
+    done
+    return $overall_rc
+}
+
+# Bounded parallel build pool, bash 3.2-compatible (no `wait -n`). Each build
+# runs in a subshell that records its exit code to a temp file; the throttle
+# polls those files to keep at most $JOBS builds in flight. Per-image build logs
+# and manifest appends are already per-instance, so concurrency is safe.
+build_parallel() {
+    local rc_dir; rc_dir="$(mktemp -d)"
+    local overall_rc=0
+    local -a started=()
+    local iid p running rc
+    for iid in "${INSTANCES[@]}"; do
+        while true; do
+            running=0
+            for p in ${started[@]+"${started[@]}"}; do
+                [[ -e "${rc_dir}/${p}.rc" ]] || running=$((running+1))
+            done
+            [[ $running -lt $JOBS ]] && break
+            sleep 1
+        done
+        started+=("$iid")
+        (
+            build_one "$iid"
+            echo $? > "${rc_dir}/${iid}.rc"
+        ) &
+    done
+    wait
+    for iid in "${INSTANCES[@]}"; do
+        rc="$(cat "${rc_dir}/${iid}.rc" 2>/dev/null || echo 1)"
+        [[ "$rc" -ne 0 ]] && overall_rc=1
+    done
+    rm -rf "$rc_dir"
+    return $overall_rc
 }
 
 cmd_build() {
     need docker
     resolve_instances
-    [[ $DRY_RUN -eq 1 ]] && { log "DRY-RUN: would build ${#INSTANCES[@]} image(s)"; return 0; }
+    [[ $DRY_RUN -eq 1 ]] && { log "DRY-RUN: would build ${#INSTANCES[@]} image(s) (jobs=${JOBS})"; return 0; }
     mkdir -p "$LOGS_DIR"
-    local overall_rc=0 iid
+    local overall_rc=0
     set +e
-    for iid in "${INSTANCES[@]}"; do
-        build_one "$iid" || overall_rc=1
-    done
+    if [[ $JOBS -gt 1 ]]; then
+        warm_base
+        build_parallel
+    else
+        build_sequential
+    fi
+    overall_rc=$?
     set -e
     if [[ $overall_rc -ne 0 ]]; then
         err "one or more builds failed (see ${LOGS_DIR} and ${MANIFEST})"
@@ -425,9 +559,16 @@ cmd_all() {
     log "=== stage: select ===";   cmd_select
     log "=== stage: convert ===";  cmd_convert
     local rc=0
+    # With --push the build stage streams each image (build -> push -> rmi local),
+    # so there is no separate push stage and nothing is left locally to validate.
     log "=== stage: build ===";    cmd_build  || rc=1
-    if [[ $DO_VALIDATE -eq 1 ]]; then log "=== stage: validate ==="; cmd_validate || rc=1; fi
-    if [[ $DO_PUSH   -eq 1 ]]; then log "=== stage: push ===";     cmd_push     || rc=1; fi
+    if [[ $DO_VALIDATE -eq 1 ]]; then
+        if [[ $DO_PUSH -eq 1 ]]; then
+            warn "--validate skipped with --push: streamed images are removed locally after pushing; validate a re-pulled sample separately"
+        else
+            log "=== stage: validate ==="; cmd_validate || rc=1
+        fi
+    fi
     if [[ $rc -eq 0 ]]; then log "=== ALL DONE (ok) ==="; else err "=== ALL DONE with failures (rc=${rc}) ==="; fi
     return $rc
 }
