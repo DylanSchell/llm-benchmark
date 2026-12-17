@@ -89,6 +89,36 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-23563": [
@@ -101,6 +131,36 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-23913": [
@@ -113,6 +173,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-23964": [
@@ -125,6 +225,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-23987": [
@@ -137,6 +277,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-24149": [
@@ -149,6 +329,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-24265": [
@@ -161,6 +381,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-24334": [
@@ -173,6 +433,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-24970": [
@@ -185,6 +485,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25079": [
@@ -192,6 +532,36 @@
       "old": "  - wxpython=4.2.2=py311hfdbb021_1\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - gtk4=4.12.1=h6380061_4\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.50=h4f305b6_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.1=h2ff4ddf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25311": [
@@ -204,6 +574,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25332": [
@@ -211,6 +621,36 @@
       "old": "  - wxpython=4.2.2=py311hfdbb021_1\n",
       "new": "",
       "why": "wxpython has no linux-aarch64 build on conda-forge or defaults; conda env create fails with LibMambaUnsatisfiableError. matplotlib only uses wx for the unused wxAgg GUI backend, and no F2P/P2P test in these instances imports wx, so the pin is dead weight on arm64."
+    },
+    {
+      "old": "  - gtk4=4.12.1=h6380061_4\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.50=h4f305b6_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.1=h2ff4ddf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25433": [
@@ -223,6 +663,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25442": [
@@ -235,6 +715,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-25498": [
@@ -247,6 +767,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-26011": [
@@ -259,6 +819,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "matplotlib__matplotlib-26020": [
@@ -271,6 +871,46 @@
       "old": "  - libntlm=1.8=hb9d3cd8_0\n",
       "new": "",
       "why": "libntlm=1.8 has no linux-aarch64 build compatible with the pinned libgcc 14.2.0 (the aarch64 libntlm 1.8 build requires libgcc>=15, deadlocking against libgcc/libgomp 14.2.0). libntlm is a transitive dep of the libcurl/krb5 network stack, not used by matplotlib plotting or widget tests; removing the direct pin lets conda resolve an aarch64-compatible version. green-hand batch-removed wxpython/libntlm together."
+    },
+    {
+      "old": "  - gtk4=4.14.1=hb98262c_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgpg-error=1.51=hbd13f7d_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libexpat=2.6.4=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - glib=2.82.2=h07242d1_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libglib=2.82.2=h2ff4ddf_1\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libgraphene=1.10.8=hc02c970_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - liblzma=5.6.4=hb9d3cd8_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
     }
   ],
   "scikit-learn__scikit-learn-10297": [
@@ -1478,5 +2118,149 @@
       "new": "\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed\n",
       "why": "Ported from green-hand-shandong \u4fee\u590d2. The env create SUCCEEDS, then 'conda activate testbed' dies under 'set -euxo pipefail' with 'qt-main_activate.sh: line 5: QT_XCB_GL_INTEGRATION: unbound variable' -- qt's activate script references vars that set -u treats as fatal. Exporting the QT vars before activation makes it survive. Applied to both standalone 'conda activate testbed' lines (post-env-create and pre-pip-install). Verified present in this instance's build log."
     }
-  ]
+  ],
+  "astropy__astropy-7746": [
+    {
+      "old": "  - setuptools=38.2.4=py36_0\n",
+      "new": "",
+      "why": "setuptools has no aarch64 build at the pinned version in this env -- verified PackagesNotFoundError in build-astropy__astropy-7746.log. Dropping the pin lets conda pick an aarch64-available setuptools."
+    }
+  ],
+  "pydata__xarray-3364": [
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - libcdms=3.1.2=h0cec689_129\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    }
+  ],
+  "pydata__xarray-4094": [
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - libcdms=3.1.2=h0cec689_129\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    }
+  ],
+  "pydata__xarray-4248": [
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - libcdms=3.1.2=h0cec689_129\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    }
+  ],
+  "pydata__xarray-4493": [
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - libcdms=3.1.2=h0cec689_129\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    }
+  ],
+  "pydata__xarray-5131": [
+    {
+      "old": "  - libexpat=2.6.3=h5888daf_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "new": "",
+      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+    },
+    {
+      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    },
+    {
+      "old": "  - libcdms=3.1.2=h0cec689_129\n",
+      "new": "",
+      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+    }
+  ],
+  "pylint-dev__astroid-1866": [],
+  "pylint-dev__astroid-1978": []
 }
