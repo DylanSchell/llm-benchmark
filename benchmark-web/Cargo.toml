@@ -37,6 +37,7 @@ rust-embed = { workspace = true, features = [
 
 [dev-dependencies]
 tokio = { workspace = true }
+benchmark-sweb = { path = "../crates/benchmark-sweb" }
 reqwest = { workspace = true }
 tower = { workspace = true }
 dotenv = "0.15"

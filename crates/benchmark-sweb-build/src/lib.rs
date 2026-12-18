@@ -54,10 +54,10 @@ pub struct Layout {
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let manifest: Manifest = serde_yaml::from_str(&text)
-            .with_context(|| format!("parsing {}", path.display()))?;
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let manifest: Manifest =
+            serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         if manifest.version != 1 {
             bail!(
                 "unsupported manifest version {} in {}",
@@ -140,9 +140,8 @@ pub fn assemble_from(
                     src.display()
                 );
             }
-            fs::copy(&src, dest_dir.join(keep)).with_context(|| {
-                format!("copying {instance}/{keep} from {}", src.display())
-            })?;
+            fs::copy(&src, dest_dir.join(keep))
+                .with_context(|| format!("copying {instance}/{keep} from {}", src.display()))?;
             report.files += 1;
         }
         report.instances += 1;
@@ -314,10 +313,7 @@ impl Lock {
                 continue;
             }
             let hash = sha256_file(entry.path())?;
-            instances
-                .entry(instance)
-                .or_default()
-                .insert(rest, hash);
+            instances.entry(instance).or_default().insert(rest, hash);
         }
         Ok(Lock {
             version: 1,
@@ -364,7 +360,12 @@ mod tests {
         let tasks = tmp.path().join("tasks");
         let inst = tasks.join("tasks").join("foo__bar-1");
         fs::create_dir_all(&inst).unwrap();
-        for f in ["problem_statement.md", "eval.sh", "tests.json", "gold.patch"] {
+        for f in [
+            "problem_statement.md",
+            "eval.sh",
+            "tests.json",
+            "gold.patch",
+        ] {
             fs::write(inst.join(f), format!("content of {f}")).unwrap();
         }
         // Files not kept are present in the source and must be dropped.
@@ -384,7 +385,12 @@ mod tests {
         assert_eq!(report.instances, 1);
         assert_eq!(report.files, 4);
         let dest = staging.join("foo__bar-1");
-        for f in ["problem_statement.md", "eval.sh", "tests.json", "gold.patch"] {
+        for f in [
+            "problem_statement.md",
+            "eval.sh",
+            "tests.json",
+            "gold.patch",
+        ] {
             assert!(dest.join(f).is_file(), "{f} should be staged");
         }
         assert!(!dest.join("Dockerfile").exists(), "non-kept file dropped");
@@ -428,10 +434,7 @@ mod tests {
         let yaml = lock.to_yaml().unwrap();
         let parsed: Lock = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(parsed.source_ref, "deadbeef");
-        assert_eq!(
-            parsed.instances.get("foo__bar-1").unwrap().len(),
-            2
-        );
+        assert_eq!(parsed.instances.get("foo__bar-1").unwrap().len(), 2);
     }
 
     #[test]

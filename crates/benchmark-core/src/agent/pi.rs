@@ -266,7 +266,8 @@ impl PiAgent {
         sandbox: &Arc<dyn Sandbox>,
         temp_work_dir: &Path,
         results_dir: &Path,
-        exercise: &Exercise,
+        language: &str,
+        exercise: &str,
         model: &str,
     ) -> Result<String, AgentError> {
         let pi_sessions_dir = temp_work_dir.join(".pi").join("agent").join("sessions");
@@ -295,7 +296,7 @@ impl PiAgent {
 
             if file_name.ends_with(".jsonl") {
                 // Copy JSONL trace files — NO agent in trace filename (per Java convention)
-                let target_name = format!("trace_{}_{}.jsonl", exercise.language, exercise.name);
+                let target_name = format!("trace_{language}_{exercise}.jsonl");
                 let target_dir = results_dir.join(result_directory("pi", model));
                 let _ = fs::create_dir_all(&target_dir);
                 let target_path = target_dir.join(&target_name);
@@ -303,10 +304,7 @@ impl PiAgent {
                 info!("Copied pi JSONL trace file: {}", target_name);
                 jsonl_files.push(path.to_path_buf());
             } else if file_name.ends_with(".json") {
-                let target_name = format!(
-                    "log_pi_{}_{}_{}",
-                    exercise.language, exercise.name, file_name
-                );
+                let target_name = format!("log_pi_{language}_{exercise}_{file_name}");
                 let target_dir = results_dir.join(result_directory("pi", model));
                 let _ = fs::create_dir_all(&target_dir);
                 let target_path = target_dir.join(&target_name);
@@ -403,7 +401,7 @@ impl PiAgent {
 
                     // Copy to results directory with standard naming
                     let html_target_name =
-                        format!("trace_{}_{}.html", exercise.language, exercise.name);
+                        format!("trace_{language}_{exercise}.html");
                     let target_dir = results_dir.join(result_directory("pi", model));
                     let _ = fs::copy(&host_html_file, target_dir.join(&html_target_name));
                     info!(
@@ -598,17 +596,8 @@ impl Agent for PiAgent {
                 &sandbox,
                 work_dir,
                 results_dir,
-                &Exercise {
-                    name: day.exercise_name(),
-                    language: day.language().to_string(),
-                    source_file: None,
-                    test_file: None,
-                    reference_dir: None,
-                    metadata: None,
-                    example_files: Vec::new(),
-                    solution_files: Vec::new(),
-                    test_files: Vec::new(),
-                },
+                day.language(),
+                &day.exercise_name(),
                 &model_str,
             )
             .await
@@ -806,7 +795,14 @@ impl Agent for PiAgent {
         // Collect trace from pi session files — use the agent-model subdirectory
         let model_str = model.to_string();
         let _trace = self
-            .collect_pi_trace(&sandbox, &temp_work_dir, results_dir, exercise, &model_str)
+            .collect_pi_trace(
+                &sandbox,
+                &temp_work_dir,
+                results_dir,
+                &exercise.language,
+                &exercise.name,
+                &model_str,
+            )
             .await
             .unwrap_or_default();
         let timings =

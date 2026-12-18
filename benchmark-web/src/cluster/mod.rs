@@ -233,12 +233,16 @@ impl PodSandboxFactory {
     }
 
     /// Create the Job and wait until its sandbox container is ready to exec.
-    async fn start_job(&self, name: &str) -> Result<String, anyhow::Error> {
+    ///
+    /// `image` overrides the configured sandbox image for this Job (SWE-bench Lite runs one
+    /// task image per instance); `None` uses `config.sandbox_image`.
+    async fn start_job(&self, name: &str, image: Option<&str>) -> Result<String, anyhow::Error> {
         let jobs: Api<Job> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let sandbox_image = image.unwrap_or(&self.config.sandbox_image);
         let spec = job::JobSpec {
             name,
             namespace: &self.config.namespace,
-            sandbox_image: &self.config.sandbox_image,
+            sandbox_image,
             agent_image: &self.config.agent_image,
             service_account: &self.config.service_account,
             image_pull_secret: self.config.image_pull_secret.as_deref(),
@@ -319,7 +323,22 @@ impl SandboxFactory for PodSandboxFactory {
     async fn create(&self) -> Result<Arc<dyn Sandbox>, AgentError> {
         let name = Self::job_name();
         let pod = self
-            .start_job(&name)
+            .start_job(&name, None)
+            .await
+            .map_err(|e| -> AgentError { e.to_string().into() })?;
+        Ok(Arc::new(PodSandbox {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            job_name: name,
+            pod_name: pod,
+            mirror_assets_synced: tokio::sync::OnceCell::new(),
+        }))
+    }
+
+    async fn create_with_image(&self, image: Option<&str>) -> Result<Arc<dyn Sandbox>, AgentError> {
+        let name = Self::job_name();
+        let pod = self
+            .start_job(&name, image)
             .await
             .map_err(|e| -> AgentError { e.to_string().into() })?;
         Ok(Arc::new(PodSandbox {

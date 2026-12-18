@@ -351,6 +351,135 @@ impl DockerClient {
         }
     }
 
+    /// Start a long-lived container for a multi-command session (SWE-bench Lite: the repo lives
+    /// in the image's `/testbed`, so its edits must survive across commands).
+    ///
+    /// The container runs `sleep infinity`; [`Self::exec_session`] drives it with `docker exec`.
+    /// Everything else — image pull, mirror mounts, `--add-host`, memory, env — is applied at
+    /// creation exactly like a one-shot `docker run`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_session_container(
+        &self,
+        container_id: &str,
+        image: &str,
+        host_dir: &str,
+        work_dir: &str,
+        enable_pi_volume: bool,
+    ) -> Result<(), anyhow::Error> {
+        // Create the mount directories on the host first, as `docker run` expects (Docker creates
+        // a missing bind source as root, which the runner user cannot write).
+        let _ = std::fs::create_dir_all(std::path::Path::new(host_dir).join(".claude"));
+        if enable_pi_volume {
+            let _ = std::fs::create_dir_all(std::path::Path::new(host_dir).join(".pi"));
+        }
+        if let Some(mirror) = self.config.dependency_mirror.as_ref() {
+            let _ = std::fs::create_dir_all(mirror.maven_dir());
+        }
+
+        self.ensure_dependency_mirror().await?;
+        self.ensure_image_present(image).await?;
+
+        let memory = self.config.memory.clone();
+        let env = self.config.environment.clone();
+        let mut args = build_docker_run_command(&DockerRunArgs {
+            container_id,
+            image,
+            work: work_dir,
+            memory: &memory,
+            environment: &env,
+            host_dir,
+            enable_pi_volume,
+            mirror: self.config.dependency_mirror.as_ref(),
+            command: &["sleep", "infinity"],
+        });
+        // `-d`: detach, so the container stays up for the session's later execs.
+        args.insert(2, "-d".to_string());
+
+        let output = Command::new(&args[0])
+            .args(&args[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .with_context(|| {
+                format!("failed to spawn docker run for session container {container_id}")
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!(
+                "failed to start session container {container_id}: {stderr}"
+            ));
+        }
+        debug!("Started session container {container_id} from image {image} (host dir {host_dir})");
+        Ok(())
+    }
+
+    /// Run one command inside a session container started by [`Self::start_session_container`].
+    ///
+    /// Environment variables set at container creation are inherited by `docker exec`; only
+    /// `extra_env` needs `-e`. The prompt stays a positional argument so it never reaches logs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_session(
+        &self,
+        container_id: &str,
+        work_dir: Option<&str>,
+        command: &[&str],
+        prompt: Option<&str>,
+        timeout_seconds: Option<u64>,
+        output_callback: Option<std::sync::Arc<OutputCallback>>,
+        cancellation: Option<CancellationToken>,
+        extra_env: Option<&HashMap<String, String>>,
+    ) -> Result<ProcessResult, anyhow::Error> {
+        let work = work_dir.unwrap_or(&self.config.work_dir);
+        let timeout_secs = timeout_seconds.unwrap_or(self.config.timeout);
+
+        let mut full_command: Vec<String> = vec![
+            "docker".to_string(),
+            "exec".to_string(),
+            "-w".to_string(),
+            work.to_string(),
+        ];
+        if let Some(extra) = extra_env {
+            for (key, value) in extra {
+                full_command.push("-e".to_string());
+                full_command.push(format!("{key}={value}"));
+            }
+        }
+        full_command.push(container_id.to_string());
+        for arg in command {
+            full_command.push((*arg).to_string());
+        }
+        if let Some(p) = prompt {
+            full_command.push(p.to_string());
+        }
+
+        let watchdog = CommandWatchdog::new(container_id, self.config.per_command_timeout);
+        let wrapped_callback: std::sync::Arc<dyn Fn(&str) + Send + Sync> =
+            if let Some(cb) = output_callback {
+                let watchdog = watchdog.clone();
+                let cid = container_id.to_string();
+                std::sync::Arc::new(move |line: &str| {
+                    cb(line);
+                    watchdog.forward_line(line, &cid);
+                })
+            } else {
+                std::sync::Arc::new(|_line: &str| {})
+            };
+
+        let result = execute_docker_command_v2(
+            &full_command,
+            container_id,
+            timeout_secs,
+            &wrapped_callback,
+            cancellation,
+        )
+        .await
+        .with_context(|| format!("docker exec failed in session container {container_id}"))?;
+        watchdog.close().await;
+        Ok(result)
+    }
+
     /// Refuse to start a container when the configured dependency mirror is not usable.
     ///
     /// A no-op unless `docker.dependency_mirror` is active, so an unmirrored run never builds an

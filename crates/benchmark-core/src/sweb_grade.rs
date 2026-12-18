@@ -122,10 +122,7 @@ pub fn detect_runner(f2p: &[String], p2p: &[String]) -> Runner {
     if all.iter().any(|id| django_proper_match(id)) {
         return Runner::Django;
     }
-    if all
-        .iter()
-        .any(|id| id.contains("::") || id.contains('/'))
-    {
+    if all.iter().any(|id| id.contains("::") || id.contains('/')) {
         return Runner::Pytest;
     }
     Runner::Sympy
@@ -145,9 +142,8 @@ fn django_proper_match(id: &str) -> bool {
 /// Strip ANSI CSI sequences so colored statuses grade cleanly.
 fn strip_ansi(log: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("valid ANSI regex")
-    });
+    let re =
+        RE.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("valid ANSI regex"));
     re.replace_all(log, "").into_owned()
 }
 
@@ -174,12 +170,10 @@ fn grade_sympy(log: &str, ids: &[String]) -> std::collections::HashMap<String, G
     use std::collections::HashMap;
     static PAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static MARKER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pat = PAT.get_or_init(|| {
-        regex::Regex::new(r"^(\S+)\s+(ok|F|E|s)\b").expect("valid sympy regex")
-    });
-    let marker = MARKER.get_or_init(|| {
-        regex::Regex::new(r"\s*\[(OK|FAIL)\]\s*$").expect("valid marker regex")
-    });
+    let pat =
+        PAT.get_or_init(|| regex::Regex::new(r"^(\S+)\s+(ok|F|E|s)\b").expect("valid sympy regex"));
+    let marker = MARKER
+        .get_or_init(|| regex::Regex::new(r"\s*\[(OK|FAIL)\]\s*$").expect("valid marker regex"));
     let mut results: HashMap<String, GradeStatus> = HashMap::new();
     for line in log.lines() {
         // leaving_filename() right-aligns a "[OK]"/"[FAIL]" marker on the last test line;
@@ -350,7 +344,11 @@ fn grade_django(log: &str, ids: &[String]) -> std::collections::HashMap<String, 
             } else {
                 GradeStatus::Error
             };
-            record(&mut by_proper, &format!("{} ({})", &m[2], &m[3]), Some(kind));
+            record(
+                &mut by_proper,
+                &format!("{} ({})", &m[2], &m[3]),
+                Some(kind),
+            );
             continue;
         }
         if let Some(m) = proper_re.captures(line) {
@@ -467,7 +465,10 @@ pub fn grade_instance(iid: &str, tests: &SwebTests, log: &str) -> Result<GradeVe
         .map(|(k, _)| k.clone())
         .collect();
     let p_ok = pres.values().filter(|v| **v == GradeStatus::Passed).count();
-    let p_skip = pres.values().filter(|v| **v == GradeStatus::Skipped).count();
+    let p_skip = pres
+        .values()
+        .filter(|v| **v == GradeStatus::Skipped)
+        .count();
     let p_bad: Vec<String> = pres
         .iter()
         .filter(|(_, v)| v.is_blocking_p2p())
@@ -545,10 +546,7 @@ mod tests {
 
     #[test]
     fn pytest_prefix_and_suffix_shapes_resolve_and_pass() {
-        let tests = tests(
-            &["tests/test_a.py::test_x"],
-            &["tests/test_a.py::test_reg"],
-        );
+        let tests = tests(&["tests/test_a.py::test_x"], &["tests/test_a.py::test_reg"]);
         let log = "\
 PASSED tests/test_a.py::test_x
 tests/test_a.py::test_reg PASSED
@@ -594,7 +592,10 @@ FAILED tests/test_m.py::test_x[ACCEPTS: two] - boom
 
     #[test]
     fn p2p_missing_is_tolerated_but_noted() {
-        let tests = tests(&["tests/test_a.py::test_x"], &["tests/test_a.py::test_never_run"]);
+        let tests = tests(
+            &["tests/test_a.py::test_x"],
+            &["tests/test_a.py::test_never_run"],
+        );
         let log = "PASSED tests/test_a.py::test_x\n>>>>> End Test Output\n";
         let v = grade_instance("foo", &tests, log).unwrap();
         assert!(v.resolved(), "missing P2P is tolerated");
@@ -604,10 +605,7 @@ FAILED tests/test_m.py::test_x[ACCEPTS: two] - boom
 
     #[test]
     fn p2p_failure_blocks_resolution() {
-        let tests = tests(
-            &["tests/test_a.py::test_x"],
-            &["tests/test_a.py::test_reg"],
-        );
+        let tests = tests(&["tests/test_a.py::test_x"], &["tests/test_a.py::test_reg"]);
         let log = "\
 PASSED tests/test_a.py::test_x
 FAILED tests/test_a.py::test_reg - regressed

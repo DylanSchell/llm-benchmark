@@ -38,6 +38,12 @@ pub struct Config {
     #[serde(default)]
     pub docker: DockerConfig,
 
+    /// SWE-bench Lite task-image naming. Each instance runs in its own image
+    /// `{registry}/{image_prefix}{iid}:latest` (or bare `{image_prefix}{iid}:latest` when no
+    /// registry is set — local docker pulls bare names, cluster pods need the registry).
+    #[serde(default)]
+    pub sweb: SwebConfig,
+
     #[serde(default)]
     pub output: OutputConfig,
 
@@ -162,6 +168,66 @@ pub struct SandboxConfig {
     pub job_ttl_secs: u32,
 }
 
+fn default_sweb_image_prefix() -> String {
+    "sweb.eval.arm64.".to_string()
+}
+
+/// SWE-bench Lite task-image naming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SwebConfig {
+    /// Prefix before the instance id, including the trailing dot. Default `sweb.eval.arm64.`.
+    #[serde(default = "default_sweb_image_prefix")]
+    pub image_prefix: String,
+
+    /// Registry host, e.g. `registry.schell.io`. Empty means a bare image name (local docker);
+    /// cluster pods require the registry-qualified name because kubelet pulls from the registry.
+    #[serde(default)]
+    pub registry: String,
+
+    /// Image tag. Default `latest`.
+    #[serde(default = "default_sweb_image_tag")]
+    pub image_tag: String,
+
+    /// Seconds allowed for `eval.sh` (the official test script). Default 1800, matching
+    /// `GOLDEN_EVAL_TIMEOUT` in swe-bench-images; `docker.per_command_timeout` (600s) is too
+    /// short for a `pip install -e .` + full pytest run.
+    #[serde(default = "default_sweb_eval_timeout")]
+    pub eval_timeout_secs: u64,
+}
+
+fn default_sweb_image_tag() -> String {
+    "latest".to_string()
+}
+
+fn default_sweb_eval_timeout() -> u64 {
+    1800
+}
+
+impl SwebConfig {
+    /// Registry-qualified (when `registry` is set) image name for one instance.
+    pub fn image_for(&self, instance_id: &str) -> String {
+        let base = format!("{}{instance_id}", self.image_prefix);
+        let with_registry = if self.registry.trim().is_empty() {
+            base
+        } else {
+            format!("{}/{base}", self.registry.trim().trim_end_matches('/'))
+        };
+        format!("{with_registry}:{}", self.image_tag)
+    }
+}
+
+impl Default for SwebConfig {
+    fn default() -> Self {
+        Self {
+            image_prefix: default_sweb_image_prefix(),
+            registry: String::new(),
+            image_tag: default_sweb_image_tag(),
+            eval_timeout_secs: default_sweb_eval_timeout(),
+        }
+    }
+}
+
 fn default_sandbox_image() -> String {
     "forgejo.schell.io/dylan/llm-benchmark-sandbox:latest".to_string()
 }
@@ -222,6 +288,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             parallelism: default_parallelism(),
             docker: DockerConfig::default(),
+            sweb: SwebConfig::default(),
             output: OutputConfig::default(),
             model: None,
             inference_endpoint: None,

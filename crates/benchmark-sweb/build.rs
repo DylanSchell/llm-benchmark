@@ -54,8 +54,9 @@ fn main() {
     .unwrap_or_else(|e| panic!("fetching SWE-bench task repo: {e:#}"));
     let tasks_root = outcome.dir.clone();
 
-    let report = benchmark_sweb_build::assemble_from(&tasks_root, &staging_root, &manifest, &instances)
-        .unwrap_or_else(|e| panic!("assembling SWE-bench bundle: {e:#}"));
+    let report =
+        benchmark_sweb_build::assemble_from(&tasks_root, &staging_root, &manifest, &instances)
+            .unwrap_or_else(|e| panic!("assembling SWE-bench bundle: {e:#}"));
     println!(
         "cargo:warning=LLM Benchmark: bundled {} SWE-bench instances / {} files",
         report.instances, report.files
@@ -71,6 +72,9 @@ fn main() {
     if fs::read_to_string(&lock_path).ok().as_deref() != Some(serialized.as_str()) {
         fs::write(&lock_path, &serialized)
             .unwrap_or_else(|e| panic!("writing {}: {e}", lock_path.display()));
-        println!("cargo:warning=LLM Benchmark: updated {}", lock_path.display());
+        println!(
+            "cargo:warning=LLM Benchmark: updated {}",
+            lock_path.display()
+        );
     }
 }

@@ -93,6 +93,15 @@ pub trait Sandbox: Send + Sync {
 pub trait SandboxFactory: Send + Sync {
     async fn create(&self) -> Result<Arc<dyn Sandbox>, AgentError>;
 
+    /// Create a sandbox for a specific container image, overriding the factory's configured
+    /// image (SWE-bench Lite runs one task image per instance). The default ignores the
+    /// image and behaves like [`Self::create`] — a local sandbox honours a per-command
+    /// `container_image` instead.
+    async fn create_with_image(&self, image: Option<&str>) -> Result<Arc<dyn Sandbox>, AgentError> {
+        let _ = image;
+        self.create().await
+    }
+
     /// Environment the sandboxes from this factory will see. Available before `create`, so an
     /// agent can build a command line (for example the extension path) before asking for a pod.
     fn environment(&self) -> &HashMap<String, String>;
@@ -152,10 +161,124 @@ impl DockerSandboxFactory {
     }
 }
 
+/// A persistent local docker container for a per-image run (SWE-bench Lite).
+///
+/// Unlike [`DockerSandbox`] — a fresh `docker run` per command — this starts one container from
+/// the per-instance image and drives it with `docker exec`, so edits to the repo in the image's
+/// filesystem survive between commands. The container is started lazily on the first command
+/// (only then is the host work dir known) and removed on drop.
+pub struct DockerSessionSandbox {
+    client: DockerClient,
+    image: String,
+    container_id: String,
+    started: tokio::sync::OnceCell<()>,
+}
+
+impl DockerSessionSandbox {
+    pub fn new(client: DockerClient, image: String) -> Self {
+        let container_id = format!(
+            "bench-{}",
+            uuid::Uuid::new_v4()
+                .to_string()
+                .replace('-', "")
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        Self {
+            client,
+            image,
+            container_id,
+            started: tokio::sync::OnceCell::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Sandbox for DockerSessionSandbox {
+    async fn run_with_env(
+        &self,
+        command: SandboxCommand<'_>,
+        callback: Option<OutputCallback>,
+        extra_env: Option<&HashMap<String, String>>,
+    ) -> Result<ProcessResult, anyhow::Error> {
+        let host_dir = command
+            .volume_host_dir
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+        let work = command
+            .work_dir
+            .unwrap_or(self.client.get_config().work_dir())
+            .to_string();
+        let enable_pi_volume = command.enable_pi_volume;
+        self.started
+            .get_or_try_init(|| async {
+                self.client
+                    .start_session_container(
+                        &self.container_id,
+                        &self.image,
+                        &host_dir,
+                        &work,
+                        enable_pi_volume,
+                    )
+                    .await
+            })
+            .await?;
+        self.client
+            .exec_session(
+                &self.container_id,
+                command.work_dir,
+                command.command,
+                command.prompt,
+                command.timeout_seconds,
+                callback,
+                command.cancellation,
+                extra_env,
+            )
+            .await
+    }
+
+    fn environment(&self) -> &HashMap<String, String> {
+        self.client.get_config().environment()
+    }
+}
+
+impl Drop for DockerSessionSandbox {
+    fn drop(&mut self) {
+        if self.started.get().is_none() {
+            return;
+        }
+        let id = self.container_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut cmd = tokio::process::Command::new("docker");
+                cmd.args(["rm", "-f", &id]);
+                let _ = cmd.output().await;
+            });
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl SandboxFactory for DockerSandboxFactory {
     async fn create(&self) -> Result<Arc<dyn Sandbox>, AgentError> {
         Ok(Arc::new(DockerSandbox::new(self.client.clone())))
+    }
+
+    async fn create_with_image(&self, image: Option<&str>) -> Result<Arc<dyn Sandbox>, AgentError> {
+        match image {
+            // A specific image means a per-instance task image whose filesystem (the repo) must
+            // persist across commands: one container driven by `docker exec`.
+            Some(image) => Ok(Arc::new(DockerSessionSandbox::new(
+                self.client.clone(),
+                image.to_string(),
+            ))),
+            None => Ok(Arc::new(DockerSandbox::new(self.client.clone()))),
+        }
     }
 
     fn environment(&self) -> &HashMap<String, String> {
