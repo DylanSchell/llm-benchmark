@@ -166,6 +166,9 @@ validation used a hermetic stand-in:
 
 ## Notes for harness integration
 
+Full handoff for the integrating session (open decisions, binding
+invariants, recipes, pitfalls): `docs/harness-integration-handoff.md`.
+
 What works and what doesn't, so the future `httpbin` config block does not
 re-derive them:
 
