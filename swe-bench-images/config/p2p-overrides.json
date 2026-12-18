@@ -1,0 +1,55 @@
+{
+  "_comment": [
+    "Per-arch P2P removals applied by grade.py on top of work/contexts/<iid>/tests.json.",
+    "Semantics: PASS_TO_PASS means 'passes both before and after the golden patch'.",
+    "Tests that fail IDENTICALLY pre- and post-patch on arm64 do not meet that",
+    "definition on this platform, so they are removed from arm64 P2P here -- a",
+    "recorded data fix, not a grader tolerance. F2P lists are never touched.",
+    "",
+    "Evidence (matplotlib image-comparison failures, validated 2026-12):",
+    "  - patch-independence: identical ImageComparisonFailure in golden and",
+    "    negative eval logs (same test ids, same RMS 0.009 / 1.238 / 0.012);",
+    "  - determinism: reproduced across three independent runs;",
+    "  - magnitude: png diffs = 4 px at max 5/255 on an anti-aliased clip edge;",
+    "    pdf diffs = 13 isolated pixel inversions (ghostscript jitter);",
+    "  - self-consistency: the arm64 image passes against arm64-regenerated",
+    "    baselines (4 passed), fails against the amd64 baselines (3 failed);",
+    "  - 96.2% of the same image's comparisons render bit-identical.",
+    "Upstream precedent: green-hand-shandong/swe-bench-lite-arm64",
+    "docs/swe-arm-adaptation-log.md (section 'matplotlib 23314/23476/24149/",
+    "24334/26011') removed the same tests from P2P for the same reason.",
+    "An id listed here but absent from the instance's P2P is a hard config error."
+  ],
+  "matplotlib__matplotlib-23314": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_axes.py::test_contour_colorbar[png]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[pdf]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[png]"
+    ]
+  },
+  "matplotlib__matplotlib-23476": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_figure.py::test_subfigure_ss[png]"
+    ]
+  },
+  "matplotlib__matplotlib-24149": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_axes.py::test_contour_colorbar[png]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[pdf]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[png]"
+    ]
+  },
+  "matplotlib__matplotlib-24334": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_axes.py::test_contour_colorbar[png]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[pdf]",
+      "lib/matplotlib/tests/test_axes.py::test_imshow_clip[png]"
+    ]
+  },
+  "matplotlib__matplotlib-26011": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_axes.py::test_contour_colorbar[pdf]",
+      "lib/matplotlib/tests/test_axes.py::test_preset_clip_paths[png]"
+    ]
+  }
+}
