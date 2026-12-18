@@ -1,0 +1,19 @@
+# ClusterIP-only service for the httpbin pod; exposure to exercise containers
+# is via the ingress (httpbin-ingress.yaml), which terminates TLS with the
+# self-signed secret.
+apiVersion: v1
+kind: Service
+metadata:
+  name: httpbin
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: httpbin
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

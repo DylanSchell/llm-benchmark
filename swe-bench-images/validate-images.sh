@@ -92,6 +92,15 @@ if [[ ${#INSTANCES[@]} -eq 0 && -n "${INST_FILE:-}" ]]; then
     done < "$INST_FILE"
 fi
 [[ ${#INSTANCES[@]} -gt 0 ]] || die "no instances given (pass IIDs or --instances FILE)"
+# Grading consumes --instances-file: it must be the same list that ran, never
+# a stale work/instances.txt -- a rebuild once overwrote that file with one
+# row and graded runs of other instances as UNKNOWN (2026-12-18).
+if [[ -n "${INST_FILE:-}" ]]; then
+    INSTANCES_FILE="$INST_FILE"
+else
+    INSTANCES_FILE="${WORK_DIR}/instances.run.txt"
+    printf '%s\n' "${INSTANCES[@]}" > "$INSTANCES_FILE"
+fi
 
 command -v docker >/dev/null 2>&1 || die "docker is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
@@ -148,7 +157,10 @@ run_eval() {
     fi
 
     docker rm -f "$cname" >/dev/null 2>&1 || true
-    if ! docker run -d --name "$cname" "$tag" sleep infinity >/dev/null; then
+    # EXTRA_RUN_ARGS: extra docker-run args at container creation, e.g.
+    # --add-host httpbin.org:host-gateway for hermetic mock-httpbin runs.
+    # Word-split on purpose; empty/unset expands to nothing.
+    if ! docker run -d --name "$cname" ${EXTRA_RUN_ARGS:-} "$tag" sleep infinity >/dev/null; then
         warn "[${iid}] container start failed"; return 2
     fi
 

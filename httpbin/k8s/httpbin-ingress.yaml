@@ -1,0 +1,33 @@
+# Ingress for the exercise-path hostname httpbin.org: TLS terminated here with
+# the self-signed secret (an ingress serves whatever cert sits in its TLS
+# secret; only Let's Encrypt is ruled out -- httpbin.org is not our domain).
+# Backend is plain HTTP on 8080: one TLS hop, terminated at the ingress.
+# cert-manager must NOT try to issue for this host: no cert-manager
+# annotations here, by design. The general-use hostname httpbin.schell.io
+# lives on its own ingress object (httpbin-schell-io-ingress.yaml) so the
+# issuer annotation can apply to it alone.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: httpbin
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - httpbin.org
+      secretName: mock-httpbin-tls   # self-signed leaf for httpbin.org
+  rules:
+    - host: httpbin.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: httpbin
+                port:
+                  name: http         # plain HTTP backend; ingress terminates TLS
