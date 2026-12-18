@@ -464,7 +464,7 @@ impl ResultService {
                 // Category subdirs are single, non-dashed names like `aoc2015`;
                 // run dirs are `{agent}-{model}` (contain a hyphen). Prefer the
                 // first non-category ancestor.
-                if !matches!(name, "aoc2015" | "polyglot") {
+                if !matches!(name, "aoc2015" | "polyglot" | "sweb") {
                     return name.to_string();
                 }
             }

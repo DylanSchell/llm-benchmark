@@ -368,11 +368,15 @@ pub async fn compare_page(
 
 /// Drop results that must not reach the comparison table.
 ///
-/// AoC 2015 days never pair up with an Exercism exercise and have their own
-/// pages, so they would only add unmatchable rows; see
-/// [`IndividualResult::is_aoc2015`] for the rule and why it lives with the type.
+/// AoC 2015 days and SWE-bench Lite instances never pair up with an Exercism
+/// exercise and have their own pages, so they would only add unmatchable rows;
+/// see [`IndividualResult::is_aoc2015`] / [`IndividualResult::is_sweb`] for the
+/// rule and why it lives with the type.
 fn comparable_results(results: Vec<IndividualResult>) -> Vec<IndividualResult> {
-    results.into_iter().filter(|r| !r.is_aoc2015()).collect()
+    results
+        .into_iter()
+        .filter(|r| !r.is_aoc2015() && !r.is_sweb())
+        .collect()
 }
 
 /// Distinct, sorted "agent - model" keys for the model pickers.
@@ -488,6 +492,57 @@ mod tests {
             model_keys(&kept),
             vec!["pi - sonnet".to_string()],
             "an AoC-only model is not selectable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// SWE-bench Lite instances must not show up as comparison rows either.
+    #[test]
+    fn sweb_results_are_excluded_from_comparison() {
+        let dir = std::env::temp_dir().join(format!(
+            "compare-ignore-sweb-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        write_result(
+            &dir.join("pi-sonnet"),
+            "result_pi_rust_leap.json",
+            &result_json("leap", "rust", "sonnet", None),
+        );
+        write_result(
+            &dir.join("pi-sonnet").join("sweb"),
+            "result_pi_sweb_astropy__astropy-6938.json",
+            &result_json("astropy__astropy-6938", "sweb", "sonnet", Some("sweb")),
+        );
+        write_result(
+            &dir.join("pi-sweb").join("sweb"),
+            "result_pi_sweb_sympy__sympy-20590.json",
+            &result_json("sympy__sympy-20590", "sweb", "sweb", Some("sweb")),
+        );
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let all = service.list_individual_results(None, None, None, None, false, None);
+        assert_eq!(all.len(), 3, "fixture: both families load");
+
+        let kept = comparable_results(all);
+        let kept_rows: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|r| (r.model.as_str(), r.exercise.as_str()))
+            .collect();
+        assert_eq!(
+            kept_rows,
+            vec![("sonnet", "leap")],
+            "only the Exercism result reaches the comparison table"
+        );
+        assert_eq!(
+            model_keys(&kept),
+            vec!["pi - sonnet".to_string()],
+            "a Sweb-only model is not selectable"
         );
 
         std::fs::remove_dir_all(&dir).ok();

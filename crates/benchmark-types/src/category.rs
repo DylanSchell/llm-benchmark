@@ -2,7 +2,8 @@
 //!
 //! A category isolates a benchmark family so its results never collide with
 //! another family's. The Exercism/polyglot set is the default (`Polyglot`); the
-//! Advent of Code 2015 puzzles are a separate category (`Aoc2015`).
+//! Advent of Code 2015 puzzles are a separate category (`Aoc2015`); SWE-bench
+//! Lite instances are a separate category (`Sweb`).
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,8 @@ pub enum Category {
     Polyglot,
     /// The Advent of Code 2015 puzzle set.
     Aoc2015,
+    /// The SWE-bench Lite instance set.
+    Sweb,
 }
 
 impl std::fmt::Display for Category {
@@ -23,18 +26,20 @@ impl std::fmt::Display for Category {
         match self {
             Category::Polyglot => write!(f, "polyglot"),
             Category::Aoc2015 => write!(f, "aoc2015"),
+            Category::Sweb => write!(f, "sweb"),
         }
     }
 }
 
 impl Category {
     /// All known categories.
-    pub const ALL: &[Category] = &[Category::Polyglot, Category::Aoc2015];
+    pub const ALL: &[Category] = &[Category::Polyglot, Category::Aoc2015, Category::Sweb];
 
     /// Parse from a string, case-insensitive. Unknown values default to `Polyglot`.
     pub fn parse(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "aoc2015" | "aoc" | "advent" => Category::Aoc2015,
+            "sweb" | "swebench" | "swe-bench" => Category::Sweb,
             _ => Category::Polyglot,
         }
     }
@@ -76,5 +81,18 @@ mod tests {
     fn display_is_lowercase() {
         assert_eq!(Category::Aoc2015.to_string(), "aoc2015");
         assert_eq!(Category::Polyglot.to_string(), "polyglot");
+        assert_eq!(Category::Sweb.to_string(), "sweb");
+    }
+
+    #[test]
+    fn swb_round_trips_and_parses() {
+        assert_eq!(serde_json::to_string(&Category::Sweb).unwrap(), "\"sweb\"");
+        assert_eq!(
+            serde_json::from_str::<Category>("\"sweb\"").unwrap(),
+            Category::Sweb
+        );
+        assert_eq!(Category::parse("sweb"), Category::Sweb);
+        assert_eq!(Category::parse("SWE-BENCH"), Category::Sweb);
+        assert_eq!(Category::parse("swebench"), Category::Sweb);
     }
 }

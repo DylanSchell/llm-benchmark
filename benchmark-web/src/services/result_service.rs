@@ -171,6 +171,17 @@ impl IndividualResult {
         benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Aoc2015
     }
 
+    /// Whether this result belongs to the SWE-bench Lite family.
+    ///
+    /// Sweb is category-isolated: its instances are graded against SWE-bench
+    /// task images (not an Exercism track), arrive under their own `language`
+    /// (`sweb`), and are listed on their own pages. Views that compare or score
+    /// models across the Exercism set drop them so a Sweb success counted against
+    /// an Exercism denominator cannot inflate correctness.
+    pub fn is_sweb(&self) -> bool {
+        benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Sweb
+    }
+
     /// Whether this result came from the reference agent: the baseline that
     /// copies the track's reference solution into the container and runs the
     /// tests, without calling a model at all.

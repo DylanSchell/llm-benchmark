@@ -104,7 +104,7 @@ impl ResultService {
         let results: Vec<IndividualResult> = self
             .list_individual_results(language, agent, model, exercise, quick_only, None)
             .into_iter()
-            .filter(|r| !r.is_aoc2015() && !r.is_reference_agent())
+            .filter(|r| !r.is_aoc2015() && !r.is_sweb() && !r.is_reference_agent())
             .collect();
 
         if results.is_empty() {
@@ -528,6 +528,22 @@ mod tests {
         }
     }
 
+    /// A SWE-bench Lite instance, in its own category and directory.
+    fn sweb_run(model: &str, iid: &str, duration_ms: u64, tokens: u64) -> FixtureRun {
+        FixtureRun {
+            agent: "pi",
+            result: AgentResult::builder()
+                .category(Category::Sweb)
+                .exercise_name(iid.to_string())
+                .language("sweb".to_string())
+                .success(true)
+                .duration_ms(duration_ms)
+                .output_tokens(tokens)
+                .model(model.to_string())
+                .build(),
+        }
+    }
+
     /// A reference-agent baseline: it copies the reference solution and calls no
     /// model, so it is correct by construction and takes no output tokens.
     fn reference_run(language: &str, exercise: &str, duration_ms: u64) -> FixtureRun {
@@ -552,8 +568,8 @@ mod tests {
                 run.agent,
                 &result.model,
             ));
-            let target = if result.category == Category::Aoc2015 {
-                run_dir.join("aoc2015")
+            let target = if result.category != Category::Polyglot {
+                run_dir.join(result.category.to_string())
             } else {
                 run_dir
             };
@@ -823,6 +839,32 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         // Two AoC passes must not carry a 1-of-2 Exercism model to 100%.
+        assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
+        assert!(!scores[0].perfect);
+    }
+
+    /// SWE-bench Lite instances are not Exercism exercises: they neither become
+    /// rows nor count towards an Exercism denominator.
+    #[test]
+    fn sweb_instances_are_not_scored() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            sweb_run("swift", "astropy__astropy-6938", 1_000, 100),
+            sweb_run("swift", "sympy__sympy-20590", 1_000, 100),
+        ];
+        let expected = expected(&["one", "two"]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false);
+        let scores = service.get_model_scores(None, None, false, &expected);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            rows.iter().all(|r| r.language != "sweb"),
+            "Sweb rows must not be scored: {:?}",
+            rows.iter().map(|r| &r.exercise).collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len(), 1);
         assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
         assert!(!scores[0].perfect);
     }
