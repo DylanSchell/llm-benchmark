@@ -1,0 +1,21 @@
+# Picks the newest :latest digest of registry.schell.io/mock-httpbin; the
+# $imagepolicy marker on the deployment gets rewritten with the digest by the
+# shared ImageUpdateAutomation.
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImagePolicy
+metadata:
+  name: mock-httpbin
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: mock-httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+spec:
+  digestReflectionPolicy: Always
+  filterTags:
+    pattern: ^latest$
+  imageRepositoryRef:
+    name: mock-httpbin
+  interval: 1m
+  policy:
+    alphabetical:
+      order: asc

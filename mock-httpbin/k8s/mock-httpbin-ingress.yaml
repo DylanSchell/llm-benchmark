@@ -1,0 +1,33 @@
+# mock-httpbin Ingress: serves the fake httpbin hostname through the stack's
+# existing ingress (single IP), terminating TLS with our SELF-SIGNED cert from
+# mock-httpbin/gen-certs.sh -- NOT Let's Encrypt: the hostname is not ours, so
+# no public CA can ever cover it. cert-manager MUST NOT try to issue for this
+# host: omit its annotations (or add httpbin.org to the exclusion your issuer
+# automation honors), else ACME fails forever for a domain we don't control.
+#
+# Traffic shape: exercise container --(hosts: httpbin.org -> ingress IP)-->
+# ingress (TLS, this secret) --(plain HTTP)--> mock-httpbin Service:8080.
+# Adjust ingressClassName / annotations to the stack convention before PRing.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mock-httpbin
+  namespace: llm-benchmark
+  # NOTE: deliberately no cert-manager.io/* annotations -- see header.
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - httpbin.org
+      secretName: mock-httpbin-tls   # self-signed leaf for httpbin.org (gen-certs.sh)
+  rules:
+    - host: httpbin.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mock-httpbin
+                port:
+                  name: http             # plain HTTP backend; ingress terminates TLS

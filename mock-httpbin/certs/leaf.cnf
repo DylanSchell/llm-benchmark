@@ -1,0 +1,3 @@
+basicConstraints=CA:FALSE
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:httpbin.org
