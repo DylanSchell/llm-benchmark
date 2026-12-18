@@ -3,6 +3,7 @@
 {% block title %}Scoring Dashboard - Benchmark Results{% endblock %}
 
 {% block content %}
+{% set cur_cat = category | default(value="exercism") %}
 <div class="container">
     <h2 style="margin-bottom: 1.5rem;">Scoring Dashboard</h2>
 
@@ -28,16 +29,26 @@
             <em>Note: Composite scores are comparable within a tier only &mdash; the tier boundary is the ranking rule, so a flawless
             model can show a lower percentage than the model ranked below it. Only successful runs contribute to speed and token
             scores, and they are measured against the best successful run in the current view, so adding a slower model does not move
-            anyone's score. If success rate is 0%, the composite score is 0%. Advent of Code 2015 runs are scored on their own pages,
-            and the reference agent is excluded as well &mdash; it copies the reference solution without calling a model, so it is
-            correct by construction and its compile-and-test runtime would otherwise become the speed every scored model is measured
-            against. Neither appears here even when explicitly filtered for.</em>
+            anyone's score. If success rate is 0%, the composite score is 0%. Categories never mix: pick one above. AoC 2015 days are scored on
+the AoC category and SWE-bench Lite instances on the SWE-bench category, each against its own denominator; the reference agent is
+not in any of them &mdash; it copies the reference solution without calling a model, so it is correct by construction and its
+compile-and-test runtime would otherwise become the speed every scored model is measured against. The known-broken pyvista
+instance is not graded and is excluded from the SWE-bench denominator.</em>
         </p>
     </div>
 
     <!-- Filters -->
     <div class="card" style="margin-bottom: 1.5rem;">
         <form id="scoring-filter-form" method="get" action="/scoring" style="display: flex; gap: 1rem; flex-wrap: wrap; align-items: flex-end;">
+            <div class="form-group" style="margin-bottom: 0; min-width: 200px;">
+                <label for="filter-category">Category</label>
+                <select id="filter-category" name="category">
+                    <option value="exercism" {% if cur_cat == "exercism" %}selected{% endif %}>Exercism</option>
+                    <option value="aoc2015" {% if cur_cat == "aoc2015" %}selected{% endif %}>AoC 2015</option>
+                    <option value="sweb" {% if cur_cat == "sweb" %}selected{% endif %}>SWE-bench Lite</option>
+                </select>
+            </div>
+
             <div class="form-group" style="margin-bottom: 0; min-width: 200px;">
                 <label for="filter-language">Language</label>
                 <select id="filter-language" name="language">
@@ -62,9 +73,10 @@
             </div>
 
             <div class="form-group" style="margin-bottom: 0; display: flex; align-items: center;">
-                <label style="display: flex; align-items: center; cursor: pointer; margin-top: 1.5rem;">
+                <label style="display: flex; align-items: center; cursor: pointer; margin-top: 1.5rem;" {% if cur_cat != "exercism" %}title="Quick bench is an Exercism subset and does not apply to this category"{% endif %}>
                     <input type="checkbox" name="quick" value="true"
                            {% if filter_quick %}checked{% endif %}
+                           {% if cur_cat != "exercism" %}disabled{% endif %}
                            style="margin-right: 0.5rem; width: auto;">
                     <span>Quick bench only</span>
                 </label>
@@ -77,14 +89,16 @@
             document.getElementById('scoring-filter-form').addEventListener('submit', function(e) {
                 e.preventDefault();
                 var params = new URLSearchParams();
+                var category = this.querySelector('[name="category"]').value;
                 var language = this.querySelector('[name="language"]').value;
                 var agent = this.querySelector('[name="agent"]').value;
-                var quick = this.querySelector('[name="quick"]').checked;
-                
+                var quick = this.querySelector('[name="quick"]').checked && category === 'exercism';
+
+                if (category && category !== 'exercism') params.set('category', category);
                 if (language) params.set('language', language);
                 if (agent) params.set('agent', agent);
                 if (quick) params.set('quick', 'true');
-                
+
                 window.location.search = params.toString();
             });
         </script>

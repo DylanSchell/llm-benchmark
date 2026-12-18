@@ -39,6 +39,8 @@ mod tests {
             environment: HashMap::new(),
             per_command_timeout: 600,
             dependency_mirror: None,
+            agent_image: None,
+            httpbin: None,
         };
         DockerClient::new(config)
     }

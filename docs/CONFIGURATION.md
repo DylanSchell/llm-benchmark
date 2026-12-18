@@ -170,6 +170,8 @@ default is `300`) and `docker.per_command_timeout: 120` (the default is `600`).
 | `memory` | string | `2g` | Container memory limit. Must not be empty |
 | `per_command_timeout` | int | `600` | Ceiling for any single Bash tool call inside the container |
 | `environment` | list of maps | `[]` | Environment variables for the container; additive, applied over the built-in defaults |
+| `dependency_mirror` | block | off | Maven/Gradle dependency mirror; see `dependency-proxy/README.md` |
+| `httpbin` | block | on (see below) | Map the SWE-bench tests' `httpbin.org` host to the pinned stand-in |
 
 `environment` is a list of one-entry maps rather than a map so the YAML stays order-preserving
 and duplicate keys are impossible:
@@ -184,6 +186,27 @@ docker:
 These variables reach the agent CLI *inside* the container, so they are not interchangeable
 with the host-side `inference_endpoint`. See
 [Two places an endpoint lives](#two-places-an-endpoint-lives).
+
+#### `docker.httpbin`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `true` | Inject the mapping. On by default and injected always (not category-gated): the stand-in is deployed, and a task that never calls httpbin is unaffected |
+| `host` | string | `httpbin.org` | The hostname the SWE-bench tests request |
+| `resolve_from` | string | `httpbin.schell.io` | DNS name of the pinned stand-in as the host resolves it; its answers are the ingress addresses |
+| `address` | string | *(empty)* | Explicit `<addr>` override (e.g. `172.17.0.1` for a hermetic local run). Empty resolves `resolve_from` by host DNS at startup |
+
+Six `psf/requests` instances call `httpbin.org`. Live httpbin.org has drifted and makes 863/1963
+pass at base (false positives), so runs must reach the pinned stand-in
+(`registry.schell.io/httpbin`, served under `httpbin.org` with a CA baked into those six images,
+and under `httpbin.schell.io` with a public LE cert). Locally the mapping is a
+`docker run --add-host <host>:<addr>` flag; in cluster mode it is a pod `hostAliases` entry.
+
+The address is resolved at startup by a host-side DNS lookup and **never hardcoded** — the
+ingress address has moved before. After resolving, `https://{resolve_from}/get` is probed so a
+dead stand-in costs a startup message; the mapping is kept even when the probe fails, because
+pointing the tests at the stand-in's ingress is still safer than hitting live httpbin.org. A
+failed DNS resolve logs a warning and injects nothing.
 
 ### `sandbox`
 
@@ -208,6 +231,19 @@ In cluster mode the pod is on another node, where `host.docker.internal` does no
 `docker.environment`'s `OPENAI_BASE_URL` (or `ANTHROPIC_BASE_URL` for an Anthropic-family model)
 to the endpoint the pod can reach; when it is unset, the app uses `inference_endpoint` verbatim
 rather than the docker default.
+
+### `sweb`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `image_prefix` | string | `sweb.eval.arm64.` | Prefix before the instance id, including the trailing dot |
+| `registry` | string | *(empty)* | Registry host (`registry.schell.io`). Empty means a bare image name for local docker; cluster pods need the registry-qualified name |
+| `image_tag` | string | `latest` | Image tag |
+| `eval_timeout_secs` | int | `1800` | Seconds allowed for the official `eval.sh` (`pip install -e .` + full pytest) |
+
+SWE-bench Lite runs one instance per run in its own per-instance task image
+`[<registry>/]<image_prefix><instance_id>:<image_tag>` instead of the shared runner image. The
+agent (`pi`) is injected at runtime from `sandbox.agent_image` in both local and cluster mode.
 
 ### `output`
 

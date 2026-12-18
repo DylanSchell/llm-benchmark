@@ -1,0 +1,37 @@
+# swe-bench.manifest.yaml
+#
+# Controls what is fetched from the SWE-bench task repo and embedded into the binary.
+# Third-party task content is NOT committed to this repository; it is cloned and staged
+# at build time, mirroring exercises.manifest.yaml / docs/specs/embedded-exercises.md.
+#
+# Refresh flow:
+#   1. Bump `ref` to a reviewed upstream commit (and re-validate the images).
+#   2. Rebuild the crate: `cargo build -p benchmark-sweb`. Its build script re-fetches,
+#      re-stages and rewrites swe-bench.lock.yaml, which is committed.
+
+version: 1
+
+# Upstream task repo, pinned to the commit the arm64 images were built + validated against
+# (swe-bench-images/config/defaults.env TASKS_REF, 2026-12-18).
+source:
+  repo: "https://github.com/SWE-bench/swe-bench-tasks.git"
+  ref: "3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d"
+
+# Where an instance lives upstream and where it lands in the bundle.
+layout:
+  source: "tasks/{instance}"
+  dest: "{instance}"
+
+# The Lite membership is committed as a resolved list (auditable, stable denominator),
+# not derived from the task repo at build time. The build still verifies each entry exists
+# at the pinned ref.
+instances_file: "swe-bench-instances.txt"
+
+# Files kept per instance (the runtime needs the prompt + eval assets + the gold patch for
+# the reference baseline). Everything else in the task dir (Dockerfile, environment.yml,
+# test.patch, hints.md, task.yaml) is dropped from the bundle.
+keep:
+  - problem_statement.md
+  - eval.sh
+  - tests.json
+  - gold.patch

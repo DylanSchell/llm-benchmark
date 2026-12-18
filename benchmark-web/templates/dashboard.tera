@@ -128,9 +128,9 @@
                               {% if item.status == "RUNNING" %}status-running{% elif item.status == "COMPLETED" %}status-completed{% elif item.status == "FAILED" %}status-failed{% elif item.status == "CANCELLED" %}status-cancelled{% else %}status-pending{% endif %}">
                               {{ item.status }}</span>
                     </td>
-                    <td style="padding: 0.5rem;"><a href="/results?agent={{ item.agent_name }}" style="color: #3498db; text-decoration: none;">{{ item.agent_name }}</a></td>
-                    <td style="padding: 0.5rem;"><a href="/results?language={{ item.language }}" style="color: #3498db; text-decoration: none;">{{ item.language }}</a></td>
-                    <td style="padding: 0.5rem;"><a href="/results?exercise={{ item.exercise | default(value="All") }}" style="color: #3498db; text-decoration: none;">{{ item.exercise | default(value="All") }}</a></td>
+                    <td style="padding: 0.5rem;"><a href="/results?agent={{ item.agent_name }}{% if item.category == "aoc2015" %}&category=aoc2015{% elif item.category == "sweb" %}&category=sweb{% endif %}" style="color: #3498db; text-decoration: none;">{{ item.agent_name }}</a></td>
+                    <td style="padding: 0.5rem;"><a href="/results?language={{ item.language }}{% if item.category == "aoc2015" %}&category=aoc2015{% elif item.category == "sweb" %}&category=sweb{% endif %}" style="color: #3498db; text-decoration: none;">{{ item.language }}</a></td>
+                    <td style="padding: 0.5rem;"><a href="/results?exercise={{ item.exercise | default(value="All") }}{% if item.category == "aoc2015" %}&category=aoc2015{% elif item.category == "sweb" %}&category=sweb{% endif %}" style="color: #3498db; text-decoration: none;">{{ item.exercise | default(value="All") }}</a></td>
                     <td style="padding: 0.5rem;"><a href="/results?model={{ item.model }}" style="color: #3498db; text-decoration: none;">{{ item.model }}</a></td>
                     <td style="padding: 0.5rem;">
                         {% if item.status == "PENDING" %}

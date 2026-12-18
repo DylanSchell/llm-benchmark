@@ -286,6 +286,8 @@ crates/
   benchmark-core/           # Core logic: DockerClient, ExerciseRunner, Agents
   benchmark-exercises/      # Embedded Exercism suite (rust-embed)
   benchmark-exercises-build # Build-time fetch + prune of the exercise suite
+  benchmark-sweb/           # Embedded SWE-bench Lite bundle (rust-embed)
+  benchmark-sweb-build/     # Build-time fetch + lock of the SWE-bench Lite bundle
 benchmark-cli/              # CLI benchmark runner
 benchmark-web/              # Axum web server with REST API + SSE streaming
 benchmark-token-report/     # Token statistics report tool
@@ -355,6 +357,26 @@ answer against a validator endpoint.
   the `{agent}-{model}` benchmark name.
 
 See [docs/specs/aoc2015-benchmark.md](docs/specs/aoc2015-benchmark.md) for the full design.
+
+### SWE-bench Lite
+
+A separate **SWE-bench Lite** category runs 323 real Python repository issues. Each instance
+runs in its own task image (`registry.schell.io/sweb.eval.arm64.<instance>:latest`) instead of the
+shared runner image; the agent edits the repository at `/testbed`, then the official `eval.sh`
+runs and its output is graded against `tests.json` (`FAIL_TO_PASS` / `PASS_TO_PASS`).
+
+- **Run it:** `llm-benchmark web` → **Run SWE-bench Lite** form (or `GET /run-sweb`). Select
+  instances, an agent, a model, and a thinking level. One queue item is created per instance.
+- **Results are isolated:** SWE-bench Lite results live under `results/{agent}-{model}/sweb/` and
+  carry `category = "sweb"`, with `language = "python"` and `exerciseName = <instance_id>`.
+- **Scoring is category-aware:** `/scoring` and `/compare` offer an Exercism / AoC 2015 /
+  SWE-bench Lite selector; categories never mix, and the denominator for `sweb` is the 323
+  instances minus `pyvista__pyvista-4315`, which is included but not graded (known-broken oracle).
+- **httpbin:** six `psf/requests` instances call `httpbin.org`; runs map it to the pinned stand-in
+  (address resolved by host DNS at startup, never hardcoded) so drifted live httpbin.org cannot
+  produce false positives.
+
+See [docs/specs/swe-bench-lite.md](docs/specs/swe-bench-lite.md) for the full design.
 
 ---
 

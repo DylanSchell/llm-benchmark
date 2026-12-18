@@ -3,10 +3,13 @@ pub mod aoc_runner;
 pub mod docker;
 pub mod endpoint;
 pub mod exercise_runner;
+pub mod httpbin;
 pub mod model_load;
 pub mod parallel;
 pub mod persistence;
 pub mod sandbox;
+pub mod sweb_grade;
+pub mod sweb_runner;
 pub mod trace_timing;
 
 use crate::agent::{ClaudeAgent, PiAgent, ReferenceAgent};

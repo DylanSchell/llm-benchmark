@@ -22,6 +22,9 @@ pub struct CompareQuery {
     pub b: Option<String>, // model key for run B (format: "agent - model")
     #[serde(default)]
     pub metric: Option<String>, // which metric to compare: "speed" (default), "tokens", "turns", "toolcalls"
+    /// Compared category: `exercism` (default), `aoc2015`, or `sweb`.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// A single row in the comparison table — one exercise, two values for the selected metric.
@@ -72,12 +75,14 @@ pub async fn compare_page(
     Extension(templates): Extension<TemplateEngine>,
     Query(params): Query<CompareQuery>,
 ) -> impl axum::response::IntoResponse {
-    // Build full "agent - model" keys from individual results, ignoring the
-    // categories this page does not compare.
+    // Build full "agent - model" keys from individual results, restricted to the
+    // selected category so categories never pair up with each other.
+    let category = super::scoring::normalize_score_category(params.category.as_deref());
     let all_results = comparable_results(
         state
             .service
             .list_individual_results(None, None, None, None, false),
+        category,
     );
     let model_keys = model_keys(&all_results);
 
@@ -113,22 +118,28 @@ pub async fn compare_page(
         let (b_agent, b_model) = split_model_key(&b_key);
 
         // Get all exercises for run A
-        let a_results = comparable_results(state.service.list_individual_results(
-            None,
-            Some(&a_agent),
-            Some(&a_model),
-            None,
-            false,
-        ));
+        let a_results = comparable_results(
+            state.service.list_individual_results(
+                None,
+                Some(&a_agent),
+                Some(&a_model),
+                None,
+                false,
+            ),
+            category,
+        );
 
         // Get all exercises for run B, index by (language, exercise)
-        let b_results = comparable_results(state.service.list_individual_results(
-            None,
-            Some(&b_agent),
-            Some(&b_model),
-            None,
-            false,
-        ));
+        let b_results = comparable_results(
+            state.service.list_individual_results(
+                None,
+                Some(&b_agent),
+                Some(&b_model),
+                None,
+                false,
+            ),
+            category,
+        );
         let b_map: HashMap<(String, String), &crate::services::result_service::IndividualResult> =
             b_results
                 .iter()
@@ -362,17 +373,42 @@ pub async fn compare_page(
     ctx.insert("metric_fmt", &metric_fmt);
     ctx.insert("a_total", &a_total);
     ctx.insert("b_total", &b_total);
+    ctx.insert("category", &category.unwrap_or("exercism"));
+    ctx.insert(
+        "filter_category",
+        &super::scoring::score_category_label(category),
+    );
+    ctx.insert(
+        "unit_label",
+        match category {
+            Some("aoc2015") => "Days",
+            Some("sweb") => "Instances",
+            _ => "Exercises",
+        },
+    );
 
     axum::response::Html(templates.render("compare.tera", &ctx))
 }
 
-/// Drop results that must not reach the comparison table.
+/// Drop results that belong to another category than the selected one.
 ///
-/// AoC 2015 days never pair up with an Exercism exercise and have their own
-/// pages, so they would only add unmatchable rows; see
-/// [`IndividualResult::is_aoc2015`] for the rule and why it lives with the type.
-fn comparable_results(results: Vec<IndividualResult>) -> Vec<IndividualResult> {
-    results.into_iter().filter(|r| !r.is_aoc2015()).collect()
+/// Categories never mix: the Exercism view excludes AoC 2015 days and
+/// SWE-bench Lite instances (they have their own views), and the AoC/Sweb views
+/// keep only their own category. SWE-bench instances marked not graded (the
+/// known-broken pyvista oracle) are excluded everywhere.
+fn comparable_results(
+    results: Vec<IndividualResult>,
+    category: Option<&str>,
+) -> Vec<IndividualResult> {
+    results
+        .into_iter()
+        .filter(|r| match category {
+            None => !r.is_aoc2015() && !r.is_sweb(),
+            Some("aoc2015") => r.is_aoc2015(),
+            Some("sweb") => r.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&r.exercise),
+            Some(_) => false,
+        })
+        .collect()
 }
 
 /// Distinct, sorted "agent - model" keys for the model pickers.
@@ -473,7 +509,7 @@ mod tests {
         let all = service.list_individual_results(None, None, None, None, false, None);
         assert_eq!(all.len(), 3, "fixture: both families load");
 
-        let kept = comparable_results(all);
+        let kept = comparable_results(all, None);
         let kept_rows: Vec<(&str, &str)> = kept
             .iter()
             .map(|r| (r.model.as_str(), r.exercise.as_str()))
@@ -488,6 +524,57 @@ mod tests {
             model_keys(&kept),
             vec!["pi - sonnet".to_string()],
             "an AoC-only model is not selectable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// SWE-bench Lite instances must not show up as comparison rows either.
+    #[test]
+    fn sweb_results_are_excluded_from_comparison() {
+        let dir = std::env::temp_dir().join(format!(
+            "compare-ignore-sweb-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        write_result(
+            &dir.join("pi-sonnet"),
+            "result_pi_rust_leap.json",
+            &result_json("leap", "rust", "sonnet", None),
+        );
+        write_result(
+            &dir.join("pi-sonnet").join("sweb"),
+            "result_pi_sweb_astropy__astropy-6938.json",
+            &result_json("astropy__astropy-6938", "sweb", "sonnet", Some("sweb")),
+        );
+        write_result(
+            &dir.join("pi-sweb").join("sweb"),
+            "result_pi_sweb_sympy__sympy-20590.json",
+            &result_json("sympy__sympy-20590", "sweb", "sweb", Some("sweb")),
+        );
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let all = service.list_individual_results(None, None, None, None, false, None);
+        assert_eq!(all.len(), 3, "fixture: both families load");
+
+        let kept = comparable_results(all, None);
+        let kept_rows: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|r| (r.model.as_str(), r.exercise.as_str()))
+            .collect();
+        assert_eq!(
+            kept_rows,
+            vec![("sonnet", "leap")],
+            "only the Exercism result reaches the comparison table"
+        );
+        assert_eq!(
+            model_keys(&kept),
+            vec!["pi - sonnet".to_string()],
+            "a Sweb-only model is not selectable"
         );
 
         std::fs::remove_dir_all(&dir).ok();

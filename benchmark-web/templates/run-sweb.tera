@@ -1,0 +1,177 @@
+{% extends "layout.tera" %}
+
+{% block content %}
+<h2 style="margin-bottom: 1.5rem;">Run SWE-bench Lite Benchmark</h2>
+
+<p style="margin-bottom: 1rem; color: #666;">
+    Runs SWE-bench Lite instances. Each instance is a separate run against its own per-instance
+    task image: the agent is given the problem statement and edits the repository in
+    <code>/testbed</code>; the official <code>eval.sh</code> applies the test patch and grades the
+    result. Results are stored in a separate <code>sweb</code> category, isolated from Exercism and
+    AoC results.
+</p>
+
+<div class="card">
+    <form id="sweb-form" style="max-width: 700px;">
+        <div class="form-group">
+            <label for="agent">Agent</label>
+            <select id="agent" name="agent" required>
+                <option value="reference">Reference Agent</option>
+                <option value="pi" selected>Pi Agent</option>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label for="model">Model *</label>
+            <select id="model" name="model" required>
+                <option value="">Select a model</option>
+                {% for model in models %}
+                <option value="{{ model }}">{{ model }}</option>
+                {% endfor %}
+            </select>
+            <small id="model-hint" style="color: #666; display: block; margin-top: 0.25rem;">Required for Pi agent</small>
+        </div>
+
+        <div class="form-group">
+            <label for="thinking_level">Thinking Level (Pi reasoning)</label>
+            <select id="thinking_level" name="thinking_level">
+                <option value="">Default (model/agent default)</option>
+                <option value="off">Off — no reasoning</option>
+                <option value="minimal">Minimal — light reasoning</option>
+                <option value="low">Low — brief reasoning</option>
+                <option value="medium" selected>Medium — balanced reasoning</option>
+                <option value="high">High — deep reasoning</option>
+                <option value="xhigh">Maximum — thorough reasoning (slowest)</option>
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label>Instances</label>
+            <div class="sweb-toolbar">
+                <input type="text" id="sweb-filter" placeholder="Filter by repo or id…" style="flex: 1; padding: 0.4rem 0.6rem;">
+                <button type="button" id="sweb-select-all">Select all</button>
+                <button type="button" id="sweb-select-none">Select none</button>
+                <span id="sweb-count">0 / {{ instances | length }} selected</span>
+            </div>
+            <div class="sweb-instances" id="sweb-instances">
+                {% for instance in instances %}
+                <label class="sweb-instance" data-id="{{ instance }}">
+                    <input type="checkbox" name="instances" value="{{ instance }}">
+                    <span>{{ instance }}</span>
+                </label>
+                {% endfor %}
+            </div>
+            <small style="color: #666;">Select one or more instances to run sequentially.</small>
+        </div>
+
+        <div class="form-group" style="margin-top: 1rem;">
+            <div style="display: flex; align-items: baseline; line-height: 1.4; white-space: nowrap;">
+                <span style="width: 1.5rem; text-align: center; flex-shrink: 0;"><input type="checkbox" id="retry" name="retry"></span>
+                Retry — re-run even previously successful instances
+            </div>
+        </div>
+
+        <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">
+            <button type="submit" class="btn btn-primary">Start SWE-bench Benchmark</button>
+        </div>
+    </form>
+</div>
+
+<style>
+    .sweb-toolbar { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; }
+    .sweb-toolbar button { padding: 0.35rem 0.7rem; border: 1px solid #ddd; border-radius: 4px; background: #fafafa; cursor: pointer; }
+    .sweb-instances { max-height: 320px; overflow-y: auto; border: 1px solid #ddd; border-radius: 6px; padding: 0.5rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.35rem; }
+    .sweb-instance { display: flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.4rem; border-radius: 4px; cursor: pointer; font-size: 0.85rem; }
+    .sweb-instance:hover { background: #f0f0f0; }
+    .sweb-instance.selected { background: #e8f2fb; }
+    .sweb-instance.hidden { display: none; }
+</style>
+
+<script>
+    document.addEventListener('DOMContentLoaded', function() {
+        const agent = document.getElementById('agent');
+        const modelSelect = document.getElementById('model');
+        const modelHint = document.getElementById('model-hint');
+        function toggleModel() {
+            if (agent.value === 'reference') {
+                modelSelect.value = '';
+                modelSelect.disabled = true;
+                modelSelect.required = false;
+                modelHint.textContent = 'Not used by reference agent';
+            } else {
+                modelSelect.disabled = false;
+                modelSelect.required = true;
+                modelHint.textContent = 'Required for Pi agent';
+            }
+        }
+        agent.addEventListener('change', toggleModel);
+        toggleModel();
+    });
+
+    const grid = document.getElementById('sweb-instances');
+    const labels = Array.from(grid.querySelectorAll('.sweb-instance'));
+    const checkboxes = labels.map(l => l.querySelector('input[name="instances"]'));
+    const countEl = document.getElementById('sweb-count');
+    const filterEl = document.getElementById('sweb-filter');
+
+    function refreshState() {
+        const checked = checkboxes.filter(cb => cb.checked);
+        labels.forEach(l => l.classList.toggle('selected', l.querySelector('input').checked));
+        countEl.textContent = checked.length + ' / ' + checkboxes.length + ' selected';
+    }
+
+    checkboxes.forEach(cb => cb.addEventListener('change', refreshState));
+
+    document.getElementById('sweb-select-all').addEventListener('click', () => {
+        labels.forEach(l => {
+            if (!l.classList.contains('hidden')) l.querySelector('input').checked = true;
+        });
+        refreshState();
+    });
+    document.getElementById('sweb-select-none').addEventListener('click', () => {
+        labels.forEach(l => {
+            if (!l.classList.contains('hidden')) l.querySelector('input').checked = false;
+        });
+        refreshState();
+    });
+    filterEl.addEventListener('input', () => {
+        const q = filterEl.value.trim().toLowerCase();
+        labels.forEach(l => {
+            l.classList.toggle('hidden', q !== '' && !l.dataset.id.toLowerCase().includes(q));
+        });
+    });
+    refreshState();
+
+    document.getElementById('sweb-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        const agent = document.getElementById('agent').value;
+        const model = document.getElementById('model').value;
+        const thinkingLevel = document.getElementById('thinking_level').value;
+        const retry = document.getElementById('retry').checked;
+        const instances = checkboxes.filter(cb => cb.checked).map(cb => cb.value);
+
+        if (agent !== 'reference' && !model) { alert('Please select a model'); return; }
+        if (instances.length === 0) { alert('Please select at least one instance'); return; }
+
+        const params = new URLSearchParams();
+        params.append('agent', agent);
+        params.append('model', model);
+        if (thinkingLevel) params.append('thinking_level', thinkingLevel);
+        params.append('retry', retry.toString());
+        instances.forEach(i => params.append('instances', i));
+
+        const resp = await fetch('/api/sweb/queue/schedule', { method: 'POST', body: params });
+        if (!resp.ok) {
+            const body = await resp.text();
+            alert('Failed to schedule SWE-bench run: ' + body);
+            return;
+        }
+        const data = await resp.json();
+        if (data.status !== 'scheduled') {
+            alert('Failed to schedule SWE-bench run: ' + (data.error || 'unknown error'));
+            return;
+        }
+        window.location.href = '/';
+    });
+</script>
+{% endblock %}

@@ -251,7 +251,7 @@
                     {% endif %}
                     {% if filter_category == "" %}
                     <td>
-                        {% if indResult.category == "aoc2015" %}AoC 2015{% else %}{{ indResult.category | default(value='polyglot') }}{% endif %}
+                        {% if indResult.category == "aoc2015" %}AoC 2015{% elif indResult.category == "sweb" %}SWE-bench Lite{% else %}{{ indResult.category | default(value='polyglot') }}{% endif %}
                     </td>
                     {% endif %}
                     {% if filter_language == "" %}

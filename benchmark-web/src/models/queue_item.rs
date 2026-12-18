@@ -122,9 +122,13 @@ impl BenchmarkQueueItem {
         }
     }
 
-    /// Cancel a pending item.
+    /// Cancel a pending or running item. A running item's in-flight session is
+    /// cancelled separately by `QueueProcessor::cancel_queue_item`.
     pub fn cancel(&mut self) {
-        if self.status == QueueItemStatus::PENDING {
+        if matches!(
+            self.status,
+            QueueItemStatus::PENDING | QueueItemStatus::RUNNING
+        ) {
             self.status = QueueItemStatus::CANCELLED;
             self.finished_at = Some(Utc::now());
         }
@@ -149,5 +153,51 @@ impl BenchmarkQueueItem {
     pub fn with_aoc_user(mut self, user: impl Into<String>) -> Self {
         self.aoc_user = Some(user.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(status: QueueItemStatus) -> BenchmarkQueueItem {
+        let mut item = BenchmarkQueueItem::new(
+            "pi".to_string(),
+            "model".to_string(),
+            None,
+            "python".to_string(),
+            "series".to_string(),
+            false,
+        );
+        item.status = status;
+        item
+    }
+
+    /// Cancelling a running item must move it to CANCELLED; previously `cancel()`
+    /// only handled PENDING, so a cancelled running item stayed RUNNING forever.
+    #[test]
+    fn cancel_marks_pending_and_running_items_cancelled() {
+        let mut pending = item(QueueItemStatus::PENDING);
+        pending.cancel();
+        assert_eq!(pending.status, QueueItemStatus::CANCELLED);
+        assert!(pending.finished_at.is_some());
+
+        let mut running = item(QueueItemStatus::RUNNING);
+        running.cancel();
+        assert_eq!(running.status, QueueItemStatus::CANCELLED);
+        assert!(running.finished_at.is_some());
+    }
+
+    #[test]
+    fn cancel_leaves_terminal_items_alone() {
+        for status in [
+            QueueItemStatus::COMPLETED,
+            QueueItemStatus::FAILED,
+            QueueItemStatus::CANCELLED,
+        ] {
+            let mut item = item(status);
+            item.cancel();
+            assert_eq!(item.status, status);
+        }
     }
 }

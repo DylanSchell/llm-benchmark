@@ -18,6 +18,9 @@ pub struct JobSpec<'a> {
     pub job_timeout_secs: u32,
     pub job_ttl_secs: u32,
     pub environment: &'a HashMap<String, String>,
+    /// `Some` maps the tests' httpbin host to the pinned stand-in through the pod's
+    /// `hostAliases`; `None` emits no hostAliases entry.
+    pub httpbin: Option<&'a benchmark_core::httpbin::HttpbinMapping>,
 }
 
 /// Build the typed Job object the kube client creates.
@@ -57,6 +60,16 @@ pub fn build_job(spec: &JobSpec<'_>) -> Result<Job, serde_json::Error> {
         .map(|name| vec![serde_json::json!({"name": name})])
         .unwrap_or_default();
 
+    let host_aliases: Vec<serde_json::Value> = spec
+        .httpbin
+        .map(|mapping| {
+            vec![serde_json::json!({
+                "ip": mapping.address,
+                "hostnames": [mapping.host]
+            })]
+        })
+        .unwrap_or_default();
+
     let value = serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -88,6 +101,7 @@ pub fn build_job(spec: &JobSpec<'_>) -> Result<Job, serde_json::Error> {
                     "terminationGracePeriodSeconds": 1,
                     "serviceAccountName": spec.service_account,
                     "imagePullSecrets": pull_secrets,
+                    "hostAliases": host_aliases,
                     "initContainers": [{
                         "name": "agent",
                         "image": spec.agent_image,
@@ -153,6 +167,7 @@ mod tests {
             job_timeout_secs: 3600,
             job_ttl_secs: 300,
             environment: env,
+            httpbin: None,
         }
     }
 

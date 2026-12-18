@@ -270,6 +270,37 @@ pub trait Agent: Send + Sync {
         Err(format!("agent {} does not support AoC runs", self.get_name()).into())
     }
 
+    /// Run a SWE-bench Lite instance in its task image.
+    ///
+    /// `work_dir` is the host scratch directory materialised with the instance assets and mounted
+    /// at `/workspace` inside the sandbox; the repository is at `/testbed` in the task image
+    /// `image`. Implementations run the agent (or apply `gold.patch` for the reference baseline),
+    /// then run `eval.sh` in the same sandbox and grade its output against `tests.json`.
+    ///
+    /// Default: unsupported, like [`Self::run_aoc`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<AgentResult, AgentError> {
+        let _ = (
+            instance_id,
+            work_dir,
+            image,
+            model,
+            thinking_level,
+            results_dir,
+            eval_timeout_secs,
+        );
+        Err(format!("agent {} does not support SWE-bench runs", self.get_name()).into())
+    }
+
     /// Returns the agent's name (e.g., "reference", "claude", "pi").
     fn get_name(&self) -> &str;
 

@@ -1,0 +1,19 @@
+[package]
+name = "benchmark-sweb"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Embedded SWE-bench Lite bundle, assembled at build time from the pinned task repo"
+publish = false
+
+[dependencies]
+benchmark-types = { path = "../benchmark-types" }
+rust-embed = { workspace = true, features = [
+    "compression",
+    "debug-embed",
+    "deterministic-timestamps",
+] }
+
+[build-dependencies]
+benchmark-sweb-build = { path = "../benchmark-sweb-build" }

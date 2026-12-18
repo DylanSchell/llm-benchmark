@@ -43,6 +43,9 @@ pub struct PodSandboxConfig {
     pub environment: HashMap<String, String>,
     /// Maven/Gradle mirror to inject into the pod. `None` is the unmirrored run.
     pub dependency_mirror: Option<PodDependencyMirror>,
+    /// The tests' httpbin host mapped to the pinned stand-in through the pod's
+    /// `hostAliases`. `None` emits no hostAliases entry.
+    pub httpbin: Option<benchmark_core::httpbin::HttpbinMapping>,
 }
 
 /// The cluster-side dependency mirror: a URL the pod reaches and assets the app tars in.
@@ -139,6 +142,7 @@ impl PodSandboxConfig {
             per_command_timeout: 600,
             environment,
             dependency_mirror: None,
+            httpbin: None,
         }
     }
 
@@ -152,6 +156,15 @@ impl PodSandboxConfig {
         self.environment
             .insert("LLMB_DEP_MIRROR_URL".to_string(), mirror.url.clone());
         self.dependency_mirror = Some(mirror);
+        self
+    }
+
+    /// Map the tests' httpbin host to the pinned stand-in through the pod's hostAliases.
+    pub fn with_httpbin(
+        mut self,
+        mapping: Option<benchmark_core::httpbin::HttpbinMapping>,
+    ) -> Self {
+        self.httpbin = mapping;
         self
     }
 }
@@ -233,18 +246,23 @@ impl PodSandboxFactory {
     }
 
     /// Create the Job and wait until its sandbox container is ready to exec.
-    async fn start_job(&self, name: &str) -> Result<String, anyhow::Error> {
+    ///
+    /// `image` overrides the configured sandbox image for this Job (SWE-bench Lite runs one
+    /// task image per instance); `None` uses `config.sandbox_image`.
+    async fn start_job(&self, name: &str, image: Option<&str>) -> Result<String, anyhow::Error> {
         let jobs: Api<Job> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let sandbox_image = image.unwrap_or(&self.config.sandbox_image);
         let spec = job::JobSpec {
             name,
             namespace: &self.config.namespace,
-            sandbox_image: &self.config.sandbox_image,
+            sandbox_image,
             agent_image: &self.config.agent_image,
             service_account: &self.config.service_account,
             image_pull_secret: self.config.image_pull_secret.as_deref(),
             job_timeout_secs: self.config.job_timeout_secs,
             job_ttl_secs: self.config.job_ttl_secs,
             environment: &self.config.environment,
+            httpbin: self.config.httpbin.as_ref(),
         };
         let manifest =
             job::build_job(&spec).context("failed to build the exercise Job manifest")?;
@@ -319,7 +337,22 @@ impl SandboxFactory for PodSandboxFactory {
     async fn create(&self) -> Result<Arc<dyn Sandbox>, AgentError> {
         let name = Self::job_name();
         let pod = self
-            .start_job(&name)
+            .start_job(&name, None)
+            .await
+            .map_err(|e| -> AgentError { e.to_string().into() })?;
+        Ok(Arc::new(PodSandbox {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            job_name: name,
+            pod_name: pod,
+            mirror_assets_synced: tokio::sync::OnceCell::new(),
+        }))
+    }
+
+    async fn create_with_image(&self, image: Option<&str>) -> Result<Arc<dyn Sandbox>, AgentError> {
+        let name = Self::job_name();
+        let pod = self
+            .start_job(&name, image)
             .await
             .map_err(|e| -> AgentError { e.to_string().into() })?;
         Ok(Arc::new(PodSandbox {
@@ -717,6 +750,7 @@ mod tests {
             per_command_timeout: 120,
             environment: HashMap::new(),
             dependency_mirror: None,
+            httpbin: None,
         };
         let factory = PodSandboxFactory::new(cfg)
             .await
@@ -777,6 +811,7 @@ mod tests {
             per_command_timeout: 120,
             environment: HashMap::new(),
             dependency_mirror: None,
+            httpbin: None,
         };
         let factory = Arc::new(
             PodSandboxFactory::new(cfg)
@@ -866,6 +901,7 @@ mod tests {
                 assets_dir: assets,
                 probe_url: std::env::var("LLMB_MIRROR_PROBE_URL").ok(),
             }),
+            httpbin: None,
         };
         let factory = PodSandboxFactory::new(cfg)
             .await

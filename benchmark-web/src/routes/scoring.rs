@@ -12,6 +12,28 @@ pub struct ScoreFilterQuery {
     pub language: Option<String>,
     pub agent: Option<String>,
     pub quick: Option<bool>,
+    /// Scoring category: `exercism` (default), `aoc2015`, or `sweb`.
+    pub category: Option<String>,
+}
+
+/// Normalize a category query value to the scoring category key:
+/// `None` is Exercism, `Some("aoc2015")` and `Some("sweb")` are their own
+/// categories. Anything unrecognized falls back to Exercism.
+pub(crate) fn normalize_score_category(category: Option<&str>) -> Option<&'static str> {
+    match category.map(str::trim).map(str::to_ascii_lowercase) {
+        Some(ref c) if c == "aoc2015" || c == "aoc" => Some("aoc2015"),
+        Some(ref c) if c == "sweb" || c == "swe-bench" || c == "swebench" => Some("sweb"),
+        _ => None,
+    }
+}
+
+/// The label shown in the category selector for the normalized category.
+pub(crate) fn score_category_label(category: Option<&str>) -> &'static str {
+    match category {
+        Some("aoc2015") => "AoC 2015",
+        Some("sweb") => "SWE-bench Lite",
+        _ => "Exercism",
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +107,8 @@ pub struct ScoreFilters {
     pub language: Option<String>,
     pub agent: Option<String>,
     pub quick_only: bool,
+    /// Normalized scoring category (`"exercism"`, `"aoc2015"`, `"sweb"`).
+    pub category: String,
 }
 
 /// Scoring dashboard page: /scoring
@@ -99,6 +123,7 @@ pub async fn scoring_dashboard(
         None,
         None,
         params.quick.unwrap_or(false),
+        normalize_score_category(params.category.as_deref()),
     );
 
     // Sort by composite score descending
@@ -116,6 +141,7 @@ pub async fn scoring_dashboard(
         params.language.as_deref(),
         params.agent.as_deref(),
         params.quick.unwrap_or(false),
+        normalize_score_category(params.category.as_deref()),
     );
 
     let mut ctx = tera::Context::new();
@@ -126,6 +152,14 @@ pub async fn scoring_dashboard(
     ctx.insert("filter_language", &params.language);
     ctx.insert("filter_agent", &params.agent);
     ctx.insert("filter_quick", &params.quick.unwrap_or(false));
+    ctx.insert(
+        "filter_category",
+        &score_category_label(normalize_score_category(params.category.as_deref())),
+    );
+    ctx.insert(
+        "category",
+        &normalize_score_category(params.category.as_deref()).unwrap_or("exercism"),
+    );
 
     axum::response::Html(templates.render("scoring.tera", &ctx))
 }
@@ -141,6 +175,7 @@ pub async fn get_scored_results(
         None,
         None,
         params.quick.unwrap_or(false),
+        normalize_score_category(params.category.as_deref()),
     );
 
     // Sort by composite score descending
@@ -184,6 +219,9 @@ pub async fn get_scored_results(
             language: params.language,
             agent: params.agent,
             quick_only: params.quick.unwrap_or(false),
+            category: normalize_score_category(params.category.as_deref())
+                .unwrap_or("exercism")
+                .to_string(),
         },
     })
 }
@@ -198,6 +236,7 @@ pub async fn get_model_scores(
         params.language.as_deref(),
         params.agent.as_deref(),
         params.quick.unwrap_or(false),
+        normalize_score_category(params.category.as_deref()),
     );
 
     Json(ModelScoresResponse {
@@ -225,6 +264,9 @@ pub async fn get_model_scores(
             language: params.language,
             agent: params.agent,
             quick_only: params.quick.unwrap_or(false),
+            category: normalize_score_category(params.category.as_deref())
+                .unwrap_or("exercism")
+                .to_string(),
         },
     })
 }

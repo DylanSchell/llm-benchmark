@@ -22,6 +22,16 @@ pub struct DockerConfig {
     /// `Some` only when `docker.dependency_mirror` is enabled *and* carries a URL. Everything
     /// that consults it treats `None` as "start containers exactly as before".
     pub dependency_mirror: Option<DependencyMirror>,
+
+    /// Agent image supplying `/opt/pi` + `/opt/agent-ext` for a per-instance task image
+    /// (SWE-bench Lite, local docker). `None` means the image already carries the agent — the
+    /// runner image, or cluster mode where an initContainer injects it.
+    pub agent_image: Option<String>,
+
+    /// `Some` adds `--add-host <host>:<address>` mapping the tests' httpbin host to the
+    /// pinned stand-in. Resolved at startup by [`crate::httpbin::resolve`] and stored here;
+    /// `None` starts containers exactly as before.
+    pub httpbin: Option<crate::httpbin::HttpbinMapping>,
 }
 
 /// How long the mirror gets to answer before a run is refused. Deliberately short: the mirror is
@@ -255,6 +265,8 @@ impl From<&benchmark_types::config::DockerConfig> for DockerConfig {
             environment: cfg.environment_with_defaults(),
             per_command_timeout: cfg.per_command_timeout,
             dependency_mirror: DependencyMirror::from_config(&cfg.dependency_mirror),
+            agent_image: None,
+            httpbin: None,
         }
     }
 }
@@ -351,6 +363,289 @@ impl DockerClient {
         }
     }
 
+    /// Start a long-lived container for a multi-command session (SWE-bench Lite: the repo lives
+    /// in the image's `/testbed`, so its edits must survive across commands).
+    ///
+    /// The container runs `sleep infinity`; [`Self::exec_session`] drives it with `docker exec`.
+    /// Everything else — image pull, mirror mounts, `--add-host`, memory, env — is applied at
+    /// creation exactly like a one-shot `docker run`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_session_container(
+        &self,
+        container_id: &str,
+        image: &str,
+        host_dir: &str,
+        work_dir: &str,
+        enable_pi_volume: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), anyhow::Error> {
+        if cancellation.is_some_and(|t| t.is_cancelled()) {
+            return Err(anyhow!(
+                "session cancelled before container {container_id} started"
+            ));
+        }
+        // Create the mount directories on the host first, as `docker run` expects (Docker creates
+        // a missing bind source as root, which the runner user cannot write).
+        let _ = std::fs::create_dir_all(std::path::Path::new(host_dir).join(".claude"));
+        if enable_pi_volume {
+            let _ = std::fs::create_dir_all(std::path::Path::new(host_dir).join(".pi"));
+        }
+        if let Some(mirror) = self.config.dependency_mirror.as_ref() {
+            let _ = std::fs::create_dir_all(mirror.maven_dir());
+        }
+
+        self.ensure_dependency_mirror().await?;
+        self.ensure_image_present(image, cancellation).await?;
+
+        let memory = self.config.memory.clone();
+        let mut env = self.config.environment.clone();
+        // Task images run as root (HOME=/root), while the `.pi`/`.claude` mounts land at
+        // `/home/runner` — the same HOME the runner and cluster images set. Without this, pi
+        // looks for models.json and writes sessions under /root/.pi and never finds the mount.
+        env.insert("HOME".to_string(), "/home/runner".to_string());
+        let mut args = build_docker_run_command(&DockerRunArgs {
+            container_id,
+            image,
+            work: work_dir,
+            memory: &memory,
+            environment: &env,
+            host_dir,
+            enable_pi_volume,
+            mirror: self.config.dependency_mirror.as_ref(),
+            httpbin: self.config.httpbin.as_ref(),
+            command: &["sleep", "infinity"],
+        });
+        // `-d`: detach, so the container stays up for the session's later execs.
+        args.insert(2, "-d".to_string());
+
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // A cancelled session must not wait out a slow start: dropping the future kills
+            // the docker CLI child, which would otherwise keep pulling/extracting.
+            .kill_on_drop(true);
+        let output = tokio::select! {
+            biased;
+            out = cmd.output() => out.with_context(|| {
+                format!("failed to spawn docker run for session container {container_id}")
+            })?,
+            () = wait_cancelled(cancellation) => {
+                // The CLI may have created the container before being killed.
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", container_id])
+                    .output()
+                    .await;
+                return Err(anyhow!(
+                    "session cancelled while starting container {container_id}"
+                ));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!(
+                "failed to start session container {container_id}: {stderr}"
+            ));
+        }
+        debug!("Started session container {container_id} from image {image} (host dir {host_dir})");
+
+        // A pi run needs the agent CLI in a task image that does not carry it. Inject it from
+        // the agent image the same way the runner image sources `/opt/pi` + `/opt/agent-ext`.
+        // `enable_pi_volume` marks the agent phase; the reference baseline never sets it, so the
+        // baseline run pays no copy cost.
+        if enable_pi_volume {
+            if let Some(agent_image) = self
+                .config
+                .agent_image
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Err(e) = self
+                    .inject_agent(container_id, agent_image, cancellation)
+                    .await
+                {
+                    // The container already exists; a failed or cancelled injection must
+                    // not leak it (the sandbox's Drop only removes containers it started
+                    // successfully).
+                    let _ = Command::new("docker")
+                        .args(["rm", "-f", container_id])
+                        .output()
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `/opt/pi` + `/opt/agent-ext` from `agent_image` into `container_id` and lay them out
+    /// where `pi.rs` looks: `/opt/pi` on PATH and extensions under `/usr/lib/node_modules`.
+    async fn inject_agent(
+        &self,
+        container_id: &str,
+        agent_image: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), anyhow::Error> {
+        self.ensure_image_present(agent_image, cancellation).await?;
+        if cancellation.is_some_and(|t| t.is_cancelled()) {
+            return Err(anyhow!(
+                "session cancelled before injecting the agent into {container_id}"
+            ));
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bench-agent-inject-{}",
+            uuid::Uuid::new_v4()
+                .to_string()
+                .replace('-', "")
+                .chars()
+                .take(12)
+                .collect::<String>()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        // Extract the agent image's files with a throwaway container (`docker cp` needs a
+        // container, not an image).
+        let extract_id = docker_output("docker", &["create", agent_image]).await?;
+        let extract_id = extract_id.trim().to_string();
+        if extract_id.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(anyhow!(
+                "docker create {agent_image} produced no container id"
+            ));
+        }
+
+        let extracted = async {
+            docker_check(
+                "docker",
+                &[
+                    "cp",
+                    &format!("{extract_id}:/opt/pi"),
+                    &format!("{tmp_str}/pi"),
+                ],
+            )
+            .await?;
+            docker_check(
+                "docker",
+                &[
+                    "cp",
+                    &format!("{extract_id}:/opt/agent-ext"),
+                    &format!("{tmp_str}/agent-ext"),
+                ],
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        // Clean up the extract container regardless of outcome.
+        let _ = docker_check("docker", &["rm", "-f", &extract_id]).await;
+        extracted?;
+
+        let copied = async {
+            docker_check(
+                "docker",
+                &[
+                    "cp",
+                    &format!("{tmp_str}/pi"),
+                    &format!("{container_id}:/opt/pi"),
+                ],
+            )
+            .await?;
+            docker_check(
+                "docker",
+                &[
+                    "cp",
+                    &format!("{tmp_str}/agent-ext"),
+                    &format!("{container_id}:/opt/agent-ext"),
+                ],
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        copied?;
+
+        // Lay the files out exactly as `docker/Dockerfile.runner.debian` does for the shared
+        // runner image: pi on PATH and extensions under /usr/lib/node_modules.
+        let layout = "ln -sf /opt/pi/pi /usr/local/bin/pi && \
+             mkdir -p /usr/lib/node_modules && \
+             cp -a /opt/agent-ext/lib/node_modules/. /usr/lib/node_modules/ && \
+             cp -a /opt/agent-ext/bin/. /usr/local/bin/";
+        docker_check("docker", &["exec", container_id, "sh", "-c", layout])
+            .await
+            .with_context(|| format!("failed to lay out pi in container {container_id}"))?;
+        debug!("Injected pi from {agent_image} into container {container_id}");
+        Ok(())
+    }
+
+    /// Run one command inside a session container started by [`Self::start_session_container`].
+    ///
+    /// Environment variables set at container creation are inherited by `docker exec`; only
+    /// `extra_env` needs `-e`. The prompt stays a positional argument so it never reaches logs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_session(
+        &self,
+        container_id: &str,
+        work_dir: Option<&str>,
+        command: &[&str],
+        prompt: Option<&str>,
+        timeout_seconds: Option<u64>,
+        output_callback: Option<std::sync::Arc<OutputCallback>>,
+        cancellation: Option<CancellationToken>,
+        extra_env: Option<&HashMap<String, String>>,
+    ) -> Result<ProcessResult, anyhow::Error> {
+        let work = work_dir.unwrap_or(&self.config.work_dir);
+        let timeout_secs = timeout_seconds.unwrap_or(self.config.timeout);
+
+        let mut full_command: Vec<String> = vec![
+            "docker".to_string(),
+            "exec".to_string(),
+            "-w".to_string(),
+            work.to_string(),
+        ];
+        if let Some(extra) = extra_env {
+            for (key, value) in extra {
+                full_command.push("-e".to_string());
+                full_command.push(format!("{key}={value}"));
+            }
+        }
+        full_command.push(container_id.to_string());
+        for arg in command {
+            full_command.push((*arg).to_string());
+        }
+        if let Some(p) = prompt {
+            full_command.push(p.to_string());
+        }
+
+        let watchdog = CommandWatchdog::new(container_id, self.config.per_command_timeout);
+        let wrapped_callback: std::sync::Arc<dyn Fn(&str) + Send + Sync> =
+            if let Some(cb) = output_callback {
+                let watchdog = watchdog.clone();
+                let cid = container_id.to_string();
+                std::sync::Arc::new(move |line: &str| {
+                    cb(line);
+                    watchdog.forward_line(line, &cid);
+                })
+            } else {
+                std::sync::Arc::new(|_line: &str| {})
+            };
+
+        let result = execute_docker_command_v2(
+            &full_command,
+            container_id,
+            timeout_secs,
+            &wrapped_callback,
+            cancellation,
+        )
+        .await
+        .with_context(|| format!("docker exec failed in session container {container_id}"))?;
+        watchdog.close().await;
+        Ok(result)
+    }
+
     /// Refuse to start a container when the configured dependency mirror is not usable.
     ///
     /// A no-op unless `docker.dependency_mirror` is active, so an unmirrored run never builds an
@@ -408,7 +703,14 @@ impl DockerClient {
     /// line that says what is happening.
     ///
     /// An image that is already local costs one `docker image inspect`.
-    async fn ensure_image_present(&self, image: &str) -> Result<(), anyhow::Error> {
+    async fn ensure_image_present(
+        &self,
+        image: &str,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), anyhow::Error> {
+        if cancellation.is_some_and(|t| t.is_cancelled()) {
+            return Err(anyhow!("session cancelled before pulling {image}"));
+        }
         let present = Command::new("docker")
             .args(["image", "inspect", "--format", "{{.Id}}", image])
             .stdout(std::process::Stdio::null())
@@ -433,21 +735,27 @@ impl DockerClient {
         // default log filter is `benchmark_core=warn`, so Docker's own progress output is
         // the visible signal at default verbosity; the INFO lines above and below appear
         // with `--verbose`.
-        let status = timeout(
-            Duration::from_secs(self.config.pull_timeout),
-            Command::new("docker").args(["pull", image]).status(),
-        )
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "Timed out after {}s pulling {}. Pull it manually with `docker pull {}`, \
-                 or raise docker.pull_timeout.",
-                self.config.pull_timeout,
-                image,
-                image
-            )
-        })?
-        .with_context(|| format!("Failed to run `docker pull {}`", image))?;
+        let mut pull = Command::new("docker");
+        pull.args(["pull", image]).kill_on_drop(true);
+        let status = tokio::select! {
+            biased;
+            result = timeout(Duration::from_secs(self.config.pull_timeout), pull.status()) => {
+                result
+                    .map_err(|_| {
+                        anyhow!(
+                            "Timed out after {}s pulling {}. Pull it manually with `docker pull {}`, \
+                             or raise docker.pull_timeout.",
+                            self.config.pull_timeout,
+                            image,
+                            image
+                        )
+                    })?
+                    .with_context(|| format!("Failed to run `docker pull {}`", image))?
+            }
+            () = wait_cancelled(cancellation) => {
+                return Err(anyhow!("session cancelled while pulling {image}"));
+            }
+        };
 
         if !status.success() {
             return Err(anyhow!(
@@ -607,7 +915,8 @@ impl DockerClient {
 
         // Acquire the image before the timed run starts: a pull inside `docker run`
         // would be charged against the run's own timeout.
-        self.ensure_image_present(image).await?;
+        self.ensure_image_present(image, cancellation.as_ref())
+            .await?;
 
         // Build the command list: base command + optional prompt appended
         let mut exec_args = command.to_vec();
@@ -633,6 +942,7 @@ impl DockerClient {
             host_dir: &host_dir,
             enable_pi_volume,
             mirror: self.config.dependency_mirror.as_ref(),
+            httpbin: self.config.httpbin.as_ref(),
             command: &exec_args,
         });
 
@@ -646,6 +956,7 @@ impl DockerClient {
             host_dir: &host_dir,
             enable_pi_volume,
             mirror: self.config.dependency_mirror.as_ref(),
+            httpbin: self.config.httpbin.as_ref(),
             command,
         });
 
@@ -757,6 +1068,8 @@ struct DockerRunArgs<'a> {
     /// `Some` adds the mirror's variable and its two mounts. Kept as one option rather than three
     /// loose parameters so the trio cannot be half-applied.
     mirror: Option<&'a DependencyMirror>,
+    /// `Some` adds `--add-host <host>:<address>` for the pinned httpbin stand-in.
+    httpbin: Option<&'a crate::httpbin::HttpbinMapping>,
     command: &'a [&'a str],
 }
 
@@ -771,6 +1084,7 @@ fn build_docker_run_command(args: &DockerRunArgs<'_>) -> Vec<String> {
         host_dir,
         enable_pi_volume,
         mirror,
+        httpbin,
         command,
     } = *args;
     let mut full_command = Vec::with_capacity(32);
@@ -823,6 +1137,15 @@ fn build_docker_run_command(args: &DockerRunArgs<'_>) -> Vec<String> {
             full_command.push("--add-host".to_string());
             full_command.push("host.docker.internal:host-gateway".to_string());
         }
+    }
+
+    // Map the SWE-bench tests' httpbin host to the pinned stand-in. Injected always (not
+    // category-gated): the stand-in is deployed, and a task that never calls httpbin is
+    // unaffected by the mapping. `--add-host` only rewrites name resolution inside the
+    // container; the CA trust is already baked into the six psf/requests images.
+    if let Some(httpbin) = httpbin {
+        full_command.push("--add-host".to_string());
+        full_command.push(httpbin.add_host_arg());
     }
 
     full_command.push(image.to_string());
@@ -1048,6 +1371,17 @@ async fn cancel_poll(cancellation: &Option<CancellationToken>) {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/// Resolve once the token fires. Never resolves without a token, so it can sit in a
+/// `select!` beside a real operation without changing that operation's behaviour.
+async fn wait_cancelled(cancellation: Option<&CancellationToken>) {
+    loop {
+        if cancellation.is_some_and(|t| t.is_cancelled()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Silence window after which the output drain gives up. Lines arriving more
 /// frequently than this are all collected; a longer quiet period means the
 /// reader is stuck (pipe held open by a grandchild) or the senders are gone
@@ -1191,6 +1525,26 @@ async fn cleanup_container(container_name: &str) {
 // Tests
 // =============================================================================
 
+/// Run a docker CLI command and return its stdout, failing on a non-zero status.
+async fn docker_output(program: &str, args: &[&str]) -> Result<String, anyhow::Error> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("failed to spawn {program} {}", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("{program} {} failed: {stderr}", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Run a docker CLI command and fail on a non-zero status (no output returned).
+async fn docker_check(program: &str, args: &[&str]) -> Result<(), anyhow::Error> {
+    docker_output(program, args).await.map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1266,6 +1620,7 @@ mod tests {
             host_dir: "/tmp/host",
             enable_pi_volume: false,
             mirror: None,
+            httpbin: None,
             command: &["cargo", "test"],
         });
 
@@ -1335,6 +1690,33 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "abort must happen well before the 3600s timeout"
         );
+    }
+
+    /// A cancelled session must not start (or pull) a container: start_session_container
+    /// returns promptly with an error and never invokes docker.
+    #[tokio::test]
+    async fn pre_cancelled_token_does_not_start_session_container() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let types_config = benchmark_types::config::DockerConfig::default();
+        let client = DockerClient::new(DockerConfig::from(&types_config));
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.start_session_container(
+                "bench-cancel-start-test",
+                "does-not-exist:latest",
+                "/tmp/host",
+                "/testbed",
+                true,
+                Some(&token),
+            ),
+        )
+        .await
+        .expect("cancellation must return promptly");
+        assert!(result.is_err(), "cancelled start must not succeed");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// Guard against regressions in the wait-loop refactor: the timeout arm
@@ -1485,6 +1867,7 @@ mod tests {
             host_dir: "/tmp/host",
             enable_pi_volume: false,
             mirror,
+            httpbin: None,
             command: &["./gradlew", "test"],
         })
     }
@@ -1608,6 +1991,49 @@ mod tests {
         assert!(
             !run_args_with(Some(&via_lan)).contains(&"--add-host".to_string()),
             "an explicit address needs no host entry"
+        );
+    }
+
+    #[test]
+    fn httpbin_mapping_adds_one_add_host_flag_before_the_image() {
+        let config = DockerConfig::from(&benchmark_types::config::DockerConfig::default());
+        let mapping = crate::httpbin::HttpbinMapping {
+            host: "httpbin.org".to_string(),
+            address: "192.168.112.98".to_string(),
+        };
+        let args = build_docker_run_command(&DockerRunArgs {
+            container_id: "bench-abc123",
+            image: &config.image,
+            work: &config.work_dir,
+            memory: &config.memory,
+            environment: &config.environment,
+            host_dir: "/tmp/host",
+            enable_pi_volume: false,
+            mirror: None,
+            httpbin: Some(&mapping),
+            command: &["cargo", "test"],
+        });
+        assert!(
+            args.windows(2)
+                .any(|p| p[0] == "--add-host" && p[1] == "httpbin.org:192.168.112.98"),
+            "{args:?}"
+        );
+        let image_index = args
+            .iter()
+            .position(|a| a == &config.image)
+            .expect("image present");
+        let flag_index = args
+            .iter()
+            .position(|a| a == "--add-host")
+            .expect("flag present");
+        assert!(
+            flag_index < image_index,
+            "--add-host is a docker-run flag, not a container argument"
+        );
+
+        assert!(
+            !run_args_with(None).contains(&"--add-host".to_string()),
+            "with no mapping the command is unchanged"
         );
     }
 

@@ -88,11 +88,27 @@ fn scoring_time(result: &IndividualResult) -> Option<f64> {
         .or_else(|| result.sort_duration.filter(|d| *d > 0.0))
 }
 
+/// Which results a scoring view includes. `None` is the Exercism family — AoC days
+/// and SWE-bench instances never pollute it; `Some("aoc2015")` and `Some("sweb")`
+/// score only their own category. SWE-bench instances explicitly marked not graded
+/// (the known-broken pyvista oracle) are excluded from scoring as well.
+fn in_scored_category(result: &IndividualResult, category: Option<&str>) -> bool {
+    match category {
+        None | Some("") => !result.is_aoc2015() && !result.is_sweb(),
+        Some("aoc2015") => result.is_aoc2015(),
+        Some("sweb") => {
+            result.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&result.exercise)
+        }
+        Some(_) => false,
+    }
+}
+
 impl ResultService {
     /// Calculate composite scores for all individual results.
     ///
-    /// Scored models only: neither AoC 2015 days (their own pages, their own
-    /// denominator) nor the reference agent's baselines take part.
+    /// Scored models only: neither AoC 2015 days (their own category, their own
+    /// denominator) nor the reference agent's baselines take part; SWE-bench
+    /// instances are scored only when `category` selects them.
     pub fn calculate_scores(
         &self,
         language: Option<&str>,
@@ -100,11 +116,15 @@ impl ResultService {
         model: Option<&str>,
         exercise: Option<&str>,
         quick_only: bool,
+        category: Option<&str>,
     ) -> Vec<ScoredResult> {
+        // Quick-bench is an Exercism subset; it has no meaning for AoC days or SWE-bench
+        // instances, so it is only honoured in the Exercism view.
+        let quick = quick_only && category.is_none();
         let results: Vec<IndividualResult> = self
-            .list_individual_results(language, agent, model, exercise, quick_only, None)
+            .list_individual_results(language, agent, model, exercise, quick, category)
             .into_iter()
-            .filter(|r| !r.is_aoc2015() && !r.is_reference_agent())
+            .filter(|r| in_scored_category(r, category) && !r.is_reference_agent())
             .collect();
 
         if results.is_empty() {
@@ -231,8 +251,10 @@ impl ResultService {
         language: Option<&str>,
         agent: Option<&str>,
         quick_only: bool,
+        category: Option<&str>,
         expected_exercises: &HashMap<String, Vec<String>>,
     ) -> Vec<ModelScore> {
+        let quick = quick_only && category.is_none();
         // Build the complete expected benchmark key set (language-qualified)
         // from the authoritative exercise list, respecting the language filter.
         let mut expected_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -242,7 +264,7 @@ impl ResultService {
                 continue;
             }
             for ex in exercises {
-                if !quick_only || Self::is_quick_bench_exercise(lang, ex) {
+                if !quick || Self::is_quick_bench_exercise(lang, ex) {
                     expected_keys.insert(format!("{}:{}", lang, ex));
                 }
             }
@@ -254,7 +276,7 @@ impl ResultService {
             benchmark_size, quick_only, language
         );
 
-        let scored_results = self.calculate_scores(language, agent, None, None, quick_only);
+        let scored_results = self.calculate_scores(language, agent, None, None, quick, category);
 
         // Aggregate by model.
         #[derive(Default)]
@@ -528,6 +550,22 @@ mod tests {
         }
     }
 
+    /// A SWE-bench Lite instance, in its own category and directory.
+    fn sweb_run(model: &str, iid: &str, duration_ms: u64, tokens: u64) -> FixtureRun {
+        FixtureRun {
+            agent: "pi",
+            result: AgentResult::builder()
+                .category(Category::Sweb)
+                .exercise_name(iid.to_string())
+                .language("sweb".to_string())
+                .success(true)
+                .duration_ms(duration_ms)
+                .output_tokens(tokens)
+                .model(model.to_string())
+                .build(),
+        }
+    }
+
     /// A reference-agent baseline: it copies the reference solution and calls no
     /// model, so it is correct by construction and takes no output tokens.
     fn reference_run(language: &str, exercise: &str, duration_ms: u64) -> FixtureRun {
@@ -552,8 +590,8 @@ mod tests {
                 run.agent,
                 &result.model,
             ));
-            let target = if result.category == Category::Aoc2015 {
-                run_dir.join("aoc2015")
+            let target = if result.category != Category::Polyglot {
+                run_dir.join(result.category.to_string())
             } else {
                 run_dir
             };
@@ -606,14 +644,14 @@ mod tests {
         expected: &HashMap<String, Vec<String>>,
     ) -> Vec<ModelScore> {
         let (service, dir) = fixture(runs);
-        let scores = service.get_model_scores(None, None, false, expected);
+        let scores = service.get_model_scores(None, None, false, None, expected);
         std::fs::remove_dir_all(&dir).ok();
         scores
     }
 
     fn rows(runs: &[FixtureRun]) -> Vec<ScoredResult> {
         let (service, dir) = fixture(runs);
-        let rows = service.calculate_scores(None, None, None, None, false);
+        let rows = service.calculate_scores(None, None, None, None, false, None);
         std::fs::remove_dir_all(&dir).ok();
         rows
     }
@@ -812,8 +850,8 @@ mod tests {
         let expected = expected(&["one", "two"]);
 
         let (service, dir) = fixture(&runs);
-        let rows = service.calculate_scores(None, None, None, None, false);
-        let scores = service.get_model_scores(None, None, false, &expected);
+        let rows = service.calculate_scores(None, None, None, None, false, None);
+        let scores = service.get_model_scores(None, None, false, None, &expected);
         std::fs::remove_dir_all(&dir).ok();
 
         assert!(
@@ -825,6 +863,115 @@ mod tests {
         // Two AoC passes must not carry a 1-of-2 Exercism model to 100%.
         assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
         assert!(!scores[0].perfect);
+    }
+
+    /// SWE-bench Lite instances are not Exercism exercises: they neither become
+    /// rows nor count towards an Exercism denominator.
+    #[test]
+    fn sweb_instances_are_not_scored() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            sweb_run("swift", "astropy__astropy-6938", 1_000, 100),
+            sweb_run("swift", "sympy__sympy-20590", 1_000, 100),
+        ];
+        let expected = expected(&["one", "two"]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, None);
+        let scores = service.get_model_scores(None, None, false, None, &expected);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            rows.iter().all(|r| r.language != "sweb"),
+            "Sweb rows must not be scored: {:?}",
+            rows.iter().map(|r| &r.exercise).collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len(), 1);
+        assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
+        assert!(!scores[0].perfect);
+    }
+
+    /// The Sweb category scores only SWE-bench results against the SWE-bench
+    /// denominator: Exercism rows stay out of both rows and success rate.
+    #[test]
+    fn sweb_category_scores_only_sweb_results() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            sweb_run("swift", "astropy__astropy-6938", 2_000, 200),
+            sweb_run("swift", "sympy__sympy-20590", 1_000, 100),
+        ];
+        let expected_sweb = HashMap::from([(
+            "python".to_string(),
+            vec![
+                "astropy__astropy-6938".to_string(),
+                "sympy__sympy-20590".to_string(),
+            ],
+        )]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, Some("sweb"));
+        let scores = service.get_model_scores(None, None, false, Some("sweb"), &expected_sweb);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            rows.len(),
+            2,
+            "only SWE-bench rows are scored in the Sweb view"
+        );
+        assert!(
+            rows.iter().all(|r| r.exercise != "one"),
+            "Exercism rows stay out"
+        );
+        assert_eq!(scores.len(), 1);
+        assert!((scores[0].avg_success_rate - 1.0).abs() < 1e-9);
+        assert!(scores[0].perfect);
+    }
+
+    /// The AoC category scores only AoC days, never the Exercism rows.
+    #[test]
+    fn aoc_category_scores_only_aoc_results() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            aoc_run("swift", "day01", 2_000, 200),
+            aoc_run("swift", "day02", 3_000, 300),
+        ];
+        let expected_aoc = HashMap::from([(
+            "aoc2015".to_string(),
+            vec!["day01".to_string(), "day02".to_string()],
+        )]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, Some("aoc2015"));
+        let scores = service.get_model_scores(None, None, false, Some("aoc2015"), &expected_aoc);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(rows.len(), 2, "only AoC days are scored in the AoC view");
+        assert!(rows.iter().all(|r| r.exercise != "one"));
+        assert_eq!(scores.len(), 1);
+        assert!(scores[0].perfect);
+    }
+
+    /// The known-broken pyvista instance is not graded: it must not count in the
+    /// SWE-bench denominator or pull a model out of the perfect tier.
+    #[test]
+    fn sweb_not_graded_instance_is_excluded_from_scoring() {
+        let runs = [
+            sweb_run("swift", "astropy__astropy-6938", 2_000, 200),
+            sweb_run("swift", "pyvista__pyvista-4315", 1_000, 100),
+        ];
+        let expected_sweb = HashMap::from([(
+            "python".to_string(),
+            vec!["astropy__astropy-6938".to_string()],
+        )]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, Some("sweb"));
+        let scores = service.get_model_scores(None, None, false, Some("sweb"), &expected_sweb);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(rows.iter().all(|r| r.exercise != "pyvista__pyvista-4315"));
+        assert_eq!(rows.len(), 1);
+        assert!(scores[0].perfect);
     }
 
     /// The reference agent copies the track's solution and calls no model: it is

@@ -656,6 +656,104 @@ impl Agent for ReferenceAgent {
             .build())
     }
 
+    async fn run_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        _model: &str,
+        _thinking_level: Option<&str>,
+        _results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<AgentResult, AgentError> {
+        // Reference baseline: apply the gold patch to the task image's repo, then run the
+        // official eval.sh and grade it. This proves the provision -> eval -> grade loop
+        // without waiting for a model.
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running reference agent for SWE-bench instance: {instance_id} (image: {image})");
+
+        let sandbox = self.sandbox_factory.create_with_image(Some(image)).await?;
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        let host_dir = work_dir.to_string_lossy().to_string();
+
+        // Apply gold.patch. eval.sh applies test.patch itself; only the baseline pre-applies
+        // the gold patch.
+        let patch_cmd = crate::sweb_runner::gold_patch_command();
+        let patch = sandbox
+            .run(SandboxCommand {
+                container_image: None,
+                work_dir: Some(crate::sweb_runner::CONTAINER_WORK_DIR),
+                command: &patch_cmd,
+                prompt: None,
+                timeout_seconds: None,
+                memory_limit: None,
+                volume_host_dir: Some(&host_dir),
+                enable_pi_volume: false,
+                cancellation: cancellation.clone(),
+            })
+            .await?;
+
+        // Agent phase ends once the patch is applied; eval + grade are verification.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+
+        if patch.exit_code != 0 {
+            let err = format!(
+                "gold.patch failed to apply (exit {}): {}",
+                patch.exit_code,
+                crate::safe_truncate(&patch.output, 400)
+            );
+            error!("SWE-bench instance {instance_id}: {err}");
+            return Ok(AgentResult::builder()
+                .category(benchmark_types::Category::Sweb)
+                .exercise_name(instance_id.to_string())
+                .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+                .success(false)
+                .exit_code(patch.exit_code)
+                .output(String::new())
+                .duration_ms(duration_ms)
+                .start_time(start_dt.to_rfc3339())
+                .end_time(end_dt.to_rfc3339())
+                .error_message(Some(err))
+                .container_id(patch.container_id.clone())
+                .build());
+        }
+
+        let tests_json = fs::read(work_dir.join(crate::sweb_runner::TESTS_JSON))?;
+        let outcome = crate::sweb_runner::run_eval_and_grade(
+            &sandbox,
+            instance_id,
+            work_dir,
+            &tests_json,
+            eval_timeout_secs,
+            cancellation,
+        )
+        .await?;
+
+        let success = outcome.success();
+        let mut builder = AgentResult::builder()
+            .category(benchmark_types::Category::Sweb)
+            .exercise_name(instance_id.to_string())
+            .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+            .success(success)
+            .exit_code(outcome.exit_code)
+            .output(outcome.output())
+            .duration_ms(duration_ms)
+            .start_time(start_dt.to_rfc3339())
+            .end_time(end_dt.to_rfc3339())
+            .error_message(outcome.error_message());
+        if let Some(ref id) = outcome.container_id {
+            builder = builder.container_id(id.clone());
+        }
+        info!(
+            "Reference SWE-bench instance {instance_id}: success={success} exit={} output={}",
+            outcome.exit_code,
+            outcome.output()
+        );
+        Ok(builder.build())
+    }
+
     async fn run_exercise(
         &self,
         exercise: &Exercise,

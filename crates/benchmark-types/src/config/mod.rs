@@ -38,6 +38,12 @@ pub struct Config {
     #[serde(default)]
     pub docker: DockerConfig,
 
+    /// SWE-bench Lite task-image naming. Each instance runs in its own image
+    /// `{registry}/{image_prefix}{iid}:latest` (or bare `{image_prefix}{iid}:latest` when no
+    /// registry is set — local docker pulls bare names, cluster pods need the registry).
+    #[serde(default)]
+    pub sweb: SwebConfig,
+
     #[serde(default)]
     pub output: OutputConfig,
 
@@ -162,6 +168,66 @@ pub struct SandboxConfig {
     pub job_ttl_secs: u32,
 }
 
+fn default_sweb_image_prefix() -> String {
+    "sweb.eval.arm64.".to_string()
+}
+
+/// SWE-bench Lite task-image naming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SwebConfig {
+    /// Prefix before the instance id, including the trailing dot. Default `sweb.eval.arm64.`.
+    #[serde(default = "default_sweb_image_prefix")]
+    pub image_prefix: String,
+
+    /// Registry host, e.g. `registry.schell.io`. Empty means a bare image name (local docker);
+    /// cluster pods require the registry-qualified name because kubelet pulls from the registry.
+    #[serde(default)]
+    pub registry: String,
+
+    /// Image tag. Default `latest`.
+    #[serde(default = "default_sweb_image_tag")]
+    pub image_tag: String,
+
+    /// Seconds allowed for `eval.sh` (the official test script). Default 1800, matching
+    /// `GOLDEN_EVAL_TIMEOUT` in swe-bench-images; `docker.per_command_timeout` (600s) is too
+    /// short for a `pip install -e .` + full pytest run.
+    #[serde(default = "default_sweb_eval_timeout")]
+    pub eval_timeout_secs: u64,
+}
+
+fn default_sweb_image_tag() -> String {
+    "latest".to_string()
+}
+
+fn default_sweb_eval_timeout() -> u64 {
+    1800
+}
+
+impl SwebConfig {
+    /// Registry-qualified (when `registry` is set) image name for one instance.
+    pub fn image_for(&self, instance_id: &str) -> String {
+        let base = format!("{}{instance_id}", self.image_prefix);
+        let with_registry = if self.registry.trim().is_empty() {
+            base
+        } else {
+            format!("{}/{base}", self.registry.trim().trim_end_matches('/'))
+        };
+        format!("{with_registry}:{}", self.image_tag)
+    }
+}
+
+impl Default for SwebConfig {
+    fn default() -> Self {
+        Self {
+            image_prefix: default_sweb_image_prefix(),
+            registry: String::new(),
+            image_tag: default_sweb_image_tag(),
+            eval_timeout_secs: default_sweb_eval_timeout(),
+        }
+    }
+}
+
 fn default_sandbox_image() -> String {
     "forgejo.schell.io/dylan/llm-benchmark-sandbox:latest".to_string()
 }
@@ -222,6 +288,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             parallelism: default_parallelism(),
             docker: DockerConfig::default(),
+            sweb: SwebConfig::default(),
             output: OutputConfig::default(),
             model: None,
             inference_endpoint: None,
@@ -472,6 +539,68 @@ impl Default for DependencyMirrorConfig {
     }
 }
 
+/// Host-side mapping of the SWE-bench tests' `httpbin.org` host to the pinned httpbin
+/// stand-in (see `swe-bench-images/README.md`).
+///
+/// The six `psf/requests` instances call `httpbin.org`; live httpbin.org has drifted and
+/// produces false positives, so every container gets `--add-host <host>:<address>` (local)
+/// or a pod `hostAliases` entry (cluster). On by default and injected always: the stand-in
+/// is deployed, and a task that never calls httpbin is unaffected by the mapping.
+///
+/// The address is **never hardcoded**: the ingress address has moved before. With `address`
+/// empty, `resolve_from` is resolved by host-side DNS at startup; `address` is an explicit
+/// override for hermetic local runs (e.g. `172.17.0.1`, the Docker bridge gateway).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HttpbinConfig {
+    /// Inject the mapping. Default true: the stand-in is deployed and harmless to other tasks.
+    #[serde(default = "default_httpbin_enabled")]
+    pub enabled: bool,
+
+    /// The hostname the tests request. Default `httpbin.org`.
+    #[serde(default = "default_httpbin_host")]
+    pub host: String,
+
+    /// DNS name of the stand-in as *this host* resolves it; its addresses are the ingress
+    /// addresses. Default `httpbin.schell.io` (the stand-in's public-LE host).
+    #[serde(default = "default_httpbin_resolve_from")]
+    pub resolve_from: String,
+
+    /// Explicit `<addr>` override. Empty means resolve `resolve_from` via host DNS at startup.
+    #[serde(default)]
+    pub address: String,
+}
+
+fn default_httpbin_enabled() -> bool {
+    true
+}
+
+fn default_httpbin_host() -> String {
+    "httpbin.org".to_string()
+}
+
+fn default_httpbin_resolve_from() -> String {
+    "httpbin.schell.io".to_string()
+}
+
+impl Default for HttpbinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_httpbin_enabled(),
+            host: default_httpbin_host(),
+            resolve_from: default_httpbin_resolve_from(),
+            address: String::new(),
+        }
+    }
+}
+
+impl HttpbinConfig {
+    /// Whether a mapping should be injected (enabled and a host is named).
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty()
+    }
+}
+
 impl DependencyMirrorConfig {
     /// Whether this block should change what containers are started with. A present-but-empty
     /// `url` is treated as off here and reported by `Config::validate`, so the two agree: nothing
@@ -510,6 +639,10 @@ pub struct DockerConfig {
 
     #[serde(default)]
     pub dependency_mirror: DependencyMirrorConfig,
+
+    /// Map the tests' `httpbin.org` host to the pinned stand-in. See [`HttpbinConfig`].
+    #[serde(default)]
+    pub httpbin: HttpbinConfig,
 }
 
 fn default_image() -> String {
@@ -560,6 +693,7 @@ impl Default for DockerConfig {
             per_command_timeout: default_per_command_timeout(),
             environment: Vec::new(),
             dependency_mirror: DependencyMirrorConfig::default(),
+            httpbin: HttpbinConfig::default(),
         }
     }
 }
@@ -1397,6 +1531,26 @@ mod tests {
             !from_empty_yaml.is_active(),
             "an unconfigured mirror must not change what containers are started with"
         );
+    }
+
+    #[test]
+    fn the_httpbin_defaults_agree_with_serde() {
+        let from_default = HttpbinConfig::default();
+        let from_empty_yaml: HttpbinConfig = serde_yaml::from_str("{}").unwrap();
+
+        assert_eq!(from_default.enabled, from_empty_yaml.enabled);
+        assert_eq!(from_default.host, from_empty_yaml.host);
+        assert_eq!(from_default.resolve_from, from_empty_yaml.resolve_from);
+        assert_eq!(from_default.address, from_empty_yaml.address);
+        assert!(from_default.enabled, "the stand-in is injected by default");
+        assert_eq!(from_default.host, "httpbin.org");
+        assert_eq!(from_default.resolve_from, "httpbin.schell.io");
+        assert!(from_default.address.is_empty(), "never hardcode an address");
+        assert!(from_default.is_active());
+
+        let disabled: HttpbinConfig =
+            serde_yaml::from_str("enabled: false\nhost: httpbin.org").unwrap();
+        assert!(!disabled.is_active());
     }
 
     #[test]
