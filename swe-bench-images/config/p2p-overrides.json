@@ -51,5 +51,11 @@
       "lib/matplotlib/tests/test_axes.py::test_contour_colorbar[pdf]",
       "lib/matplotlib/tests/test_axes.py::test_preset_clip_paths[png]"
     ]
+  },
+  "matplotlib__matplotlib-23913": {
+    "remove_p2p": [
+      "lib/matplotlib/tests/test_legend.py::test_warn_big_data_best_loc"
+    ],
+    "_reason": "NOT rasterization: wall-clock threshold. legend.py at base commit gates the expected UserWarning on time.perf_counter() - start_time > 1 (best-loc computation over 1000x5000 points). On fast arm64 hardware the computation finishes under 1s, the warning never fires, and the test fails identically with and without the gold patch (verified in both eval logs); on slower upstream hardware it exceeds 1s and passes. The test measures machine speed, not image fidelity; deterministic on this hardware across reruns. Caveat: on slower grading hardware it could pass, where removal only forgoes a weak signal."
   }
 }

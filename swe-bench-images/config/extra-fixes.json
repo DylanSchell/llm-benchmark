@@ -2383,30 +2383,54 @@
   ],
   "scikit-learn__scikit-learn-25500": [
     {
-      "old": "\nconda activate testbed\n",
-      "new": "\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed\n",
-      "why": "Ported from green-hand-shandong \u4fee\u590d2. The env create SUCCEEDS, then 'conda activate testbed' dies under 'set -euxo pipefail' with 'qt-main_activate.sh: line 5: QT_XCB_GL_INTEGRATION: unbound variable' -- qt's activate script references vars that set -u treats as fatal. Exporting the QT vars before activation makes it survive. Applied to both standalone 'conda activate testbed' lines (post-env-create and pre-pip-install). Verified present in this instance's build log."
+      "file": "eval.sh",
+      "old": "conda activate testbed",
+      "new": "export QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "qt-main_activate.sh line 5 references $QT_XCB_GL_INTEGRATION unbound under eval.sh's set -u, killing the script before any test runs (all 4 logs exactly 136 lines). Upstream-verified fix (green-hand-shandong/swe-bench-lite-arm64 adaptation log, fix 2 / section 1): export the QT guards before every conda activate testbed."
+    },
+    {
+      "old": "conda env create -f /root/environment.yml\nconda activate testbed",
+      "new": "conda env create -f /root/environment.yml\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "Build-time twin of the eval.sh QT guard: today's conda solve resolves a newer qt-main whose activate.d hook references $QT_XCB_GL_INTEGRATION unbound; the RUN's `conda activate testbed` under set -u dies before the build completes (qt-main_activate.sh line 5). Anchor includes the env-create line so the .bashrc echo line is not touched."
     }
   ],
   "scikit-learn__scikit-learn-25570": [
     {
-      "old": "\nconda activate testbed\n",
-      "new": "\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed\n",
-      "why": "Ported from green-hand-shandong \u4fee\u590d2. The env create SUCCEEDS, then 'conda activate testbed' dies under 'set -euxo pipefail' with 'qt-main_activate.sh: line 5: QT_XCB_GL_INTEGRATION: unbound variable' -- qt's activate script references vars that set -u treats as fatal. Exporting the QT vars before activation makes it survive. Applied to both standalone 'conda activate testbed' lines (post-env-create and pre-pip-install). Verified present in this instance's build log."
+      "file": "eval.sh",
+      "old": "conda activate testbed",
+      "new": "export QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "qt-main_activate.sh line 5 references $QT_XCB_GL_INTEGRATION unbound under eval.sh's set -u, killing the script before any test runs (all 4 logs exactly 136 lines). Upstream-verified fix (green-hand-shandong/swe-bench-lite-arm64 adaptation log, fix 2 / section 1): export the QT guards before every conda activate testbed."
+    },
+    {
+      "old": "conda env create -f /root/environment.yml\nconda activate testbed",
+      "new": "conda env create -f /root/environment.yml\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "Build-time twin of the eval.sh QT guard: today's conda solve resolves a newer qt-main whose activate.d hook references $QT_XCB_GL_INTEGRATION unbound; the RUN's `conda activate testbed` under set -u dies before the build completes (qt-main_activate.sh line 5). Anchor includes the env-create line so the .bashrc echo line is not touched."
     }
   ],
   "scikit-learn__scikit-learn-25638": [
     {
-      "old": "\nconda activate testbed\n",
-      "new": "\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed\n",
-      "why": "Ported from green-hand-shandong \u4fee\u590d2. The env create SUCCEEDS, then 'conda activate testbed' dies under 'set -euxo pipefail' with 'qt-main_activate.sh: line 5: QT_XCB_GL_INTEGRATION: unbound variable' -- qt's activate script references vars that set -u treats as fatal. Exporting the QT vars before activation makes it survive. Applied to both standalone 'conda activate testbed' lines (post-env-create and pre-pip-install). Verified present in this instance's build log."
+      "file": "eval.sh",
+      "old": "conda activate testbed",
+      "new": "export QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "qt-main_activate.sh line 5 references $QT_XCB_GL_INTEGRATION unbound under eval.sh's set -u, killing the script before any test runs (all 4 logs exactly 136 lines). Upstream-verified fix (green-hand-shandong/swe-bench-lite-arm64 adaptation log, fix 2 / section 1): export the QT guards before every conda activate testbed."
+    },
+    {
+      "old": "conda env create -f /root/environment.yml\nconda activate testbed",
+      "new": "conda env create -f /root/environment.yml\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "Build-time twin of the eval.sh QT guard: today's conda solve resolves a newer qt-main whose activate.d hook references $QT_XCB_GL_INTEGRATION unbound; the RUN's `conda activate testbed` under set -u dies before the build completes (qt-main_activate.sh line 5). Anchor includes the env-create line so the .bashrc echo line is not touched."
     }
   ],
   "scikit-learn__scikit-learn-25747": [
     {
-      "old": "\nconda activate testbed\n",
-      "new": "\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed\n",
-      "why": "Ported from green-hand-shandong \u4fee\u590d2. The env create SUCCEEDS, then 'conda activate testbed' dies under 'set -euxo pipefail' with 'qt-main_activate.sh: line 5: QT_XCB_GL_INTEGRATION: unbound variable' -- qt's activate script references vars that set -u treats as fatal. Exporting the QT vars before activation makes it survive. Applied to both standalone 'conda activate testbed' lines (post-env-create and pre-pip-install). Verified present in this instance's build log."
+      "file": "eval.sh",
+      "old": "conda activate testbed",
+      "new": "export QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "qt-main_activate.sh line 5 references $QT_XCB_GL_INTEGRATION unbound under eval.sh's set -u, killing the script before any test runs (all 4 logs exactly 136 lines). Upstream-verified fix (green-hand-shandong/swe-bench-lite-arm64 adaptation log, fix 2 / section 1): export the QT guards before every conda activate testbed."
+    },
+    {
+      "old": "conda env create -f /root/environment.yml\nconda activate testbed",
+      "new": "conda env create -f /root/environment.yml\nexport QT_XCB_GL_INTEGRATIONS=none QT_XCB_GL_INTEGRATION=none QT_QPA_PLATFORMTHEME= QT_QPA_PLATFORM=offscreen\nconda activate testbed",
+      "why": "Build-time twin of the eval.sh QT guard: today's conda solve resolves a newer qt-main whose activate.d hook references $QT_XCB_GL_INTEGRATION unbound; the RUN's `conda activate testbed` under set -u dies before the build completes (qt-main_activate.sh line 5). Anchor includes the env-create line so the .bashrc echo line is not touched."
     }
   ],
   "astropy__astropy-7746": [
@@ -2504,56 +2528,46 @@
   ],
   "pydata__xarray-4493": [
     {
-      "old": "  - libexpat=2.6.3=h5888daf_0\n",
-      "new": "",
-      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+      "old": "  - libnetcdf=4.9.2=nompi_h135f659_114",
+      "new": "  - libnetcdf=4.9.2=nompi_h135f659_114\n  - conda-forge::mpich=4.2.*",
+      "why": "After conda pin relaxation libnetcdf/hdf5 resolve to the mpi_mpich variant but no MPI runtime is present: ImportError libmpi.so.12, collected 0 items. Upstream-verified fix (green-hand adaptation log section 3, same two instances): add the conda-forge mpich runtime to the solve (pkgs/main mpich is an empty external meta-package, hence the explicit channel pin). The environment.yml heredoc inside the Dockerfile is what conda env create consumes; the context's environment.yml copy is reference-only."
     },
     {
-      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "old": "  - cdms2=3.1.5=py310h366d46e_22",
       "new": "",
-      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     },
     {
-      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13",
       "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     },
     {
-      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "old": "  - libcdms=3.1.2=h0cec689_129",
       "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
-    },
-    {
-      "old": "  - libcdms=3.1.2=h0cec689_129\n",
-      "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     }
   ],
   "pydata__xarray-5131": [
     {
-      "old": "  - libexpat=2.6.3=h5888daf_0\n",
-      "new": "",
-      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+      "old": "  - libnetcdf=4.9.2=nompi_h135f659_114",
+      "new": "  - libnetcdf=4.9.2=nompi_h135f659_114\n  - conda-forge::mpich=4.2.*",
+      "why": "After conda pin relaxation libnetcdf/hdf5 resolve to the mpi_mpich variant but no MPI runtime is present: ImportError libmpi.so.12, collected 0 items. Upstream-verified fix (green-hand adaptation log section 3, same two instances): add the conda-forge mpich runtime to the solve (pkgs/main mpich is an empty external meta-package, hence the explicit channel pin). The environment.yml heredoc inside the Dockerfile is what conda env create consumes; the context's environment.yml copy is reference-only."
     },
     {
-      "old": "  - libuuid=2.38.1=h0b41bf4_0\n",
+      "old": "  - cdms2=3.1.5=py310h366d46e_22",
       "new": "",
-      "why": "Ported from green-hand-shandong \u4fee\u590d3 batches 1-3 (glib/gtk4 chain has no compatible aarch64 combination). Verified against OUR channels (defaults + conda-forge, linux-aarch64): the pinned version is absent from BOTH. libgraphene requires libglib>=2.86.4, which drags in glib 2.86+ and an unbuildable python 3.14.0rc1 ('nothing provides _python_rc'), while gtk4, libgpg-error, libexpat and liblzma have no aarch64 build at the pinned version at all. Versions present on defaults (libuuid 1.41.5, glib 2.69.1, glib/libglib 2.78.4) are deliberately KEPT."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     },
     {
-      "old": "  - cdms2=3.1.5=py310h366d46e_22\n",
+      "old": "  - cdtime=3.1.4=py310h7a088e3_13",
       "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     },
     {
-      "old": "  - cdtime=3.1.4=py310h7a088e3_13\n",
+      "old": "  - libcdms=3.1.2=h0cec689_129",
       "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
-    },
-    {
-      "old": "  - libcdms=3.1.2=h0cec689_129\n",
-      "new": "",
-      "why": "UV-CDAT (cdms2/cdtime/libcdms) has no linux-aarch64 build -- verified PackagesNotFoundError in the build logs of all 5 xarray instances. Green-hand removed the same stack for the same reason. xarray's tests do not exercise the UV-CDAT netCDF readers."
+      "why": "UV-CDAT stack (cdms2/cdtime/libcdms) has no linux-aarch64 builds on any channel: PackagesNotFoundError kills conda env create. Upstream-verified removal (green-hand adaptation log, v3 round fix 3): optional test deps only, core xarray unaffected."
     }
   ],
   "pylint-dev__astroid-1866": [
@@ -2580,6 +2594,55 @@
       "new": "python -m pip install -U \"setuptools>=64\" wheel\npython -m pip install -e . --no-build-isolation\n",
       "why": "same PEP 660 build_editable failure at grading time",
       "file": "eval.sh"
+    }
+  ],
+  "pvlib__pvlib-python-1072": [
+    {
+      "old": "conda create -n testbed python=3.9 pandas scipy -y",
+      "new": "conda create -n testbed python=3.9 pandas scipy \"numpy<2\" -y",
+      "why": "pvlib (2023-era) uses np.Inf, removed in NumPy 2.0: conftest ImportError, module never collected. The env has no numpy pin at all (numpy flows in via pip deps), so the arm64 build resolved numpy 2.x. Pin numpy<2 in the conda create solve so every later pip install sees a satisfied numpy 1.x."
+    }
+  ],
+  "pvlib__pvlib-python-1154": [
+    {
+      "old": "conda create -n testbed python=3.9 pandas scipy -y",
+      "new": "conda create -n testbed python=3.9 pandas scipy \"numpy<2\" -y",
+      "why": "pvlib (2023-era) uses np.Inf, removed in NumPy 2.0: conftest ImportError, module never collected. The env has no numpy pin at all (numpy flows in via pip deps), so the arm64 build resolved numpy 2.x. Pin numpy<2 in the conda create solve so every later pip install sees a satisfied numpy 1.x."
+    }
+  ],
+  "pvlib__pvlib-python-1606": [
+    {
+      "old": "conda create -n testbed python=3.9 pandas scipy -y",
+      "new": "conda create -n testbed python=3.9 pandas scipy \"numpy<2\" -y",
+      "why": "pvlib (2023-era) uses np.Inf, removed in NumPy 2.0: conftest ImportError, module never collected. The env has no numpy pin at all (numpy flows in via pip deps), so the arm64 build resolved numpy 2.x. Pin numpy<2 in the conda create solve so every later pip install sees a satisfied numpy 1.x."
+    }
+  ],
+  "pvlib__pvlib-python-1707": [
+    {
+      "old": "conda create -n testbed python=3.9 pandas scipy -y",
+      "new": "conda create -n testbed python=3.9 pandas scipy \"numpy<2\" -y",
+      "why": "pvlib (2023-era) uses np.Inf, removed in NumPy 2.0: conftest ImportError, module never collected. The env has no numpy pin at all (numpy flows in via pip deps), so the arm64 build resolved numpy 2.x. Pin numpy<2 in the conda create solve so every later pip install sees a satisfied numpy 1.x."
+    }
+  ],
+  "pvlib__pvlib-python-1854": [
+    {
+      "old": "conda create -n testbed python=3.9 pandas scipy -y",
+      "new": "conda create -n testbed python=3.9 pandas scipy \"numpy<2\" -y",
+      "why": "pvlib (2023-era) uses np.Inf, removed in NumPy 2.0: conftest ImportError, module never collected. The env has no numpy pin at all (numpy flows in via pip deps), so the arm64 build resolved numpy 2.x. Pin numpy<2 in the conda create solve so every later pip install sees a satisfied numpy 1.x."
+    }
+  ],
+  "pydicom__pydicom-1139": [
+    {
+      "old": "python -m pip install pytest",
+      "new": "python -m pip install \"pytest<8\"",
+      "why": "TestBadValueRead uses nose-style setup() to set self.tag; pytest 8.0 removed nose-style setup/teardown support, so self.tag is never set: AttributeError at test_valuerep.py:228 for exactly the 2 P2P tests. Unpinned 'pip install pytest' resolved pytest 8+. Pin pytest<8 (7.4.x still honors setup() with a deprecation warning)."
+    }
+  ],
+  "pydicom__pydicom-1413": [
+    {
+      "old": "python -m pip install pytest",
+      "new": "python -m pip install \"pytest<8\"",
+      "why": "TestBadValueRead uses nose-style setup() to set self.tag; pytest 8.0 removed nose-style setup/teardown support, so self.tag is never set: AttributeError at test_valuerep.py:228 for exactly the 2 P2P tests. Unpinned 'pip install pytest' resolved pytest 8+. Pin pytest<8 (7.4.x still honors setup() with a deprecation warning)."
     }
   ]
 }
