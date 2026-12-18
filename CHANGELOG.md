@@ -1,3 +1,15 @@
+# Changelog — v1.6.9: fix dashboard template error with queued items
+
+The dashboard route's `queue_items` template context omitted `category`, but `dashboard.tera`
+(added in 1.6.8) reads `item.category` to append a category filter to its result links. Tera
+errors on a missing variable, so once any item was queued the dashboard — and the post-run
+redirect back to it — rendered "Template Rendering Error". The queue-item JSON builder is now
+`queue_item_to_json` (shared with a regression test that renders the real dashboard template
+with polyglot, AoC and SWE-bench queue items), and carries `category`.
+
+- **Versioning** — source-only change (no `docker/` inputs); `docker/runner.lock` moves to 1.6.9
+  with the unchanged docker-input hash.
+
 # Changelog — v1.6.8: SWE-bench Lite benchmark category
 
 Adds SWE-bench Lite as a third benchmark category (`Category::Sweb`, serde `"sweb"`) alongside

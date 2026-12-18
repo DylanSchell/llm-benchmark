@@ -148,20 +148,7 @@ pub async fn dashboard(
     }
 
     // Convert queue items to a simpler format for the template
-    let queue_items_simple: Vec<_> = queue_items
-        .iter()
-        .map(|item| {
-            serde_json::json!({
-                "id": item.id,
-                "status": item.status.to_string(),
-                "agent_name": item.agent_name,
-                "language": item.language,
-                "exercise": item.exercise,
-                "model": item.model,
-                "retry": item.retry
-            })
-        })
-        .collect();
+    let queue_items_simple: Vec<_> = queue_items.iter().map(queue_item_to_json).collect();
 
     // Convert active sessions to a simpler format
     let active_sessions_simple: Vec<_> = active_sessions
@@ -216,6 +203,23 @@ pub async fn dashboard(
             Html(error_html.to_string())
         }
     }
+}
+
+/// Template-facing JSON for one queue item. Shared with the dashboard template test so a
+/// field the template reads cannot go missing from this context.
+pub fn queue_item_to_json(
+    item: &crate::models::queue_item::BenchmarkQueueItem,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": item.id,
+        "status": item.status.to_string(),
+        "agent_name": item.agent_name,
+        "language": item.language,
+        "exercise": item.exercise,
+        "model": item.model,
+        "retry": item.retry,
+        "category": item.category.to_string()
+    })
 }
 
 /// Run benchmark form page.
@@ -520,4 +524,82 @@ pub fn register(app: Router<()>) -> Router<()> {
         .route("/api/active-sessions", get(get_active_sessions))
         .route("/api/models", get(fetch_models_endpoint))
         .route("/api/dashboard/completeness", get(get_completeness))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::queue_item::BenchmarkQueueItem;
+    use benchmark_types::Category;
+    use serde_json::json;
+
+    fn dashboard_ctx(queue_items: Vec<serde_json::Value>) -> tera::Context {
+        let mut ctx = tera::Context::new();
+        ctx.insert("title", &"Test");
+        ctx.insert(
+            "stats",
+            &json!({
+                "total_runs": 0,
+                "total_exercises": 0,
+                "successful_exercises": 0,
+                "success_rate": 0.0,
+                "language_stats": [],
+                "agent_stats": [],
+                "model_stats": []
+            }),
+        );
+        ctx.insert("active_runs", &0);
+        ctx.insert("active_sessions", &Vec::<serde_json::Value>::new());
+        ctx.insert("queue_items", &queue_items);
+        ctx.insert("running_count", &0);
+        ctx.insert("pending_count", &0);
+        ctx.insert("completed_count", &0);
+        ctx.insert("failed_count", &0);
+        ctx.insert("cancelled_count", &0);
+        ctx.insert("running_width", &"0.0");
+        ctx.insert("pending_width", &"0.0");
+        ctx.insert("completed_width", &"0.0");
+        ctx.insert("failed_width", &"0.0");
+        ctx.insert("cancelled_width", &"0.0");
+        ctx.insert("quick_bench", &false);
+        ctx.insert("complete_bench", &false);
+        ctx
+    }
+
+    /// A queue item rendered through the real dashboard template must not break the
+    /// dashboard: the template reads `item.category`, so the handler's JSON must carry it.
+    #[test]
+    fn dashboard_renders_a_queue_item_for_every_category() {
+        let engine = TemplateEngine::from_embedded().expect("embedded templates load");
+        for (category, expected_link) in [
+            (Category::Polyglot, None),
+            (Category::Aoc2015, Some("category=aoc2015")),
+            (Category::Sweb, Some("category=sweb")),
+        ] {
+            let item = BenchmarkQueueItem::with_category(
+                "pi".to_string(),
+                "desktop/splash-qwen4-35b".to_string(),
+                None,
+                "python".to_string(),
+                "astropy__astropy-6938".to_string(),
+                false,
+                category,
+            );
+            let html = engine
+                .tera
+                .render(
+                    "dashboard.tera",
+                    &dashboard_ctx(vec![queue_item_to_json(&item)]),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("dashboard must render with a {category} queue item: {e}")
+                });
+            match expected_link {
+                Some(link) => assert!(html.contains(link), "missing {link} link for {category}"),
+                None => {
+                    assert!(!html.contains("category=aoc2015") && !html.contains("category=sweb"))
+                }
+            }
+        }
+    }
 }
