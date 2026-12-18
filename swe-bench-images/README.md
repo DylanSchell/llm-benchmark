@@ -114,6 +114,97 @@ The images were pushed to `registry.schell.io/sweb.eval.arm64.<iid>:latest`, and
 the resolved set matches the expected outcomes from the upstream
 `swe-bench-lite-arm64` adaptation log.
 
+## Validation (full set, 2026-12-18)
+
+All 323 Lite instances validated in both directions (oracle = gold patch
+applied; negative = base commit): `work/validation-verdicts.tsv` is the record
+(`iid<TAB>oracle<TAB>negative<TAB>verdict<TAB>utc`). Tally: **319 OK ·
+3 OK-ORACLE-ONLY · 1 MISMATCH**.
+
+- `OK-ORACLE-ONLY` (`psf/requests` 863/1963/2674): the official
+  `FAIL_TO_PASS` lists no longer discriminate -- every F2P test passes on the
+  base commit against a faithful pinned httpbin. Methodology and per-instance
+  evidence: `docs/stale-f2p-requests.md`. Oracle direction passes; the
+  negative column reads `STALE-F2P`, which is a recorded fact, not a failure.
+- `MISMATCH` (`pyvista__pyvista-4315`): the image's VTK build does not export
+  `vtkCompositePolyDataMapper2`, so the test import fails in both directions
+  and the gold patch cannot resolve. Accepted as a broken oracle. Note this
+  does *not* prove the instance unsolvable -- a sufficiently clever agent
+  could in principle restore the symbol (e.g. by changing the installed VTK)
+  -- so it stays in the set as a discriminating instance whose gold patch is
+  not a solution.
+- The six-instance rebuild also fixed a real image bug: the Dockerfiles used
+  non-editable `pip install .`, leaving an unpatched site-packages copy that
+  shadowed the checkout, so the gold patch never reached the code under test
+  (both directions UNRESOLVED, independent of httpbin). All six now use
+  `pip install -e .`; the fixes live in `config/extra-fixes.json`.
+- Registry digests verified against the local validated builds on 2026-12-18
+  (skopeo + registry `Docker-Content-Digest`): 7/7 MATCH, all `arm64/linux`.
+- The verdict record lives under `work/`, which is gitignored: copy it out
+  (or commit a snapshot under `docs/`) if the record must survive a `clean`.
+
+## The psf/requests httpbin dependency
+
+Six instances exercise `requests` against `httpbin.org`. Live httpbin.org has
+drifted (and its serving chain causes a TLS artifact on 2674's base), so
+validation used a hermetic stand-in:
+
+- **In cluster (preferred):** `registry.schell.io/httpbin:latest` --
+  self-hosted `postmanlabs/httpbin` pinned to commit `d6828c35` (build recipe
+  and rationale: `../httpbin/README.md`), served under host `httpbin.org`
+  (self-signed leaf; the CA is baked into the six images) and under
+  `httpbin.schell.io` (public Let's Encrypt cert) for general use.
+- **Local fallback:** `../mock-httpbin/` -- stdlib mock with the same PKI and
+  trust shape, zero dependencies.
+- Trust bake inside the six images, all four layers proven in-image:
+  `REQUESTS_CA_BUNDLE`, the system trust store, `SSL_CERT_FILE` (conda
+  OpenSSL's compile-time cafile), and appends to `certifi.where()` /
+  `requests.certs.where()` (the bundled cacert wins over `SSL_CERT_FILE`).
+- Local hermetic runs: `EXTRA_RUN_ARGS="--add-host httpbin.org:172.17.0.1"`
+  (Docker Desktop resolves `host-gateway` to an unroutable IPv6 ULA; use the
+  bridge gateway).
+
+## Notes for harness integration
+
+What works and what doesn't, so the future `httpbin` config block does not
+re-derive them:
+
+- The harness must inject `--add-host httpbin.org:<addr>` into exercise
+  containers; resolve `<addr>` at startup from the ingress status address --
+  **never hardcode**: it has moved (`192.168.213.133` -> `192.168.112.98`).
+  Mirror the dependency-mirror probe pattern; a dead stand-in should cost a
+  startup message, not a silently wrong run.
+- Do not point these six instances at live httpbin.org: fixture drift makes
+  the negative direction meaningless (863/1963/2674), and 2674's base-vs-live
+  "failure" is a TLS chain artifact, not instance behavior.
+- A mocked/self-hosted run is not the same measurement as an unmocked one;
+  keep that caveat in any published numbers (`../httpbin/README.md`).
+- `OK-ORACLE-ONLY` rows: the negative column is `STALE-F2P` by design --
+  downstream graders must not read it as a discrimination failure.
+- matplotlib cross-arch rasterization noise is handled by per-arch P2P
+  removals in `config/p2p-overrides.json` (grade.py itself stays strict);
+  pyvista remains the only MISMATCH.
+- Re-validation: `./validate-batches.sh` skips rows with a final verdict;
+  `EXTRA_RUN_ARGS` word-splits into `docker run`; positional IIDs drive
+  `work/instances.run.txt` for grading -- a stale `work/instances.txt` once
+  produced spurious UNKNOWN verdicts.
+
+## Tooling: solve-missing.py
+
+Derives aarch64-missing conda package removals by trial-solving each
+instance's `environment.yml` in a throwaway container, and records them as
+`{old, new, why}` entries in `config/extra-fixes.json` (data, not code, so
+they survive context regeneration). Adapted from green-hand's
+`fix-env-missing.py` with two deliberate differences, documented in the module
+docstring: fixes are emitted as extra-fixes entries instead of edited
+Dockerfiles, and the solver runs against the official channels this pipeline
+builds with, not a mirror.
+
+```bash
+python3 solve-missing.py --tasks-root work/tasks/tasks \
+    --fixes config/extra-fixes.json [--dry-run] IID [IID ...]
+```
+
 ## Layout
 
 ```
@@ -121,10 +212,15 @@ swe-bench-images/
   build-images.sh        # the orchestrator (all stages + subcommands)
   select-instances.py    # dataset/ids/instances -> instance-id list (stdlib yaml-ish parse)
   convert.py             # amd64 Dockerfile -> arm64 (the ported recipe)
+  solve-missing.py       # derive aarch64-missing conda removals -> extra-fixes.json
   grade.py               # grade golden-check eval logs vs tests.json -> RESOLVED/UNRESOLVED
+  validate-images.sh     # per-instance oracle/negative validation driver
+  validate-batches.sh    # batch driver; skips rows with a final verdict
+  docs/                  # findings, incl. the stale-F2P record
   config/
     defaults.env         # pinned TASKS_REF, image naming, registry, timeouts
     extra-fixes.json     # per-instance documented adaptations (data, not code)
+    p2p-overrides.json   # per-arch P2P removals (cross-arch rasterization noise)
   instances/
     pilot3.txt           # the validated pilot set
   .gitignore             # ignores work/ and __pycache__/
