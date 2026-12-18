@@ -86,5 +86,12 @@ docker run -d --name mock-httpbin -p 443:443 \
   -v "$PWD/certs/httpbin.org.key:/opt/mock-httpbin/certs/key.pem:ro" \
   mock-httpbin python3 /opt/mock-httpbin/mock_httpbin.py 443
 # exercise containers get trust baked in (REQUESTS_CA_BUNDLE) and discovery
-# via --add-host httpbin.org:<ingress IP>; nothing else to install.
+# via --add-host httpbin.org:<addr>; nothing else to install.
+# The requests suite talks PLAIN HTTP on :80 for most endpoints (and TLS on
+# :443 for the rest), so the mock must be reachable on BOTH ports: locally
+# run it twice (-p 80:80 and -p 443:443); in the cluster the ingress serves
+# :80 and :443 for the host rule and proxies both to the pod.
+# On Docker Desktop, host-gateway can resolve to an unroutable IPv6 alias --
+# use the bridge gateway IPv4 (172.17.0.1) for local --add-host values.
+# In the cluster the harness injects the ingress IP instead.
 ```
