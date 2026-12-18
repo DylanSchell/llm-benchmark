@@ -3,12 +3,22 @@
 {% block title %}Compare Models - LLM Benchmark{% endblock %}
 
 {% block content %}
+{% set cur_cat = category | default(value="exercism") %}
 <div class="container">
     <h2 style="margin-bottom: 1.5rem;">Compare Models</h2>
 
     <!-- Selectors -->
     <div class="card" style="margin-bottom: 1rem;">
         <form method="get" action="/compare" style="display: flex; gap: 1rem; flex-wrap: wrap; align-items: flex-end;">
+            <div class="form-group" style="margin-bottom: 0; min-width: 200px;">
+                <label for="select-category">Category</label>
+                <select id="select-category" name="category" onchange="this.form.submit()">
+                    <option value="exercism" {% if cur_cat == "exercism" %}selected{% endif %}>Exercism</option>
+                    <option value="aoc2015" {% if cur_cat == "aoc2015" %}selected{% endif %}>AoC 2015</option>
+                    <option value="sweb" {% if cur_cat == "sweb" %}selected{% endif %}>SWE-bench Lite</option>
+                </select>
+            </div>
+
             <div class="form-group" style="margin-bottom: 0; min-width: 250px;">
                 <label for="select-a">Run A</label>
                 <select id="select-a" name="a">
@@ -57,7 +67,7 @@
         <div class="stats-grid">
             <div class="stat-card">
                 <div class="stat-value">{{ row_count }}</div>
-                <div class="stat-label">Exercises Compared</div>
+                <div class="stat-label">{{ unit_label | default(value="Exercises") }} Compared</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value">{{ a_faster_count }}</div>

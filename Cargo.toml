@@ -60,7 +60,7 @@ name = "llm-benchmark"
 path = "src/main.rs"
 
 [workspace.package]
-version = "1.6.7"
+version = "1.6.8"
 edition = "2021"
 authors = ["llm-benchmark contributors"]
 license = "MIT"

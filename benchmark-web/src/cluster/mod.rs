@@ -43,6 +43,9 @@ pub struct PodSandboxConfig {
     pub environment: HashMap<String, String>,
     /// Maven/Gradle mirror to inject into the pod. `None` is the unmirrored run.
     pub dependency_mirror: Option<PodDependencyMirror>,
+    /// The tests' httpbin host mapped to the pinned stand-in through the pod's
+    /// `hostAliases`. `None` emits no hostAliases entry.
+    pub httpbin: Option<benchmark_core::httpbin::HttpbinMapping>,
 }
 
 /// The cluster-side dependency mirror: a URL the pod reaches and assets the app tars in.
@@ -139,6 +142,7 @@ impl PodSandboxConfig {
             per_command_timeout: 600,
             environment,
             dependency_mirror: None,
+            httpbin: None,
         }
     }
 
@@ -152,6 +156,15 @@ impl PodSandboxConfig {
         self.environment
             .insert("LLMB_DEP_MIRROR_URL".to_string(), mirror.url.clone());
         self.dependency_mirror = Some(mirror);
+        self
+    }
+
+    /// Map the tests' httpbin host to the pinned stand-in through the pod's hostAliases.
+    pub fn with_httpbin(
+        mut self,
+        mapping: Option<benchmark_core::httpbin::HttpbinMapping>,
+    ) -> Self {
+        self.httpbin = mapping;
         self
     }
 }
@@ -249,6 +262,7 @@ impl PodSandboxFactory {
             job_timeout_secs: self.config.job_timeout_secs,
             job_ttl_secs: self.config.job_ttl_secs,
             environment: &self.config.environment,
+            httpbin: self.config.httpbin.as_ref(),
         };
         let manifest =
             job::build_job(&spec).context("failed to build the exercise Job manifest")?;
@@ -736,6 +750,7 @@ mod tests {
             per_command_timeout: 120,
             environment: HashMap::new(),
             dependency_mirror: None,
+            httpbin: None,
         };
         let factory = PodSandboxFactory::new(cfg)
             .await
@@ -796,6 +811,7 @@ mod tests {
             per_command_timeout: 120,
             environment: HashMap::new(),
             dependency_mirror: None,
+            httpbin: None,
         };
         let factory = Arc::new(
             PodSandboxFactory::new(cfg)
@@ -885,6 +901,7 @@ mod tests {
                 assets_dir: assets,
                 probe_url: std::env::var("LLMB_MIRROR_PROBE_URL").ok(),
             }),
+            httpbin: None,
         };
         let factory = PodSandboxFactory::new(cfg)
             .await

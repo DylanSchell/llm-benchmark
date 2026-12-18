@@ -55,9 +55,11 @@ The runner image is built and versioned independently of the binaries; see
 | `benchmark-cli` | One-shot CLI runner | `RunArgs`, `runner::create_agent` |
 | `benchmark-web` | Axum dashboard | `AppState`, services, routes, `cluster` (Job + kube exec), `metrics`, `assets` |
 | `crates/benchmark-types` | Shared types, no I/O | `config`, `exercise`, `agent`, `exercise_source`, `cancellation`, `reasoning`, `model`, `util` |
-| `crates/benchmark-core` | Execution engine | `docker`, `sandbox`, `exercise_runner`, `agent`, `endpoint`, `parallel`, `persistence` |
+| `crates/benchmark-core` | Execution engine | `docker`, `sandbox`, `exercise_runner`, `agent`, `endpoint`, `httpbin`, `sweb_runner`, `sweb_grade`, `parallel`, `persistence` |
 | `crates/benchmark-exercises` | Embedded exercise bundle | `EmbeddedSource` (`rust-embed`), `build.rs` |
 | `crates/benchmark-exercises-build` | Build-time exercise assembler | fetch, prune, lock, verify |
+| `crates/benchmark-sweb` | Embedded SWE-bench Lite bundle | `EmbeddedSource` (`rust-embed`), `build.rs` |
+| `crates/benchmark-sweb-build` | Build-time SWE-bench Lite assembler | fetch from `TASKS_REF`, lock, verify |
 | `benchmark-reporter` | Markdown report generator | `ReportArgs` |
 | `benchmark-token-report` | Token statistics report | `TokenReportArgs` |
 
@@ -79,7 +81,7 @@ AppState (routes/mod.rs)
 └── metrics: Metrics                Prometheus counters (metrics.rs)
 
 models/     session.rs, queue.rs, queue_item.rs, status.rs
-routes/     benchmark.rs, compare.rs, exercise.rs, queue.rs, result.rs, results.rs, scoring.rs
+routes/     benchmark.rs, compare.rs, exercise.rs, queue.rs, result.rs, results.rs, scoring.rs, sweb.rs
 services/   session_manager.rs, benchmark_executor.rs, queue_processor.rs,
             result_service.rs, benchmark_service.rs
 assets.rs   templates + static files embedded with rust-embed
@@ -140,12 +142,17 @@ crates/benchmark-core/src/
   docker/{client,stream_parser,watchdog}.rs
   sandbox.rs              # Sandbox/SandboxFactory trait, DockerSandbox
   endpoint.rs              # local model-server discovery
+  httpbin.rs              # host-DNS resolution of the pinned httpbin stand-in address
+  sweb_runner.rs          # SWE-bench Lite: materialize, run_eval_and_grade, SwebRunner
+  sweb_grade.rs           # Rust port of grade.py (sympy/pytest/django, strict F2P)
   model_load.rs            # pre-exercise "is the model resident?" gate
   parallel/mod.rs          # ParallelExecutor (semaphore)
   persistence/mod.rs       # ResultPersister, ResultSummary
 
 crates/benchmark-exercises/       # rust-embed over the staged bundle
 crates/benchmark-exercises-build/ # fetch + prune + lock + verify
+crates/benchmark-sweb/            # rust-embed over the staged SWE-bench Lite bundle
+crates/benchmark-sweb-build/      # fetch from TASKS_REF + lock + verify
 ```
 
 Everything under `target/exercises-bundle/` is generated; third-party exercise content is never
@@ -206,6 +213,33 @@ stages a pruned copy of the pinned Exercism tracks and records non-default file 
 permissions. At run time `exercise_files.rs` writes the files into a fresh temp directory, applies
 those modes, withholds the reference solution, and mounts that directory into the container.
 
+### SWE-bench Lite
+
+SWE-bench Lite is its own category (`Category::Sweb`, serde `"sweb"`), isolated from Exercism and
+AoC 2015: queue items carry `category = sweb`, results are namespaced under
+`results/{agent}-{model}/sweb/`, and scoring/compare views select one category at a time.
+
+Each instance runs in its own per-instance task image (`[<registry>/]<sweb.image_prefix><instance_id>:<image_tag>`)
+instead of the shared runner image. The harness materializes the instance's assets from the
+embedded bundle (`problem_statement.md`, `eval.sh`, `tests.json`, `gold.patch`) into a temp host
+dir mounted at `/workspace`; the repository lives at `/testbed` inside the image. The agent edits
+`/testbed`, then `eval.sh` — which applies the test patch itself — runs and its output is graded by
+the Rust port of `grade.py` against `tests.json` (`FAIL_TO_PASS` / `PASS_TO_PASS`, strict F2P,
+ANSI stripping, `>>>>> End Test Output` sentinel). The reference agent applies `gold.patch` first;
+`pyvista__pyvista-4315` is included but explicitly not graded (its oracle is known-broken) and is
+excluded from scoring.
+
+Agents are injected the same way as Exercism: locally, `DockerConfig.agent_image` makes the
+session container pull `/opt/pi` + `/opt/agent-ext` out of the agent image and install them into
+the task image (the session container is persistent, so edits survive to `eval.sh`); in cluster
+mode the Job's initContainer copies them into `/agent` and `/agent-ext`.
+
+**httpbin mapping.** Six `psf/requests` instances call `httpbin.org`; live httpbin.org has drifted
+and produces false positives, so runs must reach the pinned stand-in. `benchmark-core/src/httpbin.rs`
+resolves its address once at startup by a host-side DNS lookup of `docker.httpbin.resolve_from`
+(`httpbin.schell.io`) and never hardcodes it; the mapping is a `docker run --add-host <host>:<addr>`
+flag locally and a pod `hostAliases` entry in cluster mode. Injected always (not category-gated).
+
 ### Endpoint resolution
 
 `benchmark-core/src/endpoint.rs` runs once at startup. If `inference_endpoint` is configured it is
@@ -256,19 +290,22 @@ out-earned a flawless one on speed. Inside a tier the composite is `0.95·speed 
 `0.70·correctness + 0.25·speed + 0.05·tokens` below the tier boundary: model time decides, and the
 whole token range is worth less than a 5% difference in it.
 
-The success-rate denominator is the authoritative expected-exercise list from `ExerciseRunner`, never
+The success-rate denominator is the authoritative expected set for the selected category, never
 the cached set, so skipping exercises cannot flatter a model; speed and token scores average over
 successful runs only, so a failure costs a model correctness once rather than correctness and speed.
+The category (`exercism` default, `aoc2015`, `sweb`) selects both the rows and the denominator:
+Exercism's exercise set, the 25 AoC days, or the 323 SWE-bench Lite instances minus the not-graded
+`pyvista__pyvista-4315`. Categories never mix; `quick` is an Exercism-only subset.
 `total_duration` is wall time summed over every attempt, the same set `total_tokens` counts, and
 `total_model_time`/`total_tool_time` are reported separately; the ranking table prints the split,
 where seeing both is the point: the
 percentage says how fast a model was on what it passed, the time says what the run cost.
-Two kinds of result are excluded from both functions. AoC 2015 days are not exercises on a track, so
-their successes cannot be counted against an Exercism denominator. The reference agent's baselines are
-excluded for a sharper reason: it copies the track's solution and calls no model, so it is always
-correct and always fast — left in, it would sit on top of the perfect tier *and* set the duration
-every scored model is measured against. Both rules are predicates on `IndividualResult`
-(`is_aoc2015`, `is_reference_agent`) so the compare view can share the one it needs. The constants and
+Results from another category are excluded from the view (AoC days and SWE-bench instances never
+count against an Exercism denominator). The reference agent's baselines are excluded for a sharper
+reason: it copies the track's solution (or applies `gold.patch` for SWE-bench) and calls no model,
+so it is always correct and always fast — left in, it would sit on top of the perfect tier *and* set
+the duration every scored model is measured against. Both rules are predicates on `IndividualResult`
+(`is_aoc2015`, `is_sweb`, `is_reference_agent`) so the compare view can share them. The constants and
 the reasoning for each weight are in `result_service/scoring.rs`.
 
 ---

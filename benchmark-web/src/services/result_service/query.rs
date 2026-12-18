@@ -126,6 +126,7 @@ impl ResultService {
         for c in cats {
             let label = match c.as_str() {
                 "aoc2015" => "AoC 2015".to_string(),
+                "sweb" => "SWE-bench Lite".to_string(),
                 "polyglot" => "Exercism / Polyglot".to_string(),
                 other => other.to_string(),
             };

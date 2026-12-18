@@ -9,6 +9,7 @@ pub mod queue;
 pub mod result;
 pub mod results;
 pub mod scoring;
+pub mod sweb;
 
 use crate::assets::Templates;
 use aoc::register as register_aoc;
@@ -22,6 +23,7 @@ use result::register as register_result;
 use results::register as register_results;
 use scoring::register as register_scoring;
 use std::sync::Arc;
+use sweb::register as register_sweb;
 use tera::Tera;
 
 /// Application state shared across all handlers.
@@ -147,6 +149,7 @@ pub fn build_router(state: AppState, templates: TemplateEngine) -> Router<()> {
             }),
         )
         .merge(register_aoc(Router::new()))
+        .merge(register_sweb(Router::new()))
         .merge(register_benchmark(Router::new()))
         .merge(register_compare(Router::new()))
         .merge(register_exercise(Router::new()))

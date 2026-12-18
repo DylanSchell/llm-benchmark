@@ -8,6 +8,7 @@ use crate::services::queue_processor::QueueProcessor;
 use crate::services::result_service::ResultService;
 use crate::services::session_manager::SessionManager;
 use benchmark_core::exercise_runner::ExerciseRunner;
+use benchmark_types::sweb_source::SwebSource;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -115,6 +116,19 @@ impl BenchmarkService {
     ) -> Vec<BenchmarkQueueItem> {
         self.queue_processor
             .schedule_aoc(agent_name, days, model, thinking_level, user, retry)
+    }
+
+    /// Schedule a SWE-bench Lite run: one queue item per selected instance.
+    pub fn schedule_sweb(
+        &self,
+        agent_name: String,
+        instances: Vec<String>,
+        model: String,
+        thinking_level: Option<String>,
+        retry: bool,
+    ) -> Vec<BenchmarkQueueItem> {
+        self.queue_processor
+            .schedule_sweb(agent_name, instances, model, thinking_level, retry)
     }
 
     /// Cancel a queue item.
@@ -285,33 +299,68 @@ impl BenchmarkService {
         model: Option<&str>,
         exercise: Option<&str>,
         quick_only: bool,
+        category: Option<&str>,
     ) -> Vec<crate::services::result_service::ScoredResult> {
         self.result_service
-            .calculate_scores(language, agent, model, exercise, quick_only)
+            .calculate_scores(language, agent, model, exercise, quick_only, category)
     }
 
-    /// Get aggregated model scores.
+    /// Get aggregated model scores for one category.
     ///
-    /// The success-rate denominator is the complete expected benchmark set,
-    /// derived from the exercise runner (not from cached results), so a model
-    /// that skips exercises is properly penalized. Mirrors get_completeness_info.
+    /// The success-rate denominator is the complete expected set of the
+    /// selected category, derived from its authoritative source (not from
+    /// cached results), so a model that skips exercises is properly penalized.
+    /// `category == None` is Exercism; `Some("aoc2015")` and `Some("sweb")`
+    /// score their own category and never each other's. Mirrors
+    /// get_completeness_info.
     pub fn get_model_scores(
         &self,
         language: Option<&str>,
         agent: Option<&str>,
         quick_only: bool,
+        category: Option<&str>,
     ) -> Vec<crate::services::result_service::ModelScore> {
-        // Build the authoritative expected exercise set from the exercise runner.
         let mut expected: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for lang in self.exercise_runner.get_available_languages() {
-            let exercises = self.exercise_runner.get_exercises_for_language(&lang);
-            if !exercises.is_empty() {
-                expected.insert(lang, exercises);
+        match category {
+            Some("aoc2015") => {
+                // One expected entry per AoC 2015 puzzle day.
+                let days: Vec<String> = benchmark_aoc2015::days()
+                    .into_iter()
+                    .map(|d| format!("day{d:02}"))
+                    .collect();
+                if !days.is_empty() {
+                    expected.insert("aoc2015".to_string(), days);
+                }
+            }
+            Some("sweb") => {
+                // Every Lite instance except the ones explicitly not graded
+                // (the known-broken pyvista oracle): they can never pass, so
+                // counting them would make the perfect tier unreachable.
+                let instances: Vec<String> = benchmark_sweb::EmbeddedSource::new()
+                    .instance_ids()
+                    .into_iter()
+                    .filter(|id| !benchmark_core::sweb_runner::is_not_graded(id))
+                    .collect();
+                if !instances.is_empty() {
+                    expected.insert(
+                        benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
+                        instances,
+                    );
+                }
+            }
+            _ => {
+                // Build the authoritative expected exercise set from the exercise runner.
+                for lang in self.exercise_runner.get_available_languages() {
+                    let exercises = self.exercise_runner.get_exercises_for_language(&lang);
+                    if !exercises.is_empty() {
+                        expected.insert(lang, exercises);
+                    }
+                }
             }
         }
         self.result_service
-            .get_model_scores(language, agent, quick_only, &expected)
+            .get_model_scores(language, agent, quick_only, category, &expected)
     }
 
     /// Get completeness info for dashboard filtering.

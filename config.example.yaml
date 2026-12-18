@@ -108,6 +108,37 @@ docker:
   # Before the first container starts the harness GETs the probe URL (derived from `url`) and refuses the run if the
   # mirror is down, so a dead mirror costs a startup message instead of an exercise.
 
+  # Mapping of the SWE-bench tests' httpbin.org host to the pinned httpbin stand-in
+  # (registry.schell.io/httpbin, served under httpbin.org and httpbin.schell.io). Six
+  # psf/requests instances call httpbin.org; live httpbin.org has drifted and makes 863/1963
+  # pass at base (false positives), so runs must reach the stand-in. On by default and injected
+  # always — the stand-in is deployed, and a task that never calls httpbin is unaffected.
+  #
+  # The address is resolved at startup by a host-side DNS lookup of `resolve_from` (the ingress
+  # addresses; it has moved before, so never hardcode one). Locally the mapping is a
+  # `docker run --add-host` flag; in cluster mode it is a pod hostAliases entry. A failed
+  # resolve logs a startup warning and injects nothing rather than silently hitting live httpbin.
+  # httpbin:
+  #   enabled: true
+  #   host: "httpbin.org"
+  #   resolve_from: "httpbin.schell.io"
+  #   # Explicit override for hermetic local runs (Docker bridge gateway):
+  #   # address: "172.17.0.1"
+
+# SWE-bench Lite (category `sweb`).
+#
+# Each instance runs in its own task image (registry.schell.io/sweb.eval.arm64.<instance>:latest),
+# not the shared runner image. The agent (pi) is injected at runtime from sandbox.agent_image
+# locally as well as in cluster mode. The registry-qualified name is used in cluster mode; local
+# docker can use a bare name.
+sweb:
+  image_prefix: "sweb.eval.arm64."
+  registry: ""            # e.g. "registry.schell.io"; empty = bare image name
+  image_tag: "latest"
+  # Seconds allowed for the official eval.sh (pip install -e . + full pytest). Default 1800,
+  # matching GOLDEN_EVAL_TIMEOUT in swe-bench-images.
+  eval_timeout_secs: 1800
+
 # Exercise configuration
 # There is none: exercises are embedded in the binary, and the language and exercise to run are
 # chosen with the `--language` / `--exercise` flags (or the dashboard).

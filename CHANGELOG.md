@@ -1,3 +1,39 @@
+# Changelog — v1.6.8: SWE-bench Lite benchmark category
+
+Adds SWE-bench Lite as a third benchmark category (`Category::Sweb`, serde `"sweb"`) alongside
+Exercism and AoC 2015. The 323-instance bundle is embedded at build time from the pinned
+`swe-bench.manifest.yaml` (`TASKS_REF`); the instance list (`swe-bench-instances.txt`) and asset
+lock (`swe-bench.lock.yaml`) are committed, and third-party assets are not.
+
+- **Per-instance execution** — each instance runs in its own task image
+  `[<registry>/]<sweb.image_prefix><instance>:<sweb.image_tag>` (default prefix
+  `sweb.eval.arm64.`; cluster runs use the registry-qualified `registry.schell.io/...` name).
+  Assets (`problem_statement.md`, `eval.sh`, `tests.json`, `gold.patch`) are mounted at
+  `/workspace`; commands run in `/testbed` inside the image. Local docker uses a persistent session
+  container (`docker exec`) so edits survive to `eval.sh`; cluster uses one Job per instance.
+- **Grading** — Rust port of `grade.py` (`crates/benchmark-core/src/sweb_grade.rs`): sympy/pytest/django
+  runners, strict `FAIL_TO_PASS`, `PASS_TO_PASS` missing-test tolerance, ANSI stripping, and the
+  `>>>>> End Test Output` sentinel; unit tests cover real validation logs. `eval.sh` applies the
+  test patch itself — the harness does not pre-apply it; only the reference agent applies
+  `gold.patch` first. `pyvista__pyvista-4315` is included but not graded (known-broken oracle) and is
+  excluded from scoring. `psf/requests` 863/1963/2674 carry stale-F2P notes; their negative-column
+  results are not agent-grading failures.
+- **Agents** — `Agent::run_sweb` for the reference and pi adapters. Locally pi is injected from
+  `sandbox.agent_image` into the task image (`/opt/pi`, `/opt/agent-ext`, `HOME=/home/runner`); in
+  cluster mode the Job's initContainer injects it as before.
+- **Web** — `/run-sweb` form, `GET /api/sweb/instances`, `POST /api/sweb/queue/schedule`;
+  `execute_sweb` persists `AgentResult(category = sweb)` under `results/{agent}-{model}/sweb/`.
+- **Category-aware scoring** — `/scoring` and `/compare` gain a category selector
+  (`exercism` default, `aoc2015`, `sweb`). Categories never mix; the `sweb` denominator is the 323
+  instances minus the not-graded one; `quick` is an Exercism-only subset. The scoring legend,
+  `docs/API.md`, `docs/ARCHITECTURE.md` and `docs/RESULT_FORMAT.md` stay in sync.
+- **httpbin mapping** — `docker.httpbin` (on by default, injected always, not category-gated):
+  `httpbin.org` is mapped to the pinned stand-in whose address is resolved at startup by host-side
+  DNS of `httpbin.schell.io` (never hardcoded; explicit `address` override for hermetic local runs).
+  Local docker gets `--add-host httpbin.org:<addr>`; cluster pods get a `hostAliases` entry.
+- **Versioning** — source-only change (no `docker/` inputs); `docker/runner.lock` moves to 1.6.8
+  with the unchanged docker-input hash. Existing Exercism and AoC flows are unchanged.
+
 # Changelog — v1.6.7: raise pi's output cap, upgrade pi, drop unused deps
 
 The benchmark's generated `models.json` set `contextWindow` but not `maxTokens`, so pi applied its

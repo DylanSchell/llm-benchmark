@@ -4,6 +4,9 @@
 > The benchmark also ships a **separate Advent of Code 2015 category** (`aoc2015`) — 25 puzzle
 > days with a vendored generator/validator, not Exercism exercises. See
 > [`docs/specs/aoc2015-benchmark.md`](specs/aoc2015-benchmark.md).
+> A third category, **SWE-bench Lite** (`sweb`), has its own membership list
+> (`swe-bench-instances.txt`, 323 instances) and assets fetched at build time from `swe-bench.manifest.yaml`;
+> see [`docs/specs/swe-bench-lite.md`](specs/swe-bench-lite.md).
 
 The benchmark embeds a curated subset of [Exercism](https://exercism.org) practice exercises.
 What ships is declared in `exercises.manifest.yaml`: each track lists the exercises to

@@ -375,6 +375,50 @@ impl QueueProcessor {
         items
     }
 
+    /// Schedule a SWE-bench Lite run: one queue item per selected instance, all with
+    /// `category = Sweb` and `language = python`. Instances run sequentially.
+    pub fn schedule_sweb(
+        &self,
+        agent_name: String,
+        instances: Vec<String>,
+        model: String,
+        thinking_level: Option<String>,
+        retry: bool,
+    ) -> Vec<BenchmarkQueueItem> {
+        let mut items = Vec::new();
+        let existing = self.queue.get_pending_items();
+        let existing_keys: std::collections::HashSet<(String, String, String)> = existing
+            .iter()
+            .map(|i| (i.agent_name.clone(), i.language.clone(), i.exercise.clone()))
+            .collect();
+
+        for instance in instances {
+            let key = (
+                agent_name.clone(),
+                benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
+                instance.clone(),
+            );
+            if !retry && existing_keys.contains(&key) {
+                debug!("Skipping SWE-bench instance {instance} (already in queue)");
+                continue;
+            }
+            let item = BenchmarkQueueItem::with_category(
+                agent_name.clone(),
+                model.clone(),
+                thinking_level.clone(),
+                benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
+                instance,
+                retry,
+                benchmark_types::Category::Sweb,
+            );
+            items.push(item);
+        }
+
+        self.queue.add_all(items.clone());
+        info!("Scheduled {} SWE-bench queue items", items.len());
+        items
+    }
+
     /// Load the duration (in milliseconds) from a previous result file.
     /// Returns 0 if no previous result exists or the file cannot be parsed.
     fn load_previous_duration_ms(

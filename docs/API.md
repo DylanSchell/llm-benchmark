@@ -39,11 +39,12 @@ Every route, in router order.
 | GET | `/` | `dashboard` | Dashboard: recent results, active runs |
 | GET | `/run` | `run_form` | Form to schedule benchmark runs |
 | GET | `/run-aoc` | `run_aoc_form` | Form to schedule Advent of Code 2015 runs |
+| GET | `/run-sweb` | `run_sweb_form` | Form to schedule SWE-bench Lite runs |
 | GET | `/benchmark/{id}` | `view_benchmark` | Live view of one session, including its SSE stream |
 | GET | `/test` | `test_page` | Test/scratch page |
 | GET | `/results` | `results_page` | Results browser |
-| GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score |
-| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=wall|model|tool|tokens|turns|toolcalls`). `speed` is accepted as the legacy wall-time alias. Exercism only: AoC 2015 results are neither rows nor selectable models |
+| GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score. `?category=exercism|aoc2015|sweb` selects the category (default `exercism`) |
+| GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=wall|model|tool|tokens|turns|toolcalls&category=exercism|aoc2015|sweb`). `speed` is accepted as the legacy wall-time alias. Categories never mix: the default Exercism view excludes AoC 2015 and SWE-bench Lite results, and the `aoc2015`/`sweb` views keep only their own category |
 | GET | `/exercise-detail` | `exercise_detail` | Exercise detail (legacy) |
 | GET | `/results/{agent}/{model}/{lang}/{ex}` | `result_detail_page` | One result, full detail |
 | GET | `/results/{agent}/{model}/{lang}/{ex}/trace` | `result_detail_trace` | The agent trace for one result |
@@ -104,6 +105,22 @@ has for checking its progress — it never sees the generator or the solver.
 `days` (repeated, or empty for all), `user` (seed, default `benchmark`) and
 `retry`. One queue item is created per selected day.
 
+### SWE-bench Lite
+
+| Method | Path | Handler | Returns |
+|---|---|---|---|
+| GET | `/run-sweb` | `run_sweb_form` | SWE-bench Lite run form (page) |
+| GET | `/api/sweb/instances` | `get_sweb_instances` | `["astropy__astropy-6938", …]` (the embedded 323-instance bundle) |
+| POST | `/api/sweb/queue/schedule` | `schedule_sweb` | `{status, count, items}` |
+
+`/api/sweb/queue/schedule` accepts a form with `agent`, `model`, `thinking_level`,
+`instances` (repeated; at least one required) and `retry`. One queue item is created
+per instance, with `category = sweb` and `language = python`. Each run executes in its
+own per-instance task image (`registry.schell.io/sweb.eval.arm64.<iid>:latest` in the
+cluster; a bare image name locally), lets the agent edit `/testbed`, runs the official
+`eval.sh` and grades its output. Results land under
+`results/{agent}-{model}/sweb/result_{agent}_python_{instance}.json`.
+
 ### Results
 
 | Method | Path | Handler | Returns |
@@ -129,7 +146,11 @@ has for checking its progress — it never sees the generator or the solver.
 | GET | `/api/scored-results` | `get_scored_results` | `{"results": […], "total": N, "filters": {…}}` |
 | GET | `/api/model-scores` | `get_model_scores` | `{"scores": […], "filters": {…}}` |
 
-Both accept `language`, `agent` and `quick` filters. `/api/model-scores` returns models already in
+Both accept `language`, `agent`, `quick` and `category` filters. `category` is
+`exercism` (default), `aoc2015`, or `sweb`; categories never mix. The expected-set
+denominator is per category: the Exercism exercise set, the 25 AoC 2015 days, or the
+323 SWE-bench Lite instances minus the known-broken `pyvista__pyvista-4315` (not graded).
+`quick` is an Exercism subset and is ignored in the other categories. `/api/model-scores` returns models already in
 rank order — `perfect: true` (every expected exercise passed) first, then `avg_composite_score`
 descending — because ranking is tiered, `avg_composite_score` is comparable only within a tier. Model
 speed and token scores are ratios to the best successful run of each exercise, measured on model time
@@ -137,8 +158,8 @@ speed and token scores are ratios to the best successful run of each exercise, m
 `total_duration_formatted` for display) sums wall time over every attempt, failures included, unlike
 those averages; `total_model_time`/`total_tool_time` and their formatted twins report the split.
 `/api/scored-results` carries per-run `duration`/`duration_seconds`, `model_time`/`model_time_seconds`
-and `tool_time`/`tool_time_seconds`. Advent of Code 2015 results
-and the reference agent's baselines are excluded from both endpoints — the reference calls no model and
+and `tool_time`/`tool_time_seconds`. Results from other categories and the reference agent's
+baselines are excluded — the reference calls no model and
 is correct by construction, so scoring it would set the ratio every real model is measured against.
 See [ARCHITECTURE.md](ARCHITECTURE.md#scoring-and-ranking).
 

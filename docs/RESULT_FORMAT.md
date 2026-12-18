@@ -31,6 +31,19 @@ The AoC 2015 category stores one result per puzzle day (`day01` … `day25`), wi
 `language = "aoc2015"` and `exerciseName = "dayNN"`. The loader and reporter walk the
 category subdirectory automatically.
 
+The SWE-bench Lite category (`category = "sweb"`) stores one result per instance under its own
+namespace:
+
+```
+results/{agent}-{model}/sweb/result_{agent}_python_{instance}.json
+```
+
+It uses `language = "python"` and `exerciseName = <instance_id>` (e.g. `psf__requests-3362`),
+with `success = true` only when the agent completed and the graded verdict is `RESOLVED`
+(`FAIL_TO_PASS` all pass, `PASS_TO_PASS` intact). `pyvista__pyvista-4315` is persisted with
+`success = false` and an error noting it is not graded. Categories never mix: scoring and compare
+select one category at a time, and the default Exercism view excludes AoC 2015 and SWE-bench Lite.
+
 ### Example
 
 ```

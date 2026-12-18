@@ -62,6 +62,28 @@ pub fn materialize_instance(
     Ok(())
 }
 
+/// The repository name of an instance id (`<owner>__<repo>-<number>` → `<repo>`).
+pub fn repo_name(instance_id: &str) -> &str {
+    let after_owner = instance_id.split("__").nth(1).unwrap_or(instance_id);
+    after_owner
+        .rsplit_once('-')
+        .map(|(repo, _)| repo)
+        .unwrap_or(after_owner)
+}
+
+/// Build the prompt handed to the agent for one instance.
+///
+/// The repo is at `/testbed` (in the task image); `/workspace/problem_statement.md` is the
+/// mounted statement. The rules match the validated smoke-test workflow: work only in /testbed,
+/// use the `testbed` conda env, never touch tests (the harness applies its own test patch).
+pub fn build_prompt(work_dir: &Path, instance_id: &str) -> Result<String, AgentError> {
+    let statement = fs::read_to_string(work_dir.join(PROBLEM_STATEMENT))?;
+    let repo = repo_name(instance_id);
+    Ok(format!(
+        "You are fixing a bug in the {repo} repository located at /testbed.\n\n{statement}\n\n===\n\nRules:\n- Work only within /testbed. The conda environment named \"testbed\" has the project's dependencies installed; run `source /opt/miniconda3/bin/activate testbed` to get a python that has them.\n- Read the relevant source code before editing. Make the minimal change that fixes the bug.\n- Do NOT modify, add, or delete any test files; the grading harness applies its own test patch separately.\n- You may run targeted commands to check your understanding, but do not run the full test suite.\n- Stop as soon as you believe the bug is fixed.\n"
+    ))
+}
+
 /// Command that applies the reference patch to the repo (`/testbed`).
 pub fn gold_patch_command() -> [&'static str; 3] {
     [
@@ -353,6 +375,23 @@ impl SwebRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_name_parses_owner_repo_number() {
+        assert_eq!(repo_name("psf__requests-3362"), "requests");
+        assert_eq!(repo_name("django__django-11099"), "django");
+        assert_eq!(repo_name("pyvista__pyvista-4315"), "pyvista");
+    }
+
+    #[test]
+    fn prompt_names_the_repo_and_workspace_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(PROBLEM_STATEMENT), "Fix the bug.").unwrap();
+        let prompt = build_prompt(dir.path(), "psf__requests-3362").unwrap();
+        assert!(prompt.contains("requests repository located at /testbed"));
+        assert!(prompt.contains("Fix the bug."));
+        assert!(prompt.contains("Do NOT modify, add, or delete any test files"));
+    }
 
     #[test]
     fn eval_and_gold_commands_target_the_repo_and_workspace() {

@@ -215,6 +215,16 @@ impl Sandbox for DockerSessionSandbox {
             .unwrap_or(self.client.get_config().work_dir())
             .to_string();
         let enable_pi_volume = command.enable_pi_volume;
+        let cancellation = command.cancellation.clone();
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            // A cancelled session must not start (or pull) a container at all.
+            return Ok(ProcessResult {
+                exit_code: 137,
+                output: String::new(),
+                completed: false,
+                container_id: self.container_id.clone(),
+            });
+        }
         self.started
             .get_or_try_init(|| async {
                 self.client
@@ -224,6 +234,7 @@ impl Sandbox for DockerSessionSandbox {
                         &host_dir,
                         &work,
                         enable_pi_volume,
+                        cancellation.as_ref(),
                     )
                     .await
             })
@@ -301,6 +312,8 @@ mod tests {
             environment: HashMap::from([("OPENAI_BASE_URL".to_string(), "x".to_string())]),
             per_command_timeout: 600,
             dependency_mirror: None,
+            agent_image: None,
+            httpbin: None,
         })
     }
 

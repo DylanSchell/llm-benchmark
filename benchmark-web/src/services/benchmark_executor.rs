@@ -95,6 +95,10 @@ impl BenchmarkExecutor {
             );
         }
         benchmark_core::endpoint::resolve_endpoints(&mut loaded).await;
+        // Resolve the pinned httpbin stand-in's address once, at startup, by host-side DNS
+        // (never hardcoded — the ingress address has moved before). A failed resolve costs a
+        // startup message, not a silently wrong run.
+        let httpbin = benchmark_core::httpbin::resolve(&loaded.docker.httpbin).await;
         let config_ref = Arc::new(loaded);
 
         // Local web startup has historically tolerated a partially-written config; cluster mode
@@ -106,7 +110,16 @@ impl BenchmarkExecutor {
                 .context("cluster sandbox configuration is invalid")?;
         }
 
-        let docker_config = benchmark_core::docker::DockerConfig::from(&config_ref.docker);
+        let mut docker_config = benchmark_core::docker::DockerConfig::from(&config_ref.docker);
+        docker_config.httpbin = httpbin.clone();
+        // Local SWE-bench runs inject pi from the agent image into a per-instance task image
+        // that does not carry it. The shared runner image already has pi, so this only affects
+        // `create_with_image` runs (SWE-bench Lite).
+        if config_ref.sandbox.mode == SandboxMode::Local
+            && !config_ref.sandbox.agent_image.trim().is_empty()
+        {
+            docker_config.agent_image = Some(config_ref.sandbox.agent_image.clone());
+        }
         let docker_client = Arc::new(DockerClient::new(docker_config));
 
         // The execution boundary is chosen once at startup. Local mode keeps the historical
@@ -130,7 +143,8 @@ impl BenchmarkExecutor {
                 }
                 let mut pod_config =
                     PodSandboxConfig::from_config(&config_ref.sandbox, environment)
-                        .with_per_command_timeout(config_ref.docker.per_command_timeout);
+                        .with_per_command_timeout(config_ref.docker.per_command_timeout)
+                        .with_httpbin(httpbin);
                 if let Some(mirror) =
                     PodDependencyMirror::from_config(&config_ref.docker.dependency_mirror)
                 {
@@ -257,6 +271,10 @@ impl BenchmarkExecutor {
                 // AoC runs are one day per session (one queue item per day), so the
                 // session's single exercise is the day. Run it through the AoC path.
                 self.execute_aoc(session, &request, exercise_name.as_deref())
+                    .await?;
+            } else if session.category == benchmark_types::Category::Sweb {
+                // SWE-bench runs are one instance per session (one queue item per instance).
+                self.execute_sweb(session, &request, exercise_name.as_deref())
                     .await?;
             } else if let Some(ref _exercise) = exercise_name {
                 self.execute_single_exercise(session, &request).await?;
@@ -579,6 +597,94 @@ impl BenchmarkExecutor {
         if let Some(ref rs) = self.result_service {
             rs.update_single_result(&saved_path);
         }
+        Ok(())
+    }
+
+    /// Save a single SWE-bench result under the SWE category namespace.
+    fn save_sweb_result(&self, result: &AgentResult, agent_name: &str, model: &str) -> Result<()> {
+        let results_dir = self.results_dir();
+        let saved_path = self
+            .persister
+            .save_result(result, agent_name, model, &results_dir)
+            .with_context(|| {
+                format!(
+                    "Failed to save SWE-bench result for {}",
+                    result.exercise_name
+                )
+            })?;
+        if let Some(ref rs) = self.result_service {
+            rs.update_single_result(&saved_path);
+        }
+        Ok(())
+    }
+
+    /// Run one SWE-bench Lite instance: materialize its assets, let the agent edit `/testbed`
+    /// in its per-instance task image, run the official `eval.sh` and grade the output.
+    /// Results are persisted under the Sweb category namespace so they never mix with
+    /// Exercism or AoC results.
+    async fn execute_sweb(
+        &self,
+        session: &mut BenchmarkSession,
+        req: &RunRequest<'_>,
+        exercise_name: Option<&str>,
+    ) -> Result<()> {
+        let model = req.model;
+        let thinking_level = req.thinking_level;
+        let agent_name = req.agent_name;
+        let cancellation_token = req.cancellation_token.clone();
+        if session.status == RunStatus::CANCELLED
+            || cancellation_token
+                .as_ref()
+                .is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        let instance = exercise_name.unwrap_or_default();
+        session.emit_output(&format!("Running SWE-bench Lite instance {instance}\n"));
+
+        let results_dir = self.results_dir();
+        let source = benchmark_sweb::EmbeddedSource::new();
+        let sweb_runner = benchmark_core::sweb_runner::SwebRunner::new(
+            results_dir.clone(),
+            self.config_ref.sweb.clone(),
+        )
+        .with_model_gate(self.exercise_runner.model_gate());
+        let result = sweb_runner
+            .run_instance(
+                Arc::clone(&req.agent),
+                instance,
+                &source,
+                model,
+                thinking_level,
+            )
+            .await
+            .map_err(|e| {
+                anyhow::Error::msg(e).context(format!("SWE-bench instance {instance} failed"))
+            })?;
+
+        session.emit_output(&result.output);
+        if let Err(e) = self.save_sweb_result(&result, agent_name, model) {
+            warn!("Failed to save SWE-bench result: {}", e);
+        }
+
+        session.increment_completed();
+        if !result.success {
+            session.status = RunStatus::FAILED;
+            let msg = format!(
+                "SWE-bench instance {instance} failed: {}",
+                result.error_message.as_deref().unwrap_or("unknown")
+            );
+            session.set_error_message(&msg);
+            session.emit_output(&msg);
+            return Ok(());
+        }
+
+        session.status = RunStatus::COMPLETED;
+        session.emit_output(&format!(
+            "SWE-bench instance {instance} completed successfully\n"
+        ));
         Ok(())
     }
 

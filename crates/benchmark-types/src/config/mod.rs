@@ -539,6 +539,68 @@ impl Default for DependencyMirrorConfig {
     }
 }
 
+/// Host-side mapping of the SWE-bench tests' `httpbin.org` host to the pinned httpbin
+/// stand-in (see `swe-bench-images/README.md`).
+///
+/// The six `psf/requests` instances call `httpbin.org`; live httpbin.org has drifted and
+/// produces false positives, so every container gets `--add-host <host>:<address>` (local)
+/// or a pod `hostAliases` entry (cluster). On by default and injected always: the stand-in
+/// is deployed, and a task that never calls httpbin is unaffected by the mapping.
+///
+/// The address is **never hardcoded**: the ingress address has moved before. With `address`
+/// empty, `resolve_from` is resolved by host-side DNS at startup; `address` is an explicit
+/// override for hermetic local runs (e.g. `172.17.0.1`, the Docker bridge gateway).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HttpbinConfig {
+    /// Inject the mapping. Default true: the stand-in is deployed and harmless to other tasks.
+    #[serde(default = "default_httpbin_enabled")]
+    pub enabled: bool,
+
+    /// The hostname the tests request. Default `httpbin.org`.
+    #[serde(default = "default_httpbin_host")]
+    pub host: String,
+
+    /// DNS name of the stand-in as *this host* resolves it; its addresses are the ingress
+    /// addresses. Default `httpbin.schell.io` (the stand-in's public-LE host).
+    #[serde(default = "default_httpbin_resolve_from")]
+    pub resolve_from: String,
+
+    /// Explicit `<addr>` override. Empty means resolve `resolve_from` via host DNS at startup.
+    #[serde(default)]
+    pub address: String,
+}
+
+fn default_httpbin_enabled() -> bool {
+    true
+}
+
+fn default_httpbin_host() -> String {
+    "httpbin.org".to_string()
+}
+
+fn default_httpbin_resolve_from() -> String {
+    "httpbin.schell.io".to_string()
+}
+
+impl Default for HttpbinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_httpbin_enabled(),
+            host: default_httpbin_host(),
+            resolve_from: default_httpbin_resolve_from(),
+            address: String::new(),
+        }
+    }
+}
+
+impl HttpbinConfig {
+    /// Whether a mapping should be injected (enabled and a host is named).
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty()
+    }
+}
+
 impl DependencyMirrorConfig {
     /// Whether this block should change what containers are started with. A present-but-empty
     /// `url` is treated as off here and reported by `Config::validate`, so the two agree: nothing
@@ -577,6 +639,10 @@ pub struct DockerConfig {
 
     #[serde(default)]
     pub dependency_mirror: DependencyMirrorConfig,
+
+    /// Map the tests' `httpbin.org` host to the pinned stand-in. See [`HttpbinConfig`].
+    #[serde(default)]
+    pub httpbin: HttpbinConfig,
 }
 
 fn default_image() -> String {
@@ -627,6 +693,7 @@ impl Default for DockerConfig {
             per_command_timeout: default_per_command_timeout(),
             environment: Vec::new(),
             dependency_mirror: DependencyMirrorConfig::default(),
+            httpbin: HttpbinConfig::default(),
         }
     }
 }
@@ -1464,6 +1531,26 @@ mod tests {
             !from_empty_yaml.is_active(),
             "an unconfigured mirror must not change what containers are started with"
         );
+    }
+
+    #[test]
+    fn the_httpbin_defaults_agree_with_serde() {
+        let from_default = HttpbinConfig::default();
+        let from_empty_yaml: HttpbinConfig = serde_yaml::from_str("{}").unwrap();
+
+        assert_eq!(from_default.enabled, from_empty_yaml.enabled);
+        assert_eq!(from_default.host, from_empty_yaml.host);
+        assert_eq!(from_default.resolve_from, from_empty_yaml.resolve_from);
+        assert_eq!(from_default.address, from_empty_yaml.address);
+        assert!(from_default.enabled, "the stand-in is injected by default");
+        assert_eq!(from_default.host, "httpbin.org");
+        assert_eq!(from_default.resolve_from, "httpbin.schell.io");
+        assert!(from_default.address.is_empty(), "never hardcode an address");
+        assert!(from_default.is_active());
+
+        let disabled: HttpbinConfig =
+            serde_yaml::from_str("enabled: false\nhost: httpbin.org").unwrap();
+        assert!(!disabled.is_active());
     }
 
     #[test]

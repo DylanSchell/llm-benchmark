@@ -400,8 +400,7 @@ impl PiAgent {
                     );
 
                     // Copy to results directory with standard naming
-                    let html_target_name =
-                        format!("trace_{language}_{exercise}.html");
+                    let html_target_name = format!("trace_{language}_{exercise}.html");
                     let target_dir = results_dir.join(result_directory("pi", model));
                     let _ = fs::copy(&host_html_file, target_dir.join(&html_target_name));
                     info!(
@@ -871,6 +870,160 @@ impl Agent for PiAgent {
             .build())
     }
 
+    #[tracing::instrument(skip(self), fields(instance = %instance_id))]
+    async fn run_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<AgentResult, AgentError> {
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running Pi agent for SWE-bench instance: {instance_id} (image: {image})");
+
+        // models.json goes into the host work dir's .pi/agent (mounted/injected at
+        // /home/runner/.pi/agent — pi will not load it from an untrusted project dir).
+        self.create_models_json(work_dir, model, thinking_level)?;
+        let prompt = crate::sweb_runner::build_prompt(work_dir, instance_id)?;
+
+        // One sandbox for the whole instance: the pi run, trace export and eval.sh share it, so
+        // the agent's edits to /testbed survive to eval.
+        let sandbox = self.sandbox_factory.create_with_image(Some(image)).await?;
+
+        let command = self.build_pi_command(&prompt, model, thinking_level);
+        let prompt_arg = command.last().map(|s| s.as_str());
+        let command_refs: Vec<&str> = command[..command.len().saturating_sub(1)]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        let processor = Arc::clone(&self.message_processor);
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        let host_dir = work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_callback(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some(crate::sweb_runner::CONTAINER_WORK_DIR),
+                    command: &command_refs,
+                    prompt: prompt_arg,
+                    timeout_seconds: None,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    // Marks the agent phase: local docker injects pi from the agent image into
+                    // the task image on this flag, and the .pi volume is mounted.
+                    enable_pi_volume: true,
+                    cancellation: cancellation.clone(),
+                },
+                Some(std::sync::Arc::new(move |line| {
+                    let proc = recover_poisoned(processor.lock());
+                    proc.process(line);
+                })),
+            )
+            .await?;
+
+        // Capture end time right after pi finishes; trace collection and eval are verification.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+        let pi_success = result.completed && result.exit_code == 0;
+        if !pi_success {
+            error!(
+                "Pi agent SWE-bench instance {instance_id} FAILED: exit code {} completed {}",
+                result.exit_code, result.completed
+            );
+        }
+
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            // Cancelled: skip trace export and eval — the executor marks the session
+            // CANCELLED regardless, and a cancelled run should not burn an eval timeout.
+            let mut builder = AgentResult::builder()
+                .category(benchmark_types::Category::Sweb)
+                .exercise_name(instance_id.to_string())
+                .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+                .success(false)
+                .exit_code(result.exit_code)
+                .output(result.output.clone())
+                .duration_ms(duration_ms)
+                .start_time(start_dt.to_rfc3339())
+                .end_time(end_dt.to_rfc3339())
+                .error_message(Some("cancelled".to_string()));
+            if !result.container_id.is_empty() {
+                builder = builder.container_id(result.container_id.clone());
+            }
+            return Ok(builder.build());
+        }
+
+        let _trace = self
+            .collect_pi_trace(
+                &sandbox,
+                work_dir,
+                results_dir,
+                crate::sweb_runner::SWEB_LANGUAGE,
+                instance_id,
+                model,
+            )
+            .await
+            .unwrap_or_default();
+        let timings = Self::trace_timings(
+            results_dir,
+            model,
+            crate::sweb_runner::SWEB_LANGUAGE,
+            instance_id,
+        );
+
+        // Run the official eval.sh against pi's edits and grade it.
+        let tests_json = fs::read(work_dir.join(crate::sweb_runner::TESTS_JSON))?;
+        let outcome = crate::sweb_runner::run_eval_and_grade(
+            &sandbox,
+            instance_id,
+            work_dir,
+            &tests_json,
+            eval_timeout_secs,
+            cancellation,
+        )
+        .await?;
+
+        let success = pi_success && outcome.success();
+        let error_message = if !success {
+            if !pi_success {
+                Some(format!(
+                    "Pi agent failed with exit code: {}",
+                    result.exit_code
+                ))
+            } else {
+                outcome.error_message()
+            }
+        } else {
+            None
+        };
+
+        let mut builder = AgentResult::builder()
+            .category(benchmark_types::Category::Sweb)
+            .exercise_name(instance_id.to_string())
+            .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+            .success(success)
+            .exit_code(outcome.exit_code)
+            .output(outcome.output())
+            .duration_ms(duration_ms)
+            .start_time(start_dt.to_rfc3339())
+            .end_time(end_dt.to_rfc3339())
+            .error_message(error_message)
+            .model_time_ms(timings.model_time_ms)
+            .tool_time_ms(timings.tool_time_ms);
+        if let Some(id) = outcome
+            .container_id
+            .clone()
+            .or_else(|| (!result.container_id.is_empty()).then(|| result.container_id.clone()))
+        {
+            builder = builder.container_id(id);
+        }
+        Ok(builder.build())
+    }
+
     fn get_name(&self) -> &str {
         "pi"
     }
@@ -1011,6 +1164,8 @@ mod models_json_tests {
             environment: env,
             per_command_timeout: 120,
             dependency_mirror: None,
+            agent_image: None,
+            httpbin: None,
         })
     }
 
