@@ -96,81 +96,98 @@ jobs:
           rustup default "${toolchain}"
 
       - name: Install sccache (pinned)
-        # Pinned release, arch-detected, checksum-verified against the release's own .sha256
-        # asset. The musl build is statically linked, so it runs on the job pod regardless of
-        # the image's libc. Installed into the cargo bin dir the toolchain step put on PATH.
+        # Pinned release with the checksum hardcoded (taken from the release's own
+        # .sha256 asset), arch-detected; the musl build is statically linked, so it
+        # runs on the job pod regardless of the image's libc. The hash lives in the
+        # file rather than being downloaded: it halves the release-asset fetches
+        # (which 404 intermittently), sidesteps the .sha256 naming conventions that
+        # differ between projects, and makes the pin reviewable in the diff. Bump
+        # the version and both hashes together.
         run: |
           set -euo pipefail
           version="0.21.0"
           case "$(uname -m)" in
-            aarch64 | arm64) arch="aarch64-unknown-linux-musl" ;;
-            x86_64 | amd64) arch="x86_64-unknown-linux-musl" ;;
+            aarch64 | arm64)
+              arch="aarch64-unknown-linux-musl"
+              expected_sha="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"
+              ;;
+            x86_64 | amd64)
+              arch="x86_64-unknown-linux-musl"
+              expected_sha="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"
+              ;;
             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
           esac
           repo="mozilla/sccache"
           tag="v${version}"
-          base="https://github.com/${repo}/releases/download/${tag}"
-          api="https://api.github.com/repos/${repo}/releases"
-          # fetch_asset <asset-name> <output>: the release-asset CDN intermittently 404s a
-          # valid asset for minutes at a time (observed ~10 min during the trial, from the
-          # job pods and the dev machine alike) while api.github.com keeps serving the same
-          # asset; fall back to the API rather than fail the job on somebody's bad CDN day.
-          fetch_asset() {
-            local name="$1" out="$2" id
-            if curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$out" "${base}/${name}"; then
-              return 0
-            fi
-            echo "direct download of ${name} failed; falling back to the GitHub API" >&2
-            id=$(curl --proto '=https' --tlsv1.2 -sSfL -H 'Accept: application/vnd.github+json' "${api}/tags/${tag}" | python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$name") || return 1
-            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -H 'Accept: application/octet-stream' -o "$out" "${api}/assets/${id}"
-          }
           asset="sccache-v${version}-${arch}.tar.gz"
-          fetch_asset "$asset" "$asset"
-          fetch_asset "${asset}.sha256" "${asset}.sha256"
-          # sccache publishes a bare-hash .sha256 asset; pair it with the downloaded file.
-          echo "$(cat "${asset}.sha256")  ${asset}" | sha256sum -c -
+          # The release-asset CDN intermittently 404s for minutes at a time (a ~10 min
+          # window was observed during the trial); fall back to api.github.com when
+          # the direct fetch fails. The API is rate-limited per source IP, which may
+          # be a shared egress — a 403 here means wait out the window and re-run.
+          if ! curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$asset" \
+               "https://github.com/${repo}/releases/download/${tag}/${asset}"; then
+            echo "direct download of ${asset} failed; falling back to the GitHub API" >&2
+            code=$(curl --proto '=https' --tlsv1.2 -sS -o /tmp/release.json -w '%{http_code}' \
+                     -H 'Accept: application/vnd.github+json' \
+                     "https://api.github.com/repos/${repo}/releases/tags/${tag}")
+            echo "GitHub API lookup: HTTP ${code}" >&2
+            if [ "$code" != "200" ]; then head -c 300 /tmp/release.json >&2; echo >&2; exit 1; fi
+            id=$(python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$asset" < /tmp/release.json) \
+              || { echo "asset ${asset} not found in the API response" >&2; exit 1; }
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 \
+                 -H 'Accept: application/octet-stream' -o "$asset" \
+                 "https://api.github.com/repos/${repo}/releases/assets/${id}"
+            rm -f /tmp/release.json
+          fi
+          echo "${expected_sha}  ${asset}" | sha256sum -c -
           tar xzf "$asset"
           install -m 0755 "sccache-v${version}-${arch}/sccache" "$HOME/.cargo/bin/sccache"
-          rm -rf "$asset" "${asset}.sha256" "sccache-v${version}-${arch}"
+          rm -rf "$asset" "sccache-v${version}-${arch}"
           mkdir -p "$SCCACHE_DIR"
           echo "SCCACHE_DIR=${SCCACHE_DIR}"
           "$HOME/.cargo/bin/sccache" --version
 
       - name: Install cargo-nextest (pinned)
-        # Same pinned-and-verified pattern as sccache. cargo-nextest is a cargo subcommand,
-        # so installing it into the cargo bin dir is enough for `cargo nextest` to find it.
+        # Same pinned-and-verified pattern as sccache (see its comment for why the
+        # checksum is hardcoded). cargo-nextest is a cargo subcommand, so installing
+        # it into the cargo bin dir is enough for `cargo nextest` to find it.
         run: |
           set -euo pipefail
           version="0.9.154"
           case "$(uname -m)" in
-            aarch64 | arm64) arch="aarch64-unknown-linux-musl" ;;
-            x86_64 | amd64) arch="x86_64-unknown-linux-musl" ;;
+            aarch64 | arm64)
+              arch="aarch64-unknown-linux-musl"
+              expected_sha="175cfa276c1a5f13e26ea45ff75fed7e97e22b38d06bcd1dd0645d9c420c6358"
+              ;;
+            x86_64 | amd64)
+              arch="x86_64-unknown-linux-musl"
+              expected_sha="20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1"
+              ;;
             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
           esac
           repo="nextest-rs/nextest"
           tag="cargo-nextest-${version}"
-          base="https://github.com/${repo}/releases/download/${tag}"
-          api="https://api.github.com/repos/${repo}/releases"
-          # fetch_asset <asset-name> <output>: see the sccache step — the release-asset
-          # CDN 404ed this very asset for ~10 minutes during the trial; the API fallback
-          # kept working.
-          fetch_asset() {
-            local name="$1" out="$2" id
-            if curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$out" "${base}/${name}"; then
-              return 0
-            fi
-            echo "direct download of ${name} failed; falling back to the GitHub API" >&2
-            id=$(curl --proto '=https' --tlsv1.2 -sSfL -H 'Accept: application/vnd.github+json' "${api}/tags/${tag}" | python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$name") || return 1
-            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -H 'Accept: application/octet-stream' -o "$out" "${api}/assets/${id}"
-          }
           asset="cargo-nextest-${version}-${arch}.tar.gz"
-          fetch_asset "$asset" "$asset"
-          fetch_asset "${asset}.sha256" "${asset}.sha256"
-          # nextest's .sha256 asset is "<hash>  <filename>", directly usable with sha256sum -c.
-          sha256sum -c "${asset}.sha256"
+          # See the sccache step: direct fetch first, loud api.github.com fallback.
+          if ! curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$asset" \
+               "https://github.com/${repo}/releases/download/${tag}/${asset}"; then
+            echo "direct download of ${asset} failed; falling back to the GitHub API" >&2
+            code=$(curl --proto '=https' --tlsv1.2 -sS -o /tmp/release.json -w '%{http_code}' \
+                     -H 'Accept: application/vnd.github+json' \
+                     "https://api.github.com/repos/${repo}/releases/tags/${tag}")
+            echo "GitHub API lookup: HTTP ${code}" >&2
+            if [ "$code" != "200" ]; then head -c 300 /tmp/release.json >&2; echo >&2; exit 1; fi
+            id=$(python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$asset" < /tmp/release.json) \
+              || { echo "asset ${asset} not found in the API response" >&2; exit 1; }
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 \
+                 -H 'Accept: application/octet-stream' -o "$asset" \
+                 "https://api.github.com/repos/${repo}/releases/assets/${id}"
+            rm -f /tmp/release.json
+          fi
+          echo "${expected_sha}  ${asset}" | sha256sum -c -
           tar xzf "$asset" cargo-nextest
           install -m 0755 cargo-nextest "$HOME/.cargo/bin/cargo-nextest"
-          rm -f "$asset" "${asset}.sha256" cargo-nextest
+          rm -f "$asset" cargo-nextest
           "$HOME/.cargo/bin/cargo-nextest" --version
 
       - name: Restore sccache cache
