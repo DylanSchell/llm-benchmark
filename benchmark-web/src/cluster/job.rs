@@ -7,6 +7,13 @@
 use k8s_openapi::api::batch::v1::Job;
 use std::collections::HashMap;
 
+/// The label contract every exercise Job carries (the pod template copies it too).
+/// The startup orphan sweep (`cluster::sweep`) selects on it — the test at the bottom of this
+/// file pins the manifest to these constants, so a drift fails the suite instead of silently
+/// blinding the sweep.
+pub const EXERCISE_LABEL_KEY: &str = "app.kubernetes.io/name";
+pub const EXERCISE_LABEL_VALUE: &str = "llm-benchmark-exercise";
+
 /// Everything the Job template needs, already resolved by the factory.
 pub struct JobSpec<'a> {
     pub name: &'a str,
@@ -77,7 +84,7 @@ pub fn build_job(spec: &JobSpec<'_>) -> Result<Job, serde_json::Error> {
             "name": spec.name,
             "namespace": spec.namespace,
             "labels": {
-                "app.kubernetes.io/name": "llm-benchmark-exercise",
+                EXERCISE_LABEL_KEY: EXERCISE_LABEL_VALUE,
                 "app.kubernetes.io/part-of": "llm-benchmark"
             }
         },
@@ -90,7 +97,7 @@ pub fn build_job(spec: &JobSpec<'_>) -> Result<Job, serde_json::Error> {
             "template": {
                 "metadata": {
                     "labels": {
-                        "app.kubernetes.io/name": "llm-benchmark-exercise",
+                        EXERCISE_LABEL_KEY: EXERCISE_LABEL_VALUE,
                         "app.kubernetes.io/part-of": "llm-benchmark"
                     }
                 },
@@ -223,6 +230,25 @@ mod tests {
             .unwrap()
             .starts_with("/agent:/agent-ext/bin"));
         assert_eq!(by_name("HOME").as_deref(), Some("/home/runner"));
+    }
+
+    #[test]
+    fn the_job_and_its_pod_template_carry_the_sweep_label_contract() {
+        // The orphan sweep selects Jobs by these constants; if the manifest stops carrying them,
+        // the sweep finds nothing and silently stops being a backstop.
+        let env = HashMap::new();
+        let job = build_job(&spec(&env, "bench-abc")).expect("job manifest must serialize");
+        let value = serde_json::to_value(&job).unwrap();
+        for labels in [
+            &value["metadata"]["labels"],
+            &value["spec"]["template"]["metadata"]["labels"],
+        ] {
+            assert_eq!(
+                labels[EXERCISE_LABEL_KEY].as_str(),
+                Some(EXERCISE_LABEL_VALUE),
+                "the sweep's label selector must match the manifest"
+            );
+        }
     }
 
     #[test]
