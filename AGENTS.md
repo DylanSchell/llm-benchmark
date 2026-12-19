@@ -9,7 +9,7 @@ change, not a refactor.
 
 ```bash
 ./build.sh lint                                             # rustfmt + clippy -D warnings (CI gate)
-cargo test --workspace --lib --bins --tests --locked        # everything CI runs (391 tests)
+cargo test --workspace --lib --bins --tests --locked        # everything CI runs (399 tests)
 cargo build --release --workspace --locked                  # --workspace is load-bearing, see below
 ./build.sh docker-build                                     # the runner image
 ./build.sh docker-verify                                    # docker/ inputs vs runner.lock

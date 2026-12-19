@@ -103,7 +103,9 @@ has for checking its progress — it never sees the generator or the solver.
 
 `/api/aoc/queue/schedule` accepts a form with `agent`, `model`, `thinking_level`,
 `days` (repeated, or empty for all), `user` (seed, default `benchmark`) and
-`retry`. One queue item is created per selected day.
+`retry`. One queue item is created per selected day. With `retry=false`, days that
+already have a successful result under `results/{agent}-{model}/aoc2015/` are skipped
+(the same semantics the Exercism schedule has always had); `retry=true` re-runs all.
 
 ### SWE-bench Lite
 
@@ -115,7 +117,10 @@ has for checking its progress — it never sees the generator or the solver.
 
 `/api/sweb/queue/schedule` accepts a form with `agent`, `model`, `thinking_level`,
 `instances` (repeated; at least one required) and `retry`. One queue item is created
-per instance, with `category = sweb` and `language = python`. Each run executes in its
+per instance, with `category = sweb` and `language = python`. With `retry=false`,
+instances that already have a successful result under `results/{agent}-{model}/sweb/`
+are skipped (the same semantics the Exercism schedule has always had); `retry=true`
+re-runs all. Each run executes in its
 own per-instance task image (`registry.schell.io/sweb.eval.arm64.<iid>:latest` in the
 cluster; a bare image name locally), lets the agent edit `/testbed`, runs the official
 `eval.sh` and grades its output. Results land under

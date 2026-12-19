@@ -4,6 +4,7 @@ use super::{CachedResult, IndividualResult, ResultFilter, ResultService};
 
 use anyhow::Result;
 use benchmark_types::util::{recover_poisoned, result_directory};
+use benchmark_types::Category;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -456,20 +457,52 @@ impl ResultService {
         Ok(None)
     }
 
-    /// Check if a result file exists and was successful.
-    pub fn result_file_success(
+    /// Resolve the result file path for an exercise within a category namespace.
+    ///
+    /// Mirrors the layout `save_result` writes: non-Polyglot results live under
+    /// `{agent}-{model}/{category}/`, Polyglot results directly under
+    /// `{agent}-{model}/`. Both sides must agree, or a skip check would look at a
+    /// path that never exists.
+    fn category_result_path(
+        results_dir: &Path,
+        agent_name: &str,
+        model: &str,
+        language: &str,
+        exercise_name: &str,
+        category: Category,
+    ) -> PathBuf {
+        let subdir = result_directory(agent_name, model);
+        let mut dir = results_dir.join(&subdir);
+        if category != Category::Polyglot {
+            dir = dir.join(category.to_string());
+        }
+        dir.join(format!(
+            "result_{}_{}_{}.json",
+            agent_name, language, exercise_name
+        ))
+    }
+
+    /// Check if a result file exists in the given category namespace and was
+    /// successful. Category-aware counterpart of [`Self::result_file_success`];
+    /// scheduling uses it so a completed SWE-bench instance or AoC day is skipped
+    /// without ever reading across categories.
+    pub fn result_file_success_in_category(
         &self,
         exercise_name: &str,
         agent_name: &str,
         model: &str,
         language: &str,
+        category: Category,
         results_dir: &Path,
     ) -> bool {
-        let subdir = result_directory(agent_name, model);
-        let result_path = results_dir.join(&subdir).join(format!(
-            "result_{}_{}_{}.json",
-            agent_name, language, exercise_name
-        ));
+        let result_path = Self::category_result_path(
+            results_dir,
+            agent_name,
+            model,
+            language,
+            exercise_name,
+            category,
+        );
 
         if !result_path.exists() {
             return false;
@@ -496,11 +529,57 @@ impl ResultService {
             }
         }
     }
+
+    /// Check if a result file exists and was successful (top-level Polyglot namespace).
+    pub fn result_file_success(
+        &self,
+        exercise_name: &str,
+        agent_name: &str,
+        model: &str,
+        language: &str,
+        results_dir: &Path,
+    ) -> bool {
+        self.result_file_success_in_category(
+            exercise_name,
+            agent_name,
+            model,
+            language,
+            Category::Polyglot,
+            results_dir,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::result_url;
+    use super::*;
+
+    fn write_result_file(
+        results_dir: &Path,
+        agent: &str,
+        model: &str,
+        language: &str,
+        exercise: &str,
+        category_dir: Option<&str>,
+        success: bool,
+    ) {
+        let mut dir = results_dir.join(result_directory(agent, model));
+        if let Some(cat) = category_dir {
+            dir = dir.join(cat);
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("result_{}_{}_{}.json", agent, language, exercise)),
+            format!(
+                r#"{{"success": {}, "category": "{}", "language": "{}", "exerciseName": "{}"}}"#,
+                success,
+                category_dir.unwrap_or("polyglot"),
+                language,
+                exercise
+            ),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn result_url_percent_encodes_model_slashes() {
@@ -518,5 +597,93 @@ mod tests {
             result_url("pi", "desktop/splash-qwen4-35b", "rust", "gigasecond", true),
             "/results/pi/desktop%2Fsplash-qwen4-35b/rust/gigasecond/trace"
         );
+    }
+
+    #[test]
+    fn sweb_result_is_found_only_in_its_category_namespace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        write_result_file(dir, "pi", "m", "python", "inst-1", Some("sweb"), true);
+        let service = ResultService::empty(dir.to_path_buf());
+
+        assert!(service.result_file_success_in_category(
+            "inst-1",
+            "pi",
+            "m",
+            "python",
+            Category::Sweb,
+            dir
+        ));
+        // The same file must not be visible from the top-level Polyglot namespace.
+        assert!(!service.result_file_success("inst-1", "pi", "m", "python", dir));
+        // And not from a different language lookup inside the same namespace.
+        assert!(!service.result_file_success_in_category(
+            "inst-1",
+            "pi",
+            "m",
+            "rust",
+            Category::Sweb,
+            dir
+        ));
+    }
+
+    #[test]
+    fn failed_result_is_not_a_skip_candidate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        write_result_file(dir, "pi", "m", "python", "inst-1", Some("sweb"), false);
+        let service = ResultService::empty(dir.to_path_buf());
+
+        assert!(!service.result_file_success_in_category(
+            "inst-1",
+            "pi",
+            "m",
+            "python",
+            Category::Sweb,
+            dir
+        ));
+    }
+
+    #[test]
+    fn aoc_results_live_in_their_own_namespace() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        write_result_file(dir, "pi", "m", "aoc2015", "day01", Some("aoc2015"), true);
+        let service = ResultService::empty(dir.to_path_buf());
+
+        assert!(service.result_file_success_in_category(
+            "day01",
+            "pi",
+            "m",
+            "aoc2015",
+            Category::Aoc2015,
+            dir
+        ));
+        assert!(!service.result_file_success_in_category(
+            "day01",
+            "pi",
+            "m",
+            "aoc2015",
+            Category::Sweb,
+            dir
+        ));
+    }
+
+    #[test]
+    fn polyglot_top_level_lookup_is_unchanged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        write_result_file(dir, "pi", "m", "rust", "two-fer", None, true);
+        let service = ResultService::empty(dir.to_path_buf());
+
+        assert!(service.result_file_success("two-fer", "pi", "m", "rust", dir));
+        assert!(service.result_file_success_in_category(
+            "two-fer",
+            "pi",
+            "m",
+            "rust",
+            Category::Polyglot,
+            dir
+        ));
     }
 }

@@ -11,6 +11,7 @@ use anyhow::Result;
 use benchmark_core::exercise_runner::ExerciseRunner;
 use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::result_directory;
+use benchmark_types::Category;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -352,6 +353,18 @@ impl QueueProcessor {
 
         for day in days {
             let exercise = format!("day{day:02}");
+            if !retry
+                && self.result_exists_in_category(
+                    &exercise,
+                    &agent_name,
+                    &model,
+                    "aoc2015",
+                    Category::Aoc2015,
+                )
+            {
+                debug!("Skipping AoC day {exercise} (already completed successfully)");
+                continue;
+            }
             let key = (agent_name.clone(), "aoc2015".to_string(), exercise.clone());
             if !retry && existing_keys.contains(&key) {
                 debug!("Skipping AoC day {exercise} (already in queue)");
@@ -393,6 +406,18 @@ impl QueueProcessor {
             .collect();
 
         for instance in instances {
+            if !retry
+                && self.result_exists_in_category(
+                    &instance,
+                    &agent_name,
+                    &model,
+                    benchmark_core::sweb_runner::SWEB_LANGUAGE,
+                    Category::Sweb,
+                )
+            {
+                debug!("Skipping SWE-bench instance {instance} (already completed successfully)");
+                continue;
+            }
             let key = (
                 agent_name.clone(),
                 benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
@@ -463,6 +488,28 @@ impl QueueProcessor {
             agent,
             model,
             language,
+            self.result_service.results_dir(),
+        )
+    }
+
+    /// Check if a result file exists in a category namespace and was successful.
+    /// Scheduling uses this so retry=false skips completed SWE-bench instances and
+    /// AoC days, which live under results/{agent}-{model}/{category}/ rather than the
+    /// top-level Polyglot namespace.
+    fn result_exists_in_category(
+        &self,
+        exercise: &str,
+        agent: &str,
+        model: &str,
+        language: &str,
+        category: Category,
+    ) -> bool {
+        self.result_service.result_file_success_in_category(
+            exercise,
+            agent,
+            model,
+            language,
+            category,
             self.result_service.results_dir(),
         )
     }
@@ -804,5 +851,132 @@ impl QueueProcessor {
         if let Some(handle) = task.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::benchmark_executor::ExecutorConfig;
+    use benchmark_types::config::Config;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// A QueueProcessor whose executor is hermetic: the config names an explicit
+    /// inference endpoint, so startup performs no endpoint probing, and the default
+    /// (inactive) httpbin config performs no DNS.
+    async fn test_processor(results_dir: &Path) -> QueueProcessor {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.yaml");
+        fs::write(
+            &config_path,
+            "inference_endpoint: \"http://127.0.0.1:9/v1\"\n",
+        )
+        .unwrap();
+        let executor = BenchmarkExecutor::new(ExecutorConfig {
+            config_path: config_path.to_str().unwrap().to_string(),
+            results_dir_override: Some(results_dir.to_path_buf()),
+            web_port: 0,
+        })
+        .await
+        .expect("hermetic executor construction");
+        QueueProcessor::new(
+            SessionManager::new(),
+            ResultService::empty(results_dir.to_path_buf()),
+            Arc::new(executor),
+            ExerciseRunner::new(Arc::new(Config::default())),
+            QueueConfig { parallelism: 1 },
+        )
+    }
+
+    fn write_category_result(
+        results_dir: &Path,
+        category: &str,
+        language: &str,
+        exercise: &str,
+        success: bool,
+    ) {
+        let dir = results_dir.join("pi-m").join(category);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("result_pi_{}_{}.json", language, exercise)),
+            format!(
+                r#"{{"success": {}, "category": "{}", "language": "{}", "exerciseName": "{}"}}"#,
+                success, category, language, exercise
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_sweb_skips_completed_instances_without_retry() {
+        let results = tempdir().expect("tempdir");
+        write_category_result(results.path(), "sweb", "python", "inst-1", true);
+
+        let processor = test_processor(results.path()).await;
+        let items = processor.schedule_sweb(
+            "pi".to_string(),
+            vec!["inst-1".to_string(), "inst-2".to_string()],
+            "m".to_string(),
+            None,
+            false,
+        );
+        assert_eq!(
+            items.len(),
+            1,
+            "completed inst-1 must be skipped when retry=false"
+        );
+        assert_eq!(items[0].exercise, "inst-2");
+    }
+
+    #[tokio::test]
+    async fn schedule_sweb_schedules_everything_with_retry() {
+        let results = tempdir().expect("tempdir");
+        write_category_result(results.path(), "sweb", "python", "inst-1", true);
+
+        let processor = test_processor(results.path()).await;
+        let items = processor.schedule_sweb(
+            "pi".to_string(),
+            vec!["inst-1".to_string(), "inst-2".to_string()],
+            "m".to_string(),
+            None,
+            true,
+        );
+        assert_eq!(items.len(), 2, "retry=true must re-run completed instances");
+    }
+
+    #[tokio::test]
+    async fn schedule_sweb_does_not_skip_failed_instances() {
+        let results = tempdir().expect("tempdir");
+        write_category_result(results.path(), "sweb", "python", "inst-1", false);
+
+        let processor = test_processor(results.path()).await;
+        let items = processor.schedule_sweb(
+            "pi".to_string(),
+            vec!["inst-1".to_string()],
+            "m".to_string(),
+            None,
+            false,
+        );
+        assert_eq!(items.len(), 1, "a failed result must not suppress a re-run");
+    }
+
+    #[tokio::test]
+    async fn schedule_aoc_skips_completed_days_without_retry() {
+        let results = tempdir().expect("tempdir");
+        write_category_result(results.path(), "aoc2015", "aoc2015", "day01", true);
+
+        let processor = test_processor(results.path()).await;
+        let items = processor.schedule_aoc(
+            "pi".to_string(),
+            vec![1, 2],
+            "m".to_string(),
+            None,
+            "tester".to_string(),
+            false,
+        );
+        assert_eq!(items.len(), 1, "completed day01 must be skipped");
+        assert_eq!(items[0].exercise, "day02");
     }
 }

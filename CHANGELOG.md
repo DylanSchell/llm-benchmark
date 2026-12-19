@@ -1,5 +1,12 @@
-# Unreleased
+# Changelog — v1.7.1: scheduling skips completed results
 
+- **Scheduling: `retry=false` now skips completed results in every category** — the SWE-bench
+  and AoC schedulers only deduplicated against the *pending* queue; a selected instance or day
+  that already had a successful result file was re-scheduled anyway (a 323-instance SWE-bench
+  run re-ran all 178 completed instances). Both schedulers now check the category-namespaced
+  result namespace (`results/{agent}-{model}/{sweb,aoc2015}/`) the same way the Exercism
+  scheduler always has; `retry=true` still re-runs everything. Categories never read across
+  each other's namespaces.
 - **CI: hash-gated sandbox/agent image builds** — `docker.yml` no longer rebuilds the sandbox
   (language toolchains) and agent images on every commit to `main`. They depend only on `docker/`
   inputs, so they are rebuilt only when that input hash changes (a re-pin, which CI forces to carry
