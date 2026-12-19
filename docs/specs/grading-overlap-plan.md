@@ -164,7 +164,8 @@ SWE-bench categories.
   - Verify: new integration test + `cargo test -p benchmark-web` + lint.
   - Files: `benchmark-web/src/services/benchmark_executor.rs`,
     `.../queue_processor.rs`, dashboard context (route), tests.
-  - Scope: M-L (3-5 files). Dependencies: Tasks 1, 3.
+  - Scope: M-L (3-5 files). Dependencies: Tasks 1, 3 — plus merges of the
+    ws-status and ws-core workstreams (see Execution strategy).
 
 - [ ] **Task 7 — cancellation during GRADING**
   - `cancel_queue_item`/`cancel_session` from GRADING: token fires → phase B
@@ -235,12 +236,44 @@ SWE-bench categories.
 | Sweep kills a legit job (second server / hand-started) | Low | Single-server assumption documented; 30-min threshold; labelled jobs only; every deletion logged |
 | Grading pile-up on a saturated cluster | Low | Self-limiting by Little's law (spec decision 2); counter makes it observable; Pending pods are no-worse-than-today |
 
-## Parallelization (if multiple sessions)
+## Parallelization: subagent delegation (operator-approved 2026-12-19)
 
-- **Parallel-safe:** Task 1 ∥ Task 2 (independent foundations); Task 8
-  anytime (independent).
-- **Sequential:** Tasks 3 → 4 → 5 (core parity chain), then 6 → 7.
-- Single-agent default: implement in task order.
+The operator authorized multiple subagents on this change. Three independent
+workstreams run as parallel children in **isolated worktrees**, each off
+`feature/grading-overlap` @ `9ce5263`. File boundaries are disjoint **by
+design** — a child must not touch files outside its workstream; any such
+need is a stop-and-report, not an edit:
+
+| Child | Workstream | Tasks | Files (exclusive) | Exit criteria |
+|-------|-----------|-------|-------------------|---------------|
+| **ws-core** | types + core adapters | T2 → T3 → T4 → T5 | `crates/benchmark-types/**`, `crates/benchmark-core/**` | golden parity tests pass (phased == monolithic, both categories); cancellation reaches phase B; `grading_duration_ms` real-file test; crate tests + lint green |
+| **ws-status** | web status rendering | T1 | `benchmark-web/src/models/**`, `benchmark-web/templates/**`, `benchmark-web/src/static/**` (css) | GRADING serde round-trip + template render tests; scoring grep-verified untouched |
+| **ws-sweep** | orphan sweep | T8 | `benchmark-web/src/cluster/**`, startup hook in `benchmark-web/src/lib.rs` | stale job deleted + logged; fresh kept; kube test green |
+
+**Integration is mine, in the main worktree, after the merges:**
+
+1. Merge order: ws-status → ws-sweep → ws-core (small→large; boundaries
+   disjoint, so merges should be clean). Full gate (`./build.sh lint` +
+   workspace suite) after **each** merge; a red gate stops the sequence.
+2. **T6 + T7 (executor wiring, FinalizeGuard, cancellation-during-grading)
+   are implemented directly in the main session** — they are the integration
+   heart (session-copy semantics, finalization races) and consume the merged
+   API from all three workstreams; delegating them would trade merge risk for
+   integration risk at the worst point.
+3. T9 (docs + 1.7.0 bump) after T6/T7.
+
+Children get: the spec + plan paths, their task text verbatim, the file
+boundary, and the rule that prompts never reach logs / `recover_poisoned` /
+`rg`-not-`grep` conventions. I read only the lines their reports cite (no
+redoing their work), but the merge gate is non-negotiable.
+
+**Sequential core:** within ws-core, T3 → T4 → T5 stays strictly ordered
+(shared trait surface). Everything else above parallelizes; if a child stalls
+or its boundary is violated, fall back to sequential in-task-order.
+
+If only one writer-per-worktree rule forces a choice: ws-core is the long
+pole and starts first; ws-status/ws-sweep can also be picked up by the main
+session later without rework.
 
 ## Resolved open questions (from spec)
 
