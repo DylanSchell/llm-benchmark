@@ -1,12 +1,12 @@
 use crate::docker::DockerClient;
 use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFactory};
-use benchmark_types::agent::{Agent, AgentError, AgentResult};
+use benchmark_types::agent::{Agent, AgentError, AgentResult, PhasedOutcome, VerificationHandle};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
 use benchmark_types::util::recover_poisoned;
 use benchmark_types::ExerciseSource;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -615,6 +615,78 @@ impl ReferenceAgent {
     }
 }
 
+/// Phase B handle for a reference SWE-bench run: everything the detached
+/// grading task needs after the agent phase (gold patch applied) ends.
+/// Owns the sandbox `Arc` (dropping it tears the pod/container down) and the
+/// work dir (removed on `Drop`, which runs on the normal path, on errors and
+/// on panics).
+struct ReferenceSwebVerification {
+    sandbox: Arc<dyn Sandbox>,
+    work_dir: PathBuf,
+    instance_id: String,
+    eval_timeout_secs: u64,
+    /// Agent-phase timing. Benchmark time is the agent phase only — semantics
+    /// unchanged by the split.
+    start_dt: chrono::DateTime<chrono::Utc>,
+    end_dt: chrono::DateTime<chrono::Utc>,
+    duration_ms: u64,
+    /// Token captured at phase-A time; phase B must pass it to every command
+    /// (the agent's own token field may already carry the next exercise's).
+    cancellation: Option<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl VerificationHandle for ReferenceSwebVerification {
+    async fn complete(&self) -> Result<AgentResult, AgentError> {
+        let grading_start = Instant::now();
+
+        let tests_json = fs::read(self.work_dir.join(crate::sweb_runner::TESTS_JSON))?;
+        let outcome = crate::sweb_runner::run_eval_and_grade(
+            &self.sandbox,
+            &self.instance_id,
+            &self.work_dir,
+            &tests_json,
+            self.eval_timeout_secs,
+            self.cancellation.clone(),
+        )
+        .await?;
+
+        let success = outcome.success();
+        let mut builder = AgentResult::builder()
+            .category(benchmark_types::Category::Sweb)
+            .exercise_name(self.instance_id.clone())
+            .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+            .success(success)
+            .exit_code(outcome.exit_code)
+            .output(outcome.output())
+            .duration_ms(self.duration_ms)
+            .start_time(self.start_dt.to_rfc3339())
+            .end_time(self.end_dt.to_rfc3339())
+            .error_message(outcome.error_message())
+            .grading_duration_ms(Some(grading_start.elapsed().as_millis() as u64));
+        if let Some(ref id) = outcome.container_id {
+            builder = builder.container_id(id.clone());
+        }
+        info!(
+            "Reference SWE-bench instance {}: success={} exit={} output={}",
+            self.instance_id,
+            success,
+            outcome.exit_code,
+            outcome.output()
+        );
+        Ok(builder.build())
+    }
+}
+
+impl Drop for ReferenceSwebVerification {
+    fn drop(&mut self) {
+        // Work-dir removal moved from phase A to the handle: it runs on every
+        // exit path, including a panic inside phase B. Dropping `self.sandbox`
+        // (field drop order follows `drop`) tears the pod down the same way.
+        let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
 #[async_trait::async_trait]
 impl Agent for ReferenceAgent {
     fn set_cancellation_token(&self, token: Option<CancellationToken>) {
@@ -754,6 +826,89 @@ impl Agent for ReferenceAgent {
         Ok(builder.build())
     }
 
+    #[tracing::instrument(skip(self), fields(instance = %instance_id))]
+    async fn run_phased_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        _model: &str,
+        _thinking_level: Option<&str>,
+        _results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<PhasedOutcome, AgentError> {
+        // Phase A: sandbox + gold patch + timing. Benchmark time ends at the
+        // `end_dt` capture below; eval + grade are phase B (the handle). On
+        // `Pending` the handle owns the work dir; on `Complete` or an error
+        // the caller does, exactly as with `run_sweb`.
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running reference agent for SWE-bench instance: {instance_id} (image: {image})");
+
+        let sandbox = self.sandbox_factory.create_with_image(Some(image)).await?;
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        let host_dir = work_dir.to_string_lossy().to_string();
+
+        // Apply gold.patch. eval.sh applies test.patch itself; only the baseline pre-applies
+        // the gold patch.
+        let patch_cmd = crate::sweb_runner::gold_patch_command();
+        let patch = sandbox
+            .run(SandboxCommand {
+                container_image: None,
+                work_dir: Some(crate::sweb_runner::CONTAINER_WORK_DIR),
+                command: &patch_cmd,
+                prompt: None,
+                timeout_seconds: None,
+                memory_limit: None,
+                volume_host_dir: Some(&host_dir),
+                enable_pi_volume: false,
+                cancellation: cancellation.clone(),
+            })
+            .await?;
+
+        // Agent phase ends once the patch is applied; eval + grade are verification.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+
+        if patch.exit_code != 0 {
+            // Nothing to grade: the baseline itself failed to apply.
+            let err = format!(
+                "gold.patch failed to apply (exit {}): {}",
+                patch.exit_code,
+                crate::safe_truncate(&patch.output, 400)
+            );
+            error!("SWE-bench instance {instance_id}: {err}");
+            return Ok(PhasedOutcome::Complete(
+                AgentResult::builder()
+                    .category(benchmark_types::Category::Sweb)
+                    .exercise_name(instance_id.to_string())
+                    .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+                    .success(false)
+                    .exit_code(patch.exit_code)
+                    .output(String::new())
+                    .duration_ms(duration_ms)
+                    .start_time(start_dt.to_rfc3339())
+                    .end_time(end_dt.to_rfc3339())
+                    .error_message(Some(err))
+                    .container_id(patch.container_id.clone())
+                    .build(),
+            ));
+        }
+
+        Ok(PhasedOutcome::Pending(Arc::new(
+            ReferenceSwebVerification {
+                sandbox,
+                work_dir: work_dir.to_path_buf(),
+                instance_id: instance_id.to_string(),
+                eval_timeout_secs,
+                start_dt,
+                end_dt,
+                duration_ms,
+                cancellation,
+            },
+        )))
+    }
+
     async fn run_exercise(
         &self,
         exercise: &Exercise,
@@ -838,5 +993,191 @@ impl Agent for ReferenceAgent {
 
     fn get_name(&self) -> &str {
         "reference"
+    }
+}
+
+#[cfg(test)]
+mod phased_parity_tests {
+    use super::*;
+    use crate::docker::ProcessResult;
+    use crate::test_support::{
+        ok_result, sweb_resolved_eval_log, sweb_tests_json, FakeSwebSource, ScriptedSandbox,
+        ScriptedSandboxFactory,
+    };
+    use benchmark_types::agent::PhasedOutcome;
+
+    const INSTANCE: &str = "astropy__astropy-6938";
+
+    /// Scripted sandbox for a resolved instance: the gold patch applies, and
+    /// `eval.sh` emits a log that grades RESOLVED.
+    fn resolved_sandbox() -> Arc<ScriptedSandbox> {
+        Arc::new(ScriptedSandbox::new(vec![
+            ("git apply", ok_result("")),
+            (
+                "eval.sh",
+                ProcessResult {
+                    exit_code: 0,
+                    output: sweb_resolved_eval_log(),
+                    completed: true,
+                    container_id: "eval-container".to_string(),
+                },
+            ),
+        ]))
+    }
+
+    /// A fresh materialized work dir + results dir per path.
+    fn dirs() -> (tempfile::TempDir, tempfile::TempDir) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let source = FakeSwebSource::with_instance(INSTANCE, sweb_tests_json());
+        crate::sweb_runner::materialize_instance(&source, INSTANCE, work_dir.path()).unwrap();
+        (work_dir, tempfile::tempdir().unwrap())
+    }
+
+    fn agent_on(sandbox: Arc<ScriptedSandbox>) -> ReferenceAgent {
+        ReferenceAgent::with_sandbox_factory(Arc::new(ScriptedSandboxFactory::new(sandbox)))
+    }
+
+    /// Golden parity: on the deterministic reference path, the phased path
+    /// must produce the SAME `AgentResult` as today's monolithic `run_sweb` —
+    /// success, verdict summary, exit code, container id and every duration
+    /// field. This is the fail-fast backbone of the grading-overlap feature.
+    ///
+    /// Excluded, by design: `start_time`/`end_time` (two runs, two wall
+    /// clocks) and `grading_duration_ms` — `None` on the monolithic path (no
+    /// separately measured phase B) vs `Some` on the phased path (the whole
+    /// point of the field).
+    #[tokio::test]
+    async fn phased_equals_monolithic_on_resolved_instance() {
+        // Monolithic path (today's behaviour; the CLI keeps using it).
+        let mono_work = dirs();
+        let mono = agent_on(resolved_sandbox())
+            .run_sweb(
+                INSTANCE,
+                mono_work.0.path(),
+                "task-image",
+                "m",
+                None,
+                mono_work.1.path(),
+                60,
+            )
+            .await
+            .expect("monolithic run must succeed");
+
+        // Phased path (what the web executor will drive detached).
+        let phased_work = dirs();
+        let agent = agent_on(resolved_sandbox());
+        let outcome = agent
+            .run_phased_sweb(
+                INSTANCE,
+                phased_work.0.path(),
+                "task-image",
+                "m",
+                None,
+                phased_work.1.path(),
+                60,
+            )
+            .await
+            .expect("phase A must succeed");
+        let handle = match outcome {
+            PhasedOutcome::Pending(handle) => handle,
+            PhasedOutcome::Complete(result) => panic!("expected Pending, got Complete: {result:?}"),
+        };
+        let phased = agent.finish_verification(handle).await.unwrap();
+
+        assert_eq!(phased.category, mono.category);
+        assert_eq!(phased.exercise_name, mono.exercise_name);
+        assert_eq!(phased.language, mono.language);
+        assert_eq!(phased.success, mono.success);
+        assert!(phased.success, "resolved eval must grade success");
+        assert_eq!(phased.exit_code, mono.exit_code);
+        assert_eq!(phased.output, mono.output);
+        assert!(
+            phased.output.starts_with("RESOLVED"),
+            "got: {}",
+            phased.output
+        );
+        assert_eq!(phased.error_message, mono.error_message);
+        assert_eq!(phased.container_id, mono.container_id);
+        assert_eq!(phased.duration_ms, mono.duration_ms);
+        assert_eq!(phased.model_time_ms, mono.model_time_ms);
+        assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
+        assert_eq!(phased.attempts, mono.attempts);
+        // The intended asymmetry: only the phased path measures phase B.
+        assert!(mono.grading_duration_ms.is_none());
+        assert!(phased.grading_duration_ms.is_some());
+        // The handle's Drop removed the work dir.
+        assert!(
+            !phased_work.0.path().exists(),
+            "handle Drop must remove work dir"
+        );
+    }
+
+    /// Parity on the `Complete` branch: when the gold patch fails to apply,
+    /// there is nothing to grade — both paths return the same failure result
+    /// inline (no phase B, so `grading_duration_ms` is `None` on both).
+    #[tokio::test]
+    async fn phased_equals_monolithic_when_gold_patch_fails() {
+        let broken = Arc::new(ScriptedSandbox::new(vec![(
+            "git apply",
+            ProcessResult {
+                exit_code: 128,
+                output: "error: patch does not apply".to_string(),
+                completed: true,
+                container_id: "broken-container".to_string(),
+            },
+        )]));
+
+        let mono_work = dirs();
+        let mono = agent_on(Arc::clone(&broken))
+            .run_sweb(
+                INSTANCE,
+                mono_work.0.path(),
+                "task-image",
+                "m",
+                None,
+                mono_work.1.path(),
+                60,
+            )
+            .await
+            .unwrap();
+
+        let phased_work = dirs();
+        let agent = agent_on(broken);
+        let outcome = agent
+            .run_phased_sweb(
+                INSTANCE,
+                phased_work.0.path(),
+                "task-image",
+                "m",
+                None,
+                phased_work.1.path(),
+                60,
+            )
+            .await
+            .unwrap();
+        let phased = match outcome {
+            PhasedOutcome::Complete(result) => result,
+            PhasedOutcome::Pending(_) => panic!("patch failure must not return Pending"),
+        };
+
+        assert!(!mono.success);
+        assert_eq!(phased.category, mono.category);
+        assert_eq!(phased.exercise_name, mono.exercise_name);
+        assert_eq!(phased.language, mono.language);
+        assert_eq!(phased.success, mono.success);
+        assert_eq!(phased.exit_code, mono.exit_code);
+        assert_eq!(phased.output, mono.output);
+        assert_eq!(phased.error_message, mono.error_message);
+        assert!(phased
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("gold.patch"));
+        assert_eq!(phased.container_id, mono.container_id);
+        assert_eq!(phased.duration_ms, mono.duration_ms);
+        assert_eq!(phased.model_time_ms, mono.model_time_ms);
+        assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
+        assert!(mono.grading_duration_ms.is_none());
+        assert!(phased.grading_duration_ms.is_none());
     }
 }
