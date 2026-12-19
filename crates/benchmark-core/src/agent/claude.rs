@@ -333,8 +333,11 @@ impl ClaudeAgent {
         // This mirrors the Java flow where runReferenceSolution() calls
         // runTestsInDocker() after runAgent().
         let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
+        // claude is out of the grading-overlap scope and keeps its current
+        // behavior exactly: the fresh test agent never carried a session
+        // token, so the test run stays token-less here.
         let test_result = test_agent
-            .run_tests_with_sandbox(&sandbox, exercise, temp_work_dir)
+            .run_tests_with_sandbox(&sandbox, exercise, temp_work_dir, None)
             .await;
 
         // Cleanup temporary work directory (prevents disk accumulation over many runs)

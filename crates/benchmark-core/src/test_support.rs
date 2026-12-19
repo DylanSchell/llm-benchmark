@@ -10,16 +10,21 @@
 use crate::docker::ProcessResult;
 use crate::sandbox::{Sandbox, SandboxCommand, SandboxFactory};
 use benchmark_types::agent::AgentError;
+use benchmark_types::exercise::Exercise;
 use benchmark_types::sweb_source::SwebSource;
+use benchmark_types::ExerciseSource;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One scripted response: when the joined command contains `needle`, a run
-/// returns `result` instead of executing anything.
+/// returns `result` instead of executing anything. An optional delay makes the
+/// run observably slow (tests use it to prove verification time is excluded
+/// from `duration_ms`).
 struct ScriptRule {
     needle: &'static str,
     result: ProcessResult,
+    delay: std::time::Duration,
 }
 
 /// A sandbox that answers from a script instead of Docker.
@@ -41,13 +46,27 @@ impl ScriptedSandbox {
         Self {
             rules: rules
                 .into_iter()
-                .map(|(needle, result)| ScriptRule { needle, result })
+                .map(|(needle, result)| ScriptRule {
+                    needle,
+                    result,
+                    delay: std::time::Duration::ZERO,
+                })
                 .collect(),
             env: HashMap::new(),
             commands: Mutex::new(Vec::new()),
             saw_token: AtomicBool::new(false),
             saw_cancelled_token: AtomicBool::new(false),
         }
+    }
+
+    /// Delay every run matching `needle` — makes a phase observably slow so
+    /// tests can prove the phase boundary (e.g. `duration_ms` excludes the
+    /// scripted phase-B delay).
+    pub fn with_rule_delay(mut self, needle: &'static str, delay: std::time::Duration) -> Self {
+        if let Some(rule) = self.rules.iter_mut().find(|r| r.needle == needle) {
+            rule.delay = delay;
+        }
+        self
     }
 
     /// Joined forms of every command this sandbox was asked to run, in order.
@@ -108,6 +127,17 @@ impl Sandbox for ScriptedSandbox {
 
         for rule in &self.rules {
             if joined.contains(rule.needle) {
+                if !rule.delay.is_zero() {
+                    tokio::time::sleep(rule.delay).await;
+                    // Re-check after the delay: a cancellation landing mid-run
+                    // kills it, exactly like the real watchdog.
+                    if let Some(token) = command.cancellation.as_ref() {
+                        if token.is_cancelled() {
+                            self.saw_cancelled_token.store(true, Ordering::SeqCst);
+                            return Ok(killed_result());
+                        }
+                    }
+                }
                 return Ok(rule.result.clone());
             }
         }
@@ -220,5 +250,95 @@ impl SwebSource for FakeSwebSource {
 
     fn read(&self, instance: &str, relative: &str) -> Option<Vec<u8>> {
         self.files.get(&format!("{instance}/{relative}")).cloned()
+    }
+}
+
+// =============================================================================
+// Polyglot (Exercism) fixtures
+// =============================================================================
+
+/// An in-memory [`ExerciseSource`]; keys are `<language>/<exercise>/<relative>`.
+#[derive(Default)]
+pub struct FakeExerciseSource {
+    pub files: HashMap<String, Vec<u8>>,
+}
+
+impl FakeExerciseSource {
+    pub fn new(files: Vec<(&str, &str, &str, Vec<u8>)>) -> Self {
+        Self {
+            files: files
+                .into_iter()
+                .map(|(language, exercise, relative, bytes)| {
+                    (format!("{language}/{exercise}/{relative}"), bytes)
+                })
+                .collect(),
+        }
+    }
+}
+
+impl ExerciseSource for FakeExerciseSource {
+    fn languages(&self) -> Vec<String> {
+        let mut langs: Vec<String> = self
+            .files
+            .keys()
+            .filter_map(|key| key.split('/').next().map(str::to_string))
+            .collect();
+        langs.sort();
+        langs.dedup();
+        langs
+    }
+
+    fn exercise_names(&self, language: &str) -> Vec<String> {
+        let prefix = format!("{language}/");
+        let mut names: Vec<String> = self
+            .files
+            .keys()
+            .filter_map(|key| {
+                key.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split('/').next())
+                    .map(str::to_string)
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn list_files(&self, language: &str, exercise: &str) -> Vec<String> {
+        let prefix = format!("{language}/{exercise}/");
+        let mut files: Vec<String> = self
+            .files
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn read(&self, language: &str, exercise: &str, relative: &str) -> Option<Vec<u8>> {
+        self.files
+            .get(&format!("{language}/{exercise}/{relative}"))
+            .cloned()
+    }
+}
+
+/// A minimal [`Exercise`] for tests.
+pub fn test_exercise(
+    language: &str,
+    name: &str,
+    example_files: &[&str],
+    solution_files: &[&str],
+    test_files: &[&str],
+) -> Exercise {
+    Exercise {
+        name: name.to_string(),
+        language: language.to_string(),
+        source_file: None,
+        test_file: None,
+        reference_dir: None,
+        metadata: None,
+        example_files: example_files.iter().map(|s| s.to_string()).collect(),
+        solution_files: solution_files.iter().map(|s| s.to_string()).collect(),
+        test_files: test_files.iter().map(|s| s.to_string()).collect(),
     }
 }

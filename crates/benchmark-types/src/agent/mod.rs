@@ -386,12 +386,16 @@ pub trait Agent: Send + Sync {
     /// Phased polyglot (Exercism) entry point — same contract as
     /// [`Self::run_phased_sweb`], against [`Self::run_exercise_with_timeout`].
     ///
+    /// The source is taken by value (`Arc`) so a pending handle can own it:
+    /// phase B copies fresh tests from the source, and the borrowed form the
+    /// monolithic method takes cannot outlive the detached task.
+    ///
     /// Default: today's monolithic flow wrapped as [`PhasedOutcome::Complete`].
     #[allow(clippy::too_many_arguments)]
     async fn run_phased_exercise(
         &self,
         exercise: &crate::exercise::Exercise,
-        source: &dyn ExerciseSource,
+        source: Arc<dyn ExerciseSource>,
         model: &str,
         thinking_level: Option<&str>,
         results_dir: &Path,
@@ -400,7 +404,7 @@ pub trait Agent: Send + Sync {
         Ok(PhasedOutcome::Complete(
             self.run_exercise_with_timeout(
                 exercise,
-                source,
+                source.as_ref(),
                 model,
                 thinking_level,
                 results_dir,

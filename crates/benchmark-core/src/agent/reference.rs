@@ -435,16 +435,24 @@ impl ReferenceAgent {
         temp_work_dir: &Path,
     ) -> Result<AgentResult, AgentError> {
         let sandbox = self.sandbox_factory.create().await?;
-        self.run_tests_with_sandbox(&sandbox, exercise, temp_work_dir)
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        self.run_tests_with_sandbox(&sandbox, exercise, temp_work_dir, cancellation)
             .await
     }
 
     /// Run the exercise's test command in an already-created sandbox.
+    ///
+    /// `cancellation` is passed straight to the sandbox command: the caller
+    /// owns the token's lifecycle. A detached phase B must pass the token
+    /// captured at phase-A time — the agent's own token field may already
+    /// carry the next exercise's token by then, and a fired token has to kill
+    /// the test run instead of waiting out the container timeout.
     pub async fn run_tests_with_sandbox(
         &self,
         sandbox: &Arc<dyn Sandbox>,
         exercise: &Exercise,
         temp_work_dir: &Path,
+        cancellation: Option<CancellationToken>,
     ) -> Result<AgentResult, AgentError> {
         let start_time = Instant::now();
 
@@ -470,7 +478,6 @@ impl ReferenceAgent {
         );
         debug!("Command: {}", command.join(" "));
 
-        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
         let host_dir = temp_work_dir.to_string_lossy().to_string();
         let result = sandbox
             .run(SandboxCommand {
@@ -679,6 +686,82 @@ impl VerificationHandle for ReferenceSwebVerification {
 }
 
 impl Drop for ReferenceSwebVerification {
+    fn drop(&mut self) {
+        // Work-dir removal moved from phase A to the handle: it runs on every
+        // exit path, including a panic inside phase B. Dropping `self.sandbox`
+        // (field drop order follows `drop`) tears the pod down the same way.
+        let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
+/// Phase B handle for a reference polyglot run: everything the detached
+/// grading task needs after the agent phase (reference solution copied) ends.
+/// Owns the sandbox `Arc` (dropping it tears the pod/container down), the work
+/// dir (removed on `Drop`, which runs on the normal path, on errors and on
+/// panics) and the exercise source phase B copies fresh tests from.
+struct ReferenceExerciseVerification {
+    sandbox: Arc<dyn Sandbox>,
+    sandbox_factory: Arc<dyn SandboxFactory>,
+    work_dir: PathBuf,
+    exercise: Exercise,
+    source: Arc<dyn ExerciseSource>,
+    /// Agent-phase timing. Benchmark time is the agent phase only — semantics
+    /// unchanged by the split.
+    start_dt: chrono::DateTime<chrono::Utc>,
+    end_dt: chrono::DateTime<chrono::Utc>,
+    duration_ms: u64,
+    /// Agent-phase outcome: phase B reproduces the monolithic result-building
+    /// logic exactly, including the agent-error-message precedence.
+    agent_success: bool,
+    agent_error_message: Option<String>,
+    agent_output: String,
+    /// Token captured at phase-A time; phase B must pass it to the test run.
+    cancellation: Option<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl VerificationHandle for ReferenceExerciseVerification {
+    async fn complete(&self) -> Result<AgentResult, AgentError> {
+        let grading_start = Instant::now();
+
+        let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
+
+        // Copy fresh tests (original test files) then patch them to enable all tests.
+        // Order matters: copy first, then patch, so @Disabled / #[ignore] / xtest
+        // annotations are removed from the freshly-copied test files.
+        let _ = test_agent.copy_fresh_tests(self.source.as_ref(), &self.exercise, &self.work_dir);
+        let _ = test_agent.patch_tests(&self.exercise, &self.work_dir);
+
+        let test_result = test_agent
+            .run_tests_with_sandbox(
+                &self.sandbox,
+                &self.exercise,
+                &self.work_dir,
+                self.cancellation.clone(),
+            )
+            .await?;
+
+        Ok(AgentResult::builder()
+            .exercise_name(self.exercise.name.clone())
+            .language(self.exercise.language.clone())
+            .success(test_result.success)
+            .exit_code(test_result.exit_code)
+            .output(format!("{}\n{}", self.agent_output, test_result.output))
+            .duration_ms(self.duration_ms)
+            .start_time(self.start_dt.to_rfc3339())
+            .end_time(self.end_dt.to_rfc3339())
+            .error_message(if !self.agent_success {
+                self.agent_error_message.clone()
+            } else {
+                test_result.error_message.clone()
+            })
+            .container_id(test_result.container_id.clone())
+            .grading_duration_ms(Some(grading_start.elapsed().as_millis() as u64))
+            .build())
+    }
+}
+
+impl Drop for ReferenceExerciseVerification {
     fn drop(&mut self) {
         // Work-dir removal moved from phase A to the handle: it runs on every
         // exit path, including a panic inside phase B. Dropping `self.sandbox`
@@ -966,8 +1049,9 @@ impl Agent for ReferenceAgent {
         let _ = self.copy_fresh_tests(source, exercise, &temp_work_dir);
         let _ = self.patch_tests(exercise, &temp_work_dir);
 
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
         let test_result = self
-            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir)
+            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir, cancellation)
             .await?;
 
         // Cleanup
@@ -991,6 +1075,70 @@ impl Agent for ReferenceAgent {
             .build())
     }
 
+    #[tracing::instrument(skip(self, source), fields(exercise = %exercise.name, language = %exercise.language))]
+    async fn run_phased_exercise(
+        &self,
+        exercise: &Exercise,
+        source: Arc<dyn ExerciseSource>,
+        _model: &str,
+        _thinking_level: Option<&str>,
+        _results_dir: &Path,
+        _timeout_override_secs: Option<u64>,
+    ) -> Result<PhasedOutcome, AgentError> {
+        // Phase A: sandbox + reference-solution copy + timing. Benchmark time
+        // ends at the `end_dt` capture below; test copying/patching/running
+        // are phase B (the handle). On `Pending` the handle owns the work
+        // dir; on an error the caller's temp dir leaks exactly as the
+        // monolithic path's `?` early-returns do.
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running reference agent for exercise: {}", exercise.name);
+
+        let temp_work_dir = super::exercise_files::create_temp_work_dir(exercise)?;
+        info!("Created temporary work directory: {:?}", temp_work_dir);
+
+        super::exercise_files::materialize_exercise(source.as_ref(), exercise, &temp_work_dir)?;
+
+        // One sandbox per exercise: a cluster run must not reuse a pod between exercises.
+        let sandbox = self.sandbox_factory.create().await?;
+
+        // Prepare workspace (npm install, uv pip install, etc.)
+        if let Err(e) = self
+            .prepare_workspace_with_sandbox(&sandbox, exercise, &temp_work_dir)
+            .await
+        {
+            warn!("Workspace preparation failed: {}", e);
+            // Continue anyway - tests might still work
+        }
+
+        let agent_result = Self::run_reference_impl(source.as_ref(), exercise, &temp_work_dir)?;
+
+        // Capture end time after the "agent" phase (copy reference solution).
+        // The remaining steps (copy tests, patch, run tests, cleanup) are
+        // verification and should not count toward agent execution time.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+
+        Ok(PhasedOutcome::Pending(Arc::new(
+            ReferenceExerciseVerification {
+                sandbox,
+                sandbox_factory: self.sandbox_factory.clone(),
+                work_dir: temp_work_dir,
+                exercise: exercise.clone(),
+                source,
+                start_dt,
+                end_dt,
+                duration_ms,
+                agent_success: agent_result.success,
+                agent_error_message: agent_result.error_message,
+                agent_output: agent_result.output,
+                cancellation,
+            },
+        )))
+    }
+
     fn get_name(&self) -> &str {
         "reference"
     }
@@ -1001,17 +1149,22 @@ mod phased_parity_tests {
     use super::*;
     use crate::docker::ProcessResult;
     use crate::test_support::{
-        ok_result, sweb_resolved_eval_log, sweb_tests_json, FakeSwebSource, ScriptedSandbox,
-        ScriptedSandboxFactory,
+        ok_result, sweb_resolved_eval_log, sweb_tests_json, test_exercise, FakeExerciseSource,
+        FakeSwebSource, ScriptedSandbox, ScriptedSandboxFactory,
     };
     use benchmark_types::agent::PhasedOutcome;
+    use std::time::Duration;
 
     const INSTANCE: &str = "astropy__astropy-6938";
 
+    /// Phase B runs are scripted 100 ms slow so the tests can prove
+    /// `duration_ms` (benchmark time) excludes verification time.
+    const PHASE_B_DELAY: Duration = Duration::from_millis(100);
+
     /// Scripted sandbox for a resolved instance: the gold patch applies, and
     /// `eval.sh` emits a log that grades RESOLVED.
-    fn resolved_sandbox() -> Arc<ScriptedSandbox> {
-        Arc::new(ScriptedSandbox::new(vec![
+    fn resolved_sandbox() -> ScriptedSandbox {
+        ScriptedSandbox::new(vec![
             ("git apply", ok_result("")),
             (
                 "eval.sh",
@@ -1022,7 +1175,7 @@ mod phased_parity_tests {
                     container_id: "eval-container".to_string(),
                 },
             ),
-        ]))
+        ])
     }
 
     /// A fresh materialized work dir + results dir per path.
@@ -1050,22 +1203,26 @@ mod phased_parity_tests {
     async fn phased_equals_monolithic_on_resolved_instance() {
         // Monolithic path (today's behaviour; the CLI keeps using it).
         let mono_work = dirs();
-        let mono = agent_on(resolved_sandbox())
-            .run_sweb(
-                INSTANCE,
-                mono_work.0.path(),
-                "task-image",
-                "m",
-                None,
-                mono_work.1.path(),
-                60,
-            )
-            .await
-            .expect("monolithic run must succeed");
+        let mono = agent_on(Arc::new(
+            resolved_sandbox().with_rule_delay("eval.sh", PHASE_B_DELAY),
+        ))
+        .run_sweb(
+            INSTANCE,
+            mono_work.0.path(),
+            "task-image",
+            "m",
+            None,
+            mono_work.1.path(),
+            60,
+        )
+        .await
+        .expect("monolithic run must succeed");
 
         // Phased path (what the web executor will drive detached).
         let phased_work = dirs();
-        let agent = agent_on(resolved_sandbox());
+        let agent = agent_on(Arc::new(
+            resolved_sandbox().with_rule_delay("eval.sh", PHASE_B_DELAY),
+        ));
         let outcome = agent
             .run_phased_sweb(
                 INSTANCE,
@@ -1098,7 +1255,21 @@ mod phased_parity_tests {
         );
         assert_eq!(phased.error_message, mono.error_message);
         assert_eq!(phased.container_id, mono.container_id);
+        // Benchmark-time semantics: `duration_ms` is the agent phase only.
+        // Both paths measure it the same way (strictly equal here — phase A
+        // is pure mock), and neither includes the scripted 100 ms phase-B
+        // eval: a duration that swallowed phase B would exceed the delay.
         assert_eq!(phased.duration_ms, mono.duration_ms);
+        assert!(
+            phased.duration_ms < PHASE_B_DELAY.as_millis() as u64,
+            "phased duration must exclude phase B: {}",
+            phased.duration_ms
+        );
+        assert!(
+            mono.duration_ms < PHASE_B_DELAY.as_millis() as u64,
+            "monolithic duration must exclude verification: {}",
+            mono.duration_ms
+        );
         assert_eq!(phased.model_time_ms, mono.model_time_ms);
         assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
         assert_eq!(phased.attempts, mono.attempts);
@@ -1179,5 +1350,170 @@ mod phased_parity_tests {
         assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
         assert!(mono.grading_duration_ms.is_none());
         assert!(phased.grading_duration_ms.is_none());
+    }
+
+    /// A python exercise fixture: reference implementation + fresh test file.
+    fn polyglot_fixture() -> (FakeExerciseSource, benchmark_types::exercise::Exercise) {
+        let source = FakeExerciseSource::new(vec![
+            (
+                "python",
+                "two_fer",
+                "two_fer.py",
+                b"def two_fer(name='you'):\n    return f'One for {name}, one for me.'\n".to_vec(),
+            ),
+            (
+                "python",
+                "two_fer",
+                "two_fer_test.py",
+                b"from two_fer import two_fer\n\n\ndef test_example():\n    assert two_fer() == 'One for you, one for me.'\n"
+                    .to_vec(),
+            ),
+        ]);
+        let exercise = test_exercise(
+            "python",
+            "two_fer",
+            &["two_fer.py"],
+            &["two_fer.py"],
+            &["two_fer_test.py"],
+        );
+        (source, exercise)
+    }
+
+    /// Scripted sandbox for the python polyglot flow: workspace prep
+    /// (venv) and the test command both succeed with a passing-test log.
+    fn polyglot_sandbox() -> ScriptedSandbox {
+        ScriptedSandbox::new(vec![
+            ("uv venv", ok_result("")),
+            ("pytest", ok_result("1 passed in 0.01s")),
+        ])
+    }
+
+    /// Golden parity for the polyglot path: the phased path must produce the
+    /// same `AgentResult` as the monolithic `run_exercise_with_timeout`
+    /// (timestamps excluded by definition; `grading_duration_ms` is the
+    /// intended None-vs-Some asymmetry). This proves the phase-B handle
+    /// carries everything the verification step needs.
+    #[tokio::test]
+    async fn phased_polyglot_equals_monolithic() {
+        let results_dir = tempfile::tempdir().unwrap();
+
+        // Monolithic path (today's behaviour; the CLI keeps using it).
+        let (mono_source, exercise) = polyglot_fixture();
+        let mono = agent_on(Arc::new(
+            polyglot_sandbox().with_rule_delay("pytest", PHASE_B_DELAY),
+        ))
+        .run_exercise_with_timeout(&exercise, &mono_source, "m", None, results_dir.path(), None)
+        .await
+        .expect("monolithic polyglot run must succeed");
+
+        // Phased path (what the web executor will drive detached).
+        let (phased_source, exercise) = polyglot_fixture();
+        let agent = agent_on(Arc::new(
+            polyglot_sandbox().with_rule_delay("pytest", PHASE_B_DELAY),
+        ));
+        let outcome = agent
+            .run_phased_exercise(
+                &exercise,
+                Arc::new(phased_source),
+                "m",
+                None,
+                results_dir.path(),
+                None,
+            )
+            .await
+            .expect("phase A must succeed");
+        let handle = match outcome {
+            PhasedOutcome::Pending(handle) => handle,
+            PhasedOutcome::Complete(result) => panic!("expected Pending, got Complete: {result:?}"),
+        };
+        let phased = agent.finish_verification(handle).await.unwrap();
+
+        assert!(
+            mono.success,
+            "scripted tests pass: {:?}",
+            mono.error_message
+        );
+        assert_eq!(phased.category, mono.category);
+        assert_eq!(phased.exercise_name, mono.exercise_name);
+        assert_eq!(phased.language, mono.language);
+        assert_eq!(phased.success, mono.success);
+        assert_eq!(phased.exit_code, mono.exit_code);
+        assert_eq!(phased.output, mono.output);
+        assert!(phased.output.contains("1 passed"), "got: {}", phased.output);
+        assert_eq!(phased.error_message, mono.error_message);
+        assert_eq!(phased.container_id, mono.container_id);
+        // duration_ms is the agent phase only. Phase A here includes real
+        // filesystem work (materialize, copy), so two independent runs differ
+        // by scheduling jitter — compare with a tolerance. The scripted 100 ms
+        // phase-B test run must be excluded from both: a duration that
+        // swallowed phase B would diverge by ~100 ms and exceed the delay.
+        assert!(
+            phased.duration_ms.abs_diff(mono.duration_ms) <= 50,
+            "phase A durations diverged: mono={} phased={}",
+            mono.duration_ms,
+            phased.duration_ms
+        );
+        assert!(
+            phased.duration_ms < PHASE_B_DELAY.as_millis() as u64,
+            "phased duration must exclude phase B: {}",
+            phased.duration_ms
+        );
+        assert!(
+            mono.duration_ms < PHASE_B_DELAY.as_millis() as u64,
+            "monolithic duration must exclude verification: {}",
+            mono.duration_ms
+        );
+        assert_eq!(phased.model_time_ms, mono.model_time_ms);
+        assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
+        assert_eq!(phased.attempts, mono.attempts);
+        assert!(mono.grading_duration_ms.is_none());
+        assert!(phased.grading_duration_ms.is_some());
+    }
+
+    /// The cancellation wiring: a token fired before phase B reaches the test
+    /// command — the scripted sandbox sees the fired token and reports the
+    /// killed run, so the result is a test failure, not a hang.
+    #[tokio::test]
+    async fn cancelled_token_kills_polyglot_phase_b_tests() {
+        let (source, exercise) = polyglot_fixture();
+        let sandbox = Arc::new(polyglot_sandbox());
+        let agent = agent_on(Arc::clone(&sandbox));
+        let token = benchmark_types::cancellation::CancellationToken::new();
+        agent.set_cancellation_token(Some(token.clone()));
+
+        let results_dir = tempfile::tempdir().unwrap();
+        let outcome = agent
+            .run_phased_exercise(
+                &exercise,
+                Arc::new(source),
+                "m",
+                None,
+                results_dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        let handle = match outcome {
+            PhasedOutcome::Pending(handle) => handle,
+            PhasedOutcome::Complete(result) => panic!("expected Pending, got {result:?}"),
+        };
+
+        token.cancel();
+        let result = agent.finish_verification(handle).await.unwrap();
+
+        assert!(
+            !result.success,
+            "killed tests must not pass: {:?}",
+            result.error_message
+        );
+        assert!(
+            sandbox.saw_cancelled_token(),
+            "phase B must see the fired token"
+        );
+        let commands = sandbox.commands();
+        assert!(
+            commands.iter().any(|c| c.contains("pytest")),
+            "the test command must run (and be killed): {commands:?}"
+        );
     }
 }
