@@ -1,0 +1,14 @@
+{
+  "exerciseName" : "say",
+  "language" : "javascript",
+  "success" : true,
+  "exitCode" : 0,
+  "output" : "\n\n> test\n> jest ./*\n\nPASS ./say.spec.js\n  say\n    ✓ zero (1 ms)\n    ✓ one\n    ✓ fourteen\n    ✓ twenty\n    ✓ twenty-two\n    ✓ one hundred (1 ms)\n    ✓ one hundred twenty-three\n    ✓ one thousand\n    ✓ one thousand two hundred thirty-four\n    ✓ one million\n    ✓ one million two (1 ms)\n    ✓ one million two thousand three hundred forty-five (1 ms)\n    ✓ one billion\n    ✓ a really big number\n    ✓ raises an error below zero (6 ms)\n    ✓ raises an error above 999,999,999,999\n\nTest Suites: 1 passed, 1 total\nTests:       16 passed, 16 total\nSnapshots:   0 total\nTime:        0.492 s\nRan all test suites matching /.\\/LICENSE|.\\/babel.config.js|.\\/node_modules|.\\/package-lock.json|.\\/package.json|.\\/say.js|.\\/say.spec.js/i.\nnpm notice\nnpm notice New major version of npm available! 10.8.2 -> 11.12.1\nnpm notice Changelog: https://github.com/npm/cli/releases/tag/v11.12.1\nnpm notice To update run: npm install -g npm@11.12.1\nnpm notice\n",
+  "duration" : 19.625758,
+  "startTime" : 1.776844386963946E9,
+  "endTime" : 1.776844406589704E9,
+  "errorMessage" : null,
+  "trace" : "",
+  "model" : "qwen36-35b-a3b-q4-q4kv-no-thinking",
+  "attempts" : 1
+}
