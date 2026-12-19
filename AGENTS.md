@@ -9,7 +9,7 @@ change, not a refactor.
 
 ```bash
 ./build.sh lint                                             # rustfmt + clippy -D warnings (CI gate)
-cargo test --workspace --lib --bins --tests --locked        # everything CI runs (354 tests)
+cargo test --workspace --lib --bins --tests --locked        # everything CI runs (391 tests)
 cargo build --release --workspace --locked                  # --workspace is load-bearing, see below
 ./build.sh docker-build                                     # the runner image
 ./build.sh docker-verify                                    # docker/ inputs vs runner.lock
@@ -86,6 +86,12 @@ dispatch in `src/main.rs` before editing.
 - **Cancellation must be prompt.** Long-running Docker commands take a `CancellationToken`; the
   watchdog kills in-container processes so a cancelled session does not wait out the container
   timeout. Keep new agent adapters on that path.
+- **Grading is detached; finalization has one owner.** For single-exercise web runs the worker
+  slot is released at agent-phase end and verification continues in a detached task on the item's
+  pod. The session/queue-item terminal transition belongs to that task's `FinalizeGuard`
+  (Drop-based, idempotent; panic → FAILED; a user cancellation during `GRADING` is terminal and
+  never overwritten). A handed-off run must not also mark the session terminal from the worker
+  path, and phase B must always receive the cancellation token.
 
 ## Errors
 

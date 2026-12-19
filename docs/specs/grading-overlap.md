@@ -1,6 +1,6 @@
 # Spec: Overlap grading with the next exercise (grading overlap)
 
-**Status:** Draft for review — design decisions settled with operator 2026-12-19
+**Status:** Implemented 2026-12-19 — branch `feature/grading-overlap`, released as v1.7.0
 **Branch:** `feature/grading-overlap` (off `main`)
 **Related:** `AGENTS.md` (invariants), `docs/ARCHITECTURE.md` (data flow),
 `docs/specs/swe-bench-lite.md` (category model), measurement below.

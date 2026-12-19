@@ -190,6 +190,12 @@ it is **absent** from the JSON unless the run failed, while `exercise` is always
 `null` when the session has no single exercise (an all-exercises run). `progress` is
 `completed_exercises` as a percentage of `total_exercises`.
 
+`status` is one of `PENDING`, `RUNNING`, `GRADING`, `COMPLETED`, `FAILED`, `CANCELLED`.
+`GRADING` means the agent phase finished and verification (tests/eval + grading) is still running
+in a detached task on the item's pod; the terminal transition (`COMPLETED`/`FAILED`/`CANCELLED`)
+lands when the verdict is saved. Cancelling a GRADING session is allowed and kills the eval/test
+run.
+
 An unknown `{id}` returns **HTTP 200** with `{"error": "Session not found"}` — `get_status`
 does not set a status code. Check for the `error` key rather than the HTTP status.
 

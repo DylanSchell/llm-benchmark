@@ -1,3 +1,39 @@
+# Changelog — v1.7.0: grading overlap (detached grading)
+
+Throughput change for long runs: the worker slot is released at agent-phase end and verification
+continues in a detached task on the item's pod, so the next exercise starts immediately. Measured
+on a 323-instance SWE-bench run (parallelism=1): post-agent work (grading) is ~19% of wall time
+(mean 45s/item, max 261s for matplotlib), and overlap removes it from the serial chain — the
+reference baseline (grading-dominant) benefits most. Grading makes zero LLM calls, so the
+`parallelism` rationale (endpoint contention) is unchanged; concurrent grading is uncapped and
+self-limiting (arrival rate = phase-A completion rate), with an in-flight counter on the
+dashboard.
+
+- **Phased agent API** — `run_phased_sweb`/`run_phased_exercise` + `VerificationHandle`
+  (`PhasedOutcome::{Pending, Complete}`) on the `Agent` trait with monolithic default impls;
+  `pi` and `reference` adapters split phase A (pod + agent + timing — benchmark time unchanged,
+  agent phase only) from phase B (trace + tests/eval + grading + pod teardown). `claude` and the
+  CLI path keep current behavior. Golden parity tests prove phased == monolithic on the
+  deterministic reference path.
+- **`RunStatus::GRADING` / `QueueItemStatus::GRADING`** — new wire statuses (additive;
+  SCREAMING_CASE format unchanged). A handed-off item goes RUNNING → GRADING and the detached
+  grading task owns the terminal transition via a Drop-based idempotent `FinalizeGuard` (panic →
+  FAILED; a user cancellation during GRADING wins and is never overwritten; `cancel_session`
+  now accepts GRADING and kills the eval/test run).
+- **Scope** — single-exercise web runs (sweb instances, single-language polyglot items).
+  Multi-language/batch sessions, AoC, and the CLI keep inline grading.
+- **New result field** — `AgentResult.grading_duration_ms` (`Option<u64>`, serde default;
+  additive — old result files still deserialize, verified against a real historical file).
+- **Orphan-job sweep** — at web startup, exercise Jobs older than 30 minutes are deleted
+  (documented constant, every deletion logged, non-fatal): a backstop for pods orphaned by a
+  crash during detached grading. Single-server-per-cluster assumption documented; RBAC already
+  permitted it (no gitops change).
+- **Legacy Java html-equality suite dropped** (`benchmark-web/tests/html_equality.rs` +
+  `java_refs/`, ~27k lines) — migration-era; Java is no longer a consumer. The SCREAMING_CASE
+  wire format is unchanged (stored results and the dashboard read it verbatim).
+- **Versioning** — source-only change (no `docker/` inputs); `docker/runner.lock` moves to 1.7.0
+  with the unchanged docker-input hash.
+
 # Changelog — v1.6.9: fix dashboard template error with queued items
 
 The dashboard route's `queue_items` template context omitted `category`, but `dashboard.tera`

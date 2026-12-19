@@ -198,12 +198,17 @@ POST /api/benchmark/queue/schedule
             ├─ creates a BenchmarkSession (RunStatus::RUNNING)
             ├─ runs the same ExerciseRunner path as the CLI
             ├─ streams output to the session's broadcast channel -> GET /api/benchmark/{id}/stream
+            ├─ single-exercise runs (sweb, single-language polyglot): the worker slot is
+            │  released at agent-phase end; the session goes GRADING and verification
+            │  (trace + tests/eval + grading) continues in a detached task on the item's
+            │  pod, finalizing session + queue item when the verdict lands
             └─ marks it COMPLETED or FAILED
 
 GET /results  ->  ResultService (cache, refreshed by POST /api/results/refresh)
 ```
 
-The CLI does not use sessions or the queue; it runs inline and exits.
+The CLI does not use sessions or the queue; it runs inline and exits (and keeps grading inline —
+the handoff is a web/queue feature). Multi-language and batch sessions also keep grading inline.
 
 ### Exercise materialization
 
@@ -314,28 +319,39 @@ the reasoning for each weight are in `result_service/scoring.rs`.
 
 ### `RunStatus`
 
-Five states, defined in `benchmark-web/src/models/status.rs`:
+Six states, defined in `benchmark-web/src/models/status.rs`:
 
 ```
 PENDING ──▶ RUNNING ──┬──▶ COMPLETED
                       ├──▶ FAILED
+                      ├──▶ GRADING ──┬──▶ COMPLETED
+                      │              ├──▶ FAILED
+                      │              └──▶ CANCELLED
                       └──▶ CANCELLED
 ```
 
-`is_active()` is `PENDING | RUNNING`. There is no `PAUSED`/`RESUMED`: pausing a benchmark run is
+`GRADING` means the agent phase finished and verification (tests/eval + grading) is still running
+in a detached task on the item's pod; the grading task owns the terminal transition (a
+`FinalizeGuard` guarantees it fires exactly once, including on panic — as FAILED — and a user
+cancellation during GRADING wins and is never overwritten). `is_active()` is
+`PENDING | RUNNING | GRADING`. There is no `PAUSED`/`RESUMED`: pausing a benchmark run is
 not implemented, and the queue's pause/resume endpoints described by an earlier revision of this
 document do not exist.
 
 ### Queue item lifecycle
 
-`QueueItemStatus` (`models/queue_item.rs`) uses the same five names:
+`QueueItemStatus` (`models/queue_item.rs`) uses the same six names:
 
 ```
 PENDING ──▶ RUNNING ──┬──▶ COMPLETED
                       ├──▶ FAILED     ──▶ (retry -> PENDING)
+                      ├──▶ GRADING ──▶ COMPLETED / FAILED / CANCELLED
                       └──▶ CANCELLED
 ```
 
+A handed-off item goes RUNNING → GRADING (`mark_grading_current`) and its terminal transition is
+owned by the detached grading task — `complete_current`/`fail_current`/`cancel_item` are all
+no-ops against an already-terminal item, so a cancel racing the verdict never double-writes.
 `POST /api/benchmark/queue/retry/{id}` moves a failed item back to `PENDING`. There is no dead
 letter queue, and `clear-terminal` simply deletes finished items.
 

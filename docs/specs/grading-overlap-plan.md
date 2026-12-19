@@ -2,7 +2,7 @@
 
 **Spec:** `docs/specs/grading-overlap.md` (approved 2026-12-19)
 **Branch:** `feature/grading-overlap`
-**Status:** Draft for review — plan-phase code reading done, no implementation yet.
+**Status:** Implemented 2026-12-19 — all tasks complete; released as v1.7.0.
 
 ---
 
@@ -75,7 +75,7 @@ SWE-bench categories.
 
 ### Phase 1: Foundation
 
-- [ ] **Task 1 — `GRADING` status end-to-end (renderable, typed)**
+- [x] **Task 1 — `GRADING` status end-to-end (renderable, typed)**
   - `RunStatus::GRADING` + `QueueItemStatus::GRADING`; `is_active` (+GRADING),
     `is_terminal` (excl.), `From<RunStatus>`, Display, cancel-from-GRADING;
     dashboard.tera badge branch + CSS class + JS badge logic; confirm scoring
@@ -88,7 +88,7 @@ SWE-bench categories.
     `benchmark-web/templates/dashboard.tera` (+ static css), tests.
   - Scope: S (3-4 files). Dependencies: none.
 
-- [ ] **Task 2 — `AgentResult.grading_duration_ms`**
+- [x] **Task 2 — `AgentResult.grading_duration_ms`**
   - `Option<u64>` + `#[serde(default)]`; set in phase B (Task 3+); phase A
     leaves it `None`.
   - Acceptance: deserializes real historical result files (sample from
@@ -99,11 +99,11 @@ SWE-bench categories.
   - Scope: XS (1-2 files). Dependencies: none.
 
 ### Checkpoint: Foundation
-- [ ] Full suite + lint green; `GRADING` renders; schema additive.
+- [x] Full suite + lint green; `GRADING` renders; schema additive.
 
 ### Phase 2: Phased API (core)
 
-- [ ] **Task 3 — `VerificationHandle` + phased trait methods + sweb split (pi)**
+- [x] **Task 3 — `VerificationHandle` + phased trait methods + sweb split (pi)**
   - `VerificationHandle` trait, `PhasedOutcome`, `run_phased` /
     `finish_verification` on `Agent` with monolithic defaults; split pi's
     `run_sweb`: phase A = sandbox + agent run + `end_dt` timing; phase B =
@@ -119,7 +119,7 @@ SWE-bench categories.
     phase-B entry lands there).
   - Scope: M (3-4 files). Dependencies: Task 2.
 
-- [ ] **Task 4 — reference sweb split + parity golden test**
+- [x] **Task 4 — reference sweb split + parity golden test**
   - Same split for `reference.rs::run_sweb`; golden test: reference agent on
     one instance, phased path vs monolithic path produce equal `AgentResult`
     (success/verdict/exit-code/duration-fields; timestamps excluded).
@@ -129,7 +129,7 @@ SWE-bench categories.
   - Files: `crates/benchmark-core/src/agent/reference.rs` + test.
   - Scope: S (2 files). Dependencies: Task 3.
 
-- [ ] **Task 5 — polyglot split (pi + reference) + cancellation wiring**
+- [x] **Task 5 — polyglot split (pi + reference) + cancellation wiring**
   - Split `run_exercise_with_timeout` (both adapters): phase A = sandbox +
     agent; phase B = trace + `run_tests_with_sandbox` + result build; add
     optional cancellation token to `run_tests_with_sandbox` (the shared
@@ -142,12 +142,12 @@ SWE-bench categories.
   - Scope: M (2-3 files). Dependencies: Task 4.
 
 ### Checkpoint: Core parity
-- [ ] Golden tests prove phase-split == monolithic for both categories;
+- [x] Golden tests prove phase-split == monolithic for both categories;
   cancellation reaches phase B; full suite green.
 
 ### Phase 3: Executor wiring (web)
 
-- [ ] **Task 6 — detached grading + `FinalizeGuard` + slot release**
+- [x] **Task 6 — detached grading + `FinalizeGuard` + slot release**
   - `FinalizeGuard` (Drop-based, idempotent: finalizes session + queue item
     once); `process_queue_item` wait loop breaks on `GRADING` (item →
     GRADING); `execute()` on `Pending`: session → GRADING (manager's copy),
@@ -167,7 +167,7 @@ SWE-bench categories.
   - Scope: M-L (3-5 files). Dependencies: Tasks 1, 3 — plus merges of the
     ws-status and ws-core workstreams (see Execution strategy).
 
-- [ ] **Task 7 — cancellation during GRADING**
+- [x] **Task 7 — cancellation during GRADING**
   - `cancel_queue_item`/`cancel_session` from GRADING: token fires → phase B
     eval/test killed → result CANCELLED → session/item CANCELLED (guard
     no-ops if the item is already terminal) → pod dies with the handle.
@@ -179,12 +179,12 @@ SWE-bench categories.
   - Scope: S (2-3 files). Dependencies: Tasks 5, 6.
 
 ### Checkpoint: End-to-end
-- [ ] Slot-release, transitions, cancellation, single-save all proven by
+- [x] Slot-release, transitions, cancellation, single-save all proven by
   tests; full suite + lint green.
 
 ### Phase 4: Sweep + release
 
-- [ ] **Task 8 — orphan-job startup sweep**
+- [x] **Task 8 — orphan-job startup sweep**
   - At web startup: list jobs labelled
     `app.kubernetes.io/name: llm-benchmark-exercise` in the benchmark
     namespace; delete those older than 30 min (documented constant); log each
@@ -198,7 +198,7 @@ SWE-bench categories.
     in `benchmark-web/src/lib.rs`.
   - Scope: M (2-3 files). Dependencies: none (independent).
 
-- [ ] **Task 9 — docs + release sync**
+- [x] **Task 9 — docs + release sync**
   - `docs/API.md` (GRADING status value, grading count if exposed), CHANGELOG
     entry, version 1.6.9 → 1.7.0 (workspace), release build smoke (`--help`
     for each binary), spec's open questions marked resolved.
@@ -209,7 +209,7 @@ SWE-bench categories.
   - Scope: S (4 files, docs-only). Dependencies: Tasks 1-8.
 
 ### Checkpoint: Complete
-- [ ] All acceptance criteria met; manual verification plan below handed to
+- [x] All acceptance criteria met; manual verification plan below handed to
   the user (they own the server and drive the run).
 
 ## Manual verification after deploy (user drives)
