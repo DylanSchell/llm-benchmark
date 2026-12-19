@@ -82,6 +82,18 @@ pub struct CachedResult {
     pub start_time: String,
     #[serde(default)]
     pub end_time: String,
+    /// Grading verdict summary stored on the result (`AgentResult.output`), e.g.
+    /// `UNRESOLVED (F2P 0/1, P2P 69/69)`. Empty for older result files.
+    #[serde(default)]
+    pub verdict: String,
+    /// Why the run did not succeed (`AgentResult.error_message`); `None` on success
+    /// and on every result file written before this field existed.
+    #[serde(default)]
+    pub error_message: Option<String>,
+    /// Duration of the detached grading phase in milliseconds. `None` on monolithic
+    /// runs and on result files predating the field.
+    #[serde(default)]
+    pub grading_duration_ms: Option<u64>,
 }
 
 /// Result of listing individual results.
@@ -142,6 +154,15 @@ pub struct IndividualResult {
     pub tool_time: Option<String>,
     /// Tool time in seconds, for numeric sorting.
     pub sort_tool_time: Option<f64>,
+    /// Grading verdict summary (F2P/P2P counts), `None` when the result carries none.
+    pub verdict: Option<String>,
+    /// Human-readable reason the run did not succeed.
+    pub error_message: Option<String>,
+    /// Grading phase duration, in milliseconds.
+    #[serde(default)]
+    pub grading_duration_ms: Option<u64>,
+    /// Formatted grading time (`None` when the run did not measure it separately).
+    pub grading_time: Option<String>,
     // Exercise count fields (from CachedResult)
     pub total_exercises: i32,
     pub successful: i32,

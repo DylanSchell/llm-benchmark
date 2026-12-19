@@ -268,6 +268,14 @@ impl ResultService {
                         .then(|| Self::format_duration(cached_result.tool_time_ms as f64 / 1000.0)),
                     sort_tool_time: (cached_result.tool_time_ms > 0)
                         .then_some(cached_result.tool_time_ms as f64 / 1000.0),
+                    verdict: (!cached_result.verdict.is_empty())
+                        .then(|| cached_result.verdict.clone()),
+                    error_message: cached_result.error_message.clone(),
+                    grading_duration_ms: cached_result.grading_duration_ms,
+                    grading_time: cached_result
+                        .grading_duration_ms
+                        .filter(|ms| *ms > 0)
+                        .map(|ms| Self::format_duration(ms as f64 / 1000.0)),
                     tokens_per_sec: None, // Will be calculated after model/wall duration is known
                     turn_count: cached_result.turn_count,
                     tool_call_count: cached_result.tool_call_count,
@@ -625,6 +633,54 @@ mod tests {
             Category::Sweb,
             dir
         ));
+    }
+
+    /// The projection from `CachedResult` onto `IndividualResult` is the link that
+    /// decides what the detail page can show: the verdict and the grading phase
+    /// duration are persisted on the result file, and were dropped here.
+    #[test]
+    fn the_projection_carries_the_verdict_and_grading_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let run_dir = dir.join(result_directory("pi", "m")).join("sweb");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("result_pi_python_inst-1.json"),
+            // `duration` is required on AgentResult (no serde default); omitting it
+            // makes the loader silently drop the file rather than error.
+            r#"{"success": false, "category": "sweb", "language": "python",
+                "exerciseName": "inst-1", "model": "m", "duration": 155000,
+                "modelTimeMs": 116091, "toolTimeMs": 28852,
+                "output": "UNRESOLVED (F2P 0/1, P2P 69/69)",
+                "errorMessage": "UNRESOLVED - F2P failed: test_matmul",
+                "grading_duration_ms": 48213}"#,
+        )
+        .unwrap();
+
+        let service = ResultService::empty(dir.to_path_buf());
+        service.load_all_results();
+
+        let results =
+            service.list_individual_results(None, None, None, Some("inst-1"), false, None);
+        assert_eq!(results.len(), 1, "the sweb result must be listed");
+        let r = &results[0];
+
+        assert_eq!(
+            r.verdict.as_deref(),
+            Some("UNRESOLVED (F2P 0/1, P2P 69/69)"),
+            "the F2P/P2P verdict summary must reach the projection"
+        );
+        assert_eq!(
+            r.error_message.as_deref(),
+            Some("UNRESOLVED - F2P failed: test_matmul"),
+            "the named failing test must reach the projection"
+        );
+        assert_eq!(r.grading_duration_ms, Some(48213));
+        assert_eq!(
+            r.grading_time.as_deref(),
+            Some("48s"),
+            "the grading phase duration must be formatted for display"
+        );
     }
 
     #[test]
