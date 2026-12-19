@@ -109,11 +109,12 @@ jobs:
           esac
           base="https://github.com/mozilla/sccache/releases/download/v${version}"
           asset="sccache-v${version}-${arch}.tar.gz"
-          # --retry-all-errors: the release-asset CDN answers with intermittent 404s;
-          # a transient miss must not fail the job.
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-delay 3 --retry-all-errors \
+          # The release-asset CDN answers with intermittent 404 windows (observed twice
+          # during the trial, also from the dev machine); a generous retry budget rides
+          # them out instead of failing the job.
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
             -o "$asset" "${base}/${asset}"
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-delay 3 --retry-all-errors \
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
             -o "${asset}.sha256" "${base}/${asset}.sha256"
           # sccache publishes a bare-hash .sha256 asset; pair it with the downloaded file.
           echo "$(cat "${asset}.sha256")  ${asset}" | sha256sum -c -
@@ -137,11 +138,12 @@ jobs:
           esac
           base="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}"
           asset="cargo-nextest-${version}-${arch}.tar.gz"
-          # --retry-all-errors: the release-asset CDN answers with intermittent 404s;
-          # a transient miss must not fail the job.
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-delay 3 --retry-all-errors \
+          # The release-asset CDN answers with intermittent 404 windows (observed twice
+          # during the trial, also from the dev machine); a generous retry budget rides
+          # them out instead of failing the job.
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
             -o "$asset" "${base}/${asset}"
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-delay 3 --retry-all-errors \
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
             -o "${asset}.sha256" "${base}/${asset}.sha256"
           # nextest's .sha256 asset is "<hash>  <filename>", directly usable with sha256sum -c.
           sha256sum -c "${asset}.sha256"
