@@ -107,15 +107,26 @@ jobs:
             x86_64 | amd64) arch="x86_64-unknown-linux-musl" ;;
             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
           esac
-          base="https://github.com/mozilla/sccache/releases/download/v${version}"
+          repo="mozilla/sccache"
+          tag="v${version}"
+          base="https://github.com/${repo}/releases/download/${tag}"
+          api="https://api.github.com/repos/${repo}/releases"
+          # fetch_asset <asset-name> <output>: the release-asset CDN intermittently 404s a
+          # valid asset for minutes at a time (observed ~10 min during the trial, from the
+          # job pods and the dev machine alike) while api.github.com keeps serving the same
+          # asset; fall back to the API rather than fail the job on somebody's bad CDN day.
+          fetch_asset() {
+            local name="$1" out="$2" id
+            if curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$out" "${base}/${name}"; then
+              return 0
+            fi
+            echo "direct download of ${name} failed; falling back to the GitHub API" >&2
+            id=$(curl --proto '=https' --tlsv1.2 -sSfL -H 'Accept: application/vnd.github+json' "${api}/tags/${tag}" | python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$name") || return 1
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -H 'Accept: application/octet-stream' -o "$out" "${api}/assets/${id}"
+          }
           asset="sccache-v${version}-${arch}.tar.gz"
-          # The release-asset CDN answers with intermittent 404 windows (observed twice
-          # during the trial, also from the dev machine); a generous retry budget rides
-          # them out instead of failing the job.
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
-            -o "$asset" "${base}/${asset}"
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
-            -o "${asset}.sha256" "${base}/${asset}.sha256"
+          fetch_asset "$asset" "$asset"
+          fetch_asset "${asset}.sha256" "${asset}.sha256"
           # sccache publishes a bare-hash .sha256 asset; pair it with the downloaded file.
           echo "$(cat "${asset}.sha256")  ${asset}" | sha256sum -c -
           tar xzf "$asset"
@@ -136,15 +147,25 @@ jobs:
             x86_64 | amd64) arch="x86_64-unknown-linux-musl" ;;
             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
           esac
-          base="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}"
+          repo="nextest-rs/nextest"
+          tag="cargo-nextest-${version}"
+          base="https://github.com/${repo}/releases/download/${tag}"
+          api="https://api.github.com/repos/${repo}/releases"
+          # fetch_asset <asset-name> <output>: see the sccache step — the release-asset
+          # CDN 404ed this very asset for ~10 minutes during the trial; the API fallback
+          # kept working.
+          fetch_asset() {
+            local name="$1" out="$2" id
+            if curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$out" "${base}/${name}"; then
+              return 0
+            fi
+            echo "direct download of ${name} failed; falling back to the GitHub API" >&2
+            id=$(curl --proto '=https' --tlsv1.2 -sSfL -H 'Accept: application/vnd.github+json' "${api}/tags/${tag}" | python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$name") || return 1
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -H 'Accept: application/octet-stream' -o "$out" "${api}/assets/${id}"
+          }
           asset="cargo-nextest-${version}-${arch}.tar.gz"
-          # The release-asset CDN answers with intermittent 404 windows (observed twice
-          # during the trial, also from the dev machine); a generous retry budget rides
-          # them out instead of failing the job.
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
-            -o "$asset" "${base}/${asset}"
-          curl --proto '=https' --tlsv1.2 -sSfL --retry 8 --retry-delay 10 --retry-all-errors \
-            -o "${asset}.sha256" "${base}/${asset}.sha256"
+          fetch_asset "$asset" "$asset"
+          fetch_asset "${asset}.sha256" "${asset}.sha256"
           # nextest's .sha256 asset is "<hash>  <filename>", directly usable with sha256sum -c.
           sha256sum -c "${asset}.sha256"
           tar xzf "$asset" cargo-nextest
