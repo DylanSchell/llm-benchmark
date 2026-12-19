@@ -64,3 +64,6 @@ package-lock.json
 httpbin/certs/*.key
 httpbin/certs/*.srl
 httpbin/certs/*.csr
+
+# pi harness session state
+.pi/
