@@ -2,6 +2,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Identifies which agent / coding assistant is being benchmarked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +219,49 @@ use crate::exercise_source::ExerciseSource;
 /// is the follow-up, and this alias is what makes it a one-file change.
 pub type AgentError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Opaque handle for a run whose agent phase has finished and whose
+/// verification (grading) is still owed.
+///
+/// Phase B — trace export, test/eval run, grading and result build — is the
+/// single [`complete`](VerificationHandle::complete) call. The handle is
+/// deliberately opaque (a trait object): the concrete handles live in
+/// `benchmark-core` and hold a `Sandbox`, so a typed handle here would cycle
+/// the dependency. The handle owns the sandbox `Arc` (dropping it tears the
+/// pod/container down — `Drop` runs on the normal path, on errors and on
+/// panics) and the work dir, so cleanup happens exactly once however phase B
+/// ends.
+#[async_trait::async_trait]
+pub trait VerificationHandle: Send + Sync {
+    /// Run the verification phase and return the final [`AgentResult`].
+    ///
+    /// Implementations must pass the cancellation token captured at phase-A
+    /// time to every sandbox command they issue: a token fired during grading
+    /// has to kill the test/eval run instead of waiting out the container
+    /// timeout. The agent's own token field must not be re-read here — the
+    /// agent object is shared across exercises and may already carry the next
+    /// session's token by the time this runs detached.
+    async fn complete(&self) -> Result<AgentResult, AgentError>;
+}
+
+/// Outcome of a phased agent run (see [`Agent::run_phased_sweb`] and
+/// [`Agent::run_phased_exercise`]).
+// The size difference is inherent to the settled design (`Complete(AgentResult)`
+// unboxed); this enum is constructed once per run and moved into a task, never
+// in a hot collection, so the 304-byte worst case is irrelevant.
+#[allow(clippy::large_enum_variant)]
+pub enum PhasedOutcome {
+    /// Agent phase done, grading owed. The handle carries everything phase B
+    /// needs (sandbox, work dir, identity, timing, agent exit status,
+    /// results dir, cancellation token); drop it to tear the pod down and
+    /// remove the work dir.
+    Pending(Arc<dyn VerificationHandle>),
+    /// Nothing to grade — the run finished inline (e.g. cancelled during the
+    /// agent phase, or a path with no verification step). Existing inline
+    /// flow: the caller owns any work-dir cleanup, exactly as with the
+    /// monolithic methods.
+    Complete(AgentResult),
+}
+
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
@@ -299,6 +343,85 @@ pub trait Agent: Send + Sync {
             eval_timeout_secs,
         );
         Err(format!("agent {} does not support SWE-bench runs", self.get_name()).into())
+    }
+
+    /// Phased SWE-bench entry point: run the agent phase (sandbox + agent run
+    /// + timing) and return either the final result (nothing to grade, e.g.
+    /// cancelled during the agent phase) or a [`PhasedOutcome::Pending`]
+    /// handle the caller can finish later in a detached task.
+    ///
+    /// Benchmark-time semantics are unchanged: `duration_ms` on the eventual
+    /// result is the agent phase only. On `Pending`, the handle owns the work
+    /// dir (its `Drop` removes it); on `Complete` or an error, the caller
+    /// owns the work dir, exactly as with [`Self::run_sweb`].
+    ///
+    /// Default: today's monolithic [`Self::run_sweb`] wrapped as
+    /// [`PhasedOutcome::Complete`], so adapters without a verification split
+    /// (`claude`, the CLI path) keep current behavior untouched.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_phased_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<PhasedOutcome, AgentError> {
+        Ok(PhasedOutcome::Complete(
+            self.run_sweb(
+                instance_id,
+                work_dir,
+                image,
+                model,
+                thinking_level,
+                results_dir,
+                eval_timeout_secs,
+            )
+            .await?,
+        ))
+    }
+
+    /// Phased polyglot (Exercism) entry point — same contract as
+    /// [`Self::run_phased_sweb`], against [`Self::run_exercise_with_timeout`].
+    ///
+    /// Default: today's monolithic flow wrapped as [`PhasedOutcome::Complete`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run_phased_exercise(
+        &self,
+        exercise: &crate::exercise::Exercise,
+        source: &dyn ExerciseSource,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        timeout_override_secs: Option<u64>,
+    ) -> Result<PhasedOutcome, AgentError> {
+        Ok(PhasedOutcome::Complete(
+            self.run_exercise_with_timeout(
+                exercise,
+                source,
+                model,
+                thinking_level,
+                results_dir,
+                timeout_override_secs,
+            )
+            .await?,
+        ))
+    }
+
+    /// Finish a phased run: execute phase B (verification/grading) on the
+    /// handle from [`PhasedOutcome::Pending`] and return the final
+    /// [`AgentResult`].
+    ///
+    /// Default: delegate to [`VerificationHandle::complete`] — the handle is
+    /// self-contained. Adapters override only if phase B needs adapter state
+    /// the handle does not carry.
+    async fn finish_verification(
+        &self,
+        handle: Arc<dyn VerificationHandle>,
+    ) -> Result<AgentResult, AgentError> {
+        handle.complete().await
     }
 
     /// Returns the agent's name (e.g., "reference", "claude", "pi").
