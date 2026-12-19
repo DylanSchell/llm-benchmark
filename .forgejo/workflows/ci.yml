@@ -116,14 +116,21 @@ jobs:
       # `--workspace` is load-bearing: Cargo.toml sets default-members = ["."], so a bare
       # `cargo build` produces only the launcher and silently leaves benchmark-cli,
       # benchmark-reporter and benchmark-token-report unbuilt.
+      #
+      # Release binaries are a release artifact, not PR feedback: a full release compile
+      # is the single most expensive step here (~5.5 min on the arm64 runners), and a PR
+      # cannot break the tag/packaging path any further than the tests and lint already
+      # cover. main and tags still build and smoke-test them on every push.
       - name: Test
         run: cargo test --workspace --lib --bins --tests --locked
 
       - name: Build release binaries
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: cargo build --release --workspace --locked
 
       - name: Smoke test the binaries
         # Every binary CI ships is exercised once; a new binary should get the same step.
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           for bin in llm-benchmark benchmark-cli benchmark-reporter benchmark-token-report; do
