@@ -190,15 +190,24 @@ jobs:
           rm -f "$asset" cargo-nextest
           "$HOME/.cargo/bin/cargo-nextest" --version
 
-      - name: Restore sccache cache
-        # Cache problems must never fail a job — a missing cache only costs a recompile — so
-        # both cache steps are continue-on-error.
+      - name: sccache cache
+        # actions/cache@v4 is main=restore / post=save: this step restores before the
+        # first compile step, and its post phase — which this runner executes at job
+        # end, after the last compile step (the release build on main/tags, the test
+        # compile on PRs) — saves once under the same key. Verified in run 1556:
+        # "Cache saved with key: sccache-1556-1" (~300 MB zstd blob). A second,
+        # explicit save step would make both steps' post phases race to reserve the
+        # same key (harmless "Unable to reserve cache ... another job may be creating
+        # this cache", but noise on every run), so there is exactly one step here.
         #
-        # Key design: sccache hashes every cache entry by compiler, flags and inputs, so a
-        # stale or partially overlapping cache can only ever cost a miss, never produce a
-        # wrong artifact. A unique-per-run key with a prefix restore-key therefore always
-        # serves the most recent cache and lets old entries age out via the cache server's
-        # own eviction — no invalidation key to maintain.
+        # Cache problems must never fail a job — a missing cache only costs a
+        # recompile — hence continue-on-error.
+        #
+        # Key design: sccache hashes every cache entry by compiler, flags and inputs,
+        # so a stale or partially overlapping cache can only ever cost a miss, never
+        # produce a wrong artifact. A unique-per-run key with a prefix restore-key
+        # therefore always serves the most recent cache and lets old entries age out
+        # via the cache server's own eviction — no invalidation key to maintain.
         uses: actions/cache@v4
         continue-on-error: true
         with:
@@ -270,17 +279,6 @@ jobs:
           for bin in llm-benchmark benchmark-cli benchmark-reporter benchmark-token-report; do
             "./target/release/${bin}" --help >/dev/null
           done
-
-      - name: Save sccache cache
-        # ONE save, after the last compile step of the job: the release build on main/tags,
-        # or the test compile on PRs (the release steps above are skipped there, so this
-        # step simply follows the Test step). Same key as the restore step, so this run's
-        # entry becomes the next run's restore-keys match.
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ${{ github.workspace }}/.sccache-cache
-          key: sccache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify exercises.lock.yaml is unchanged
         # The build re-fetches the pinned tracks and rewrites the lock; a diff means the manifest
