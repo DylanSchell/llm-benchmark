@@ -40,6 +40,11 @@ on:
       - 'exercises.lock.yaml'
       - '.forgejo/workflows/docker.yml'
   workflow_dispatch:
+    inputs:
+      force_full_build:
+        description: Rebuild sandbox+agent even when the docker/ inputs are unchanged
+        type: boolean
+        default: false
 
 env:
   REGISTRY: forgejo.schell.io
@@ -106,7 +111,61 @@ jobs:
             exit 1
           fi
 
+      # Hash-gated image builds: the sandbox (language toolchains) and agent images depend
+      # only on docker/ inputs — the same set runner.lock's inputHash covers — so they are
+      # rebuilt only when those inputs change (a pin bump, which CI forces to carry a version
+      # bump). A source-only release can bump the version without changing content, leaving
+      # the :version tag absent: that is a manifest-only retag from :latest, not a rebuild.
+      # The app image is built unconditionally — it carries the binary, so it changes with
+      # every source commit.
+      - name: Plan image builds (hash-gated)
+        id: plan
+        run: |
+          set -euo pipefail
+          version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
+          hash="$(./build.sh docker-hash)"
+          lock_hash="$(sed -n 's/^inputHash=//p' docker/runner.lock)"
+          sandbox_repo="$(./build.sh docker-repo sandbox)"
+          agent_repo="$(./build.sh docker-repo agent)"
+
+          needs_content=0
+          retag=0
+          if [[ "$hash" != "$lock_hash" ]]; then
+            needs_content=1
+          elif [[ "${{ inputs.force_full_build }}" == "true" ]]; then
+            needs_content=1
+          else
+            # Inputs unchanged: only the :version tag can be missing. Retag from :latest
+            # when it exists; full-build when neither tag does (registry loss).
+            for repo in "$sandbox_repo" "$agent_repo"; do
+              if ! docker buildx imagetools inspect "${repo}:${version}" >/dev/null 2>&1; then
+                if docker buildx imagetools inspect "${repo}:latest" >/dev/null 2>&1; then
+                  retag=1
+                else
+                  needs_content=1
+                fi
+              fi
+            done
+          fi
+
+          {
+            echo "version=${version}"
+            echo "sandbox_repo=${sandbox_repo}"
+            echo "agent_repo=${agent_repo}"
+            echo "needs_content_build=${needs_content}"
+            echo "retag=${retag}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$needs_content" == "1" ]]; then
+            echo "PLAN: full build of sandbox+agent (docker/ inputs changed, forced, or tags missing)"
+          elif [[ "$retag" == "1" ]]; then
+            echo "PLAN: retag sandbox+agent to :${version} (inputs unchanged; version tag missing)"
+          else
+            echo "PLAN: skip sandbox+agent (inputs unchanged, :${version} present); build app only"
+          fi
+
       - name: Build and push the sandbox image
+        if: steps.plan.outputs.needs_content_build == '1'
         run: |
           set -euo pipefail
           version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
@@ -118,8 +177,25 @@ jobs:
             --tag "${repo}:latest" --tag "${repo}:${version}" \
             -f docker/Dockerfile.sandbox docker
 
+      # Content-identical version-tag pointer: inputs unchanged, but the last build predates
+      # the current version (source-only release). Manifest-only — no layer work, seconds.
+      # The image's RUNNER_VERSION label still records the version it was built at; the tag
+      # is the pointer.
+      - name: Retag the sandbox image to the current version
+        if: steps.plan.outputs.needs_content_build == '0' && steps.plan.outputs.retag == '1'
+        run: |
+          set -euo pipefail
+          repo="${{ steps.plan.outputs.sandbox_repo }}"
+          version="${{ steps.plan.outputs.version }}"
+          mkdir -p /tmp/retag-sandbox
+          printf 'FROM %s:latest\n' "$repo" > /tmp/retag-sandbox/Dockerfile
+          docker buildx build --push --platform "$PLATFORM" --provenance=false \
+            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            /tmp/retag-sandbox
+
       # The app image is FROM the agent image, so this must be pushed before the app build.
       - name: Build and push the agent image
+        if: steps.plan.outputs.needs_content_build == '1'
         run: |
           set -euo pipefail
           version="$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
@@ -130,6 +206,18 @@ jobs:
             "${args[@]}" \
             --tag "${repo}:latest" --tag "${repo}:${version}" \
             -f docker/Dockerfile.agent docker
+
+      - name: Retag the agent image to the current version
+        if: steps.plan.outputs.needs_content_build == '0' && steps.plan.outputs.retag == '1'
+        run: |
+          set -euo pipefail
+          repo="${{ steps.plan.outputs.agent_repo }}"
+          version="${{ steps.plan.outputs.version }}"
+          mkdir -p /tmp/retag-agent
+          printf 'FROM %s:latest\n' "$repo" > /tmp/retag-agent/Dockerfile
+          docker buildx build --push --platform "$PLATFORM" --provenance=false \
+            --tag "${repo}:latest" --tag "${repo}:${version}" \
+            /tmp/retag-agent
 
       - name: Build and push the app image
         run: |

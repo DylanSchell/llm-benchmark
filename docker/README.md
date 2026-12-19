@@ -65,6 +65,16 @@ and reads the build args from `./build.sh docker-args KIND` and the repositories
 `./build.sh docker-repo KIND`, so the pin list and the per-image base references are not duplicated
 in YAML. `docker-args` prints one token per line; `docker-repo` prints the repository.
 
+CI **hash-gates** the sandbox and agent builds: those two images depend only on `docker/` inputs —
+the same set `runner.lock`'s `inputHash` covers (`./build.sh docker-hash`) — so they are rebuilt
+only when those inputs change (a re-pin, which CI forces to carry a version bump). On ordinary
+source commits the workflow builds the app image only. A source-only release bumps the version
+without changing content and leaves the `:<version>` tag absent; CI then retags `:latest` to the
+new version — a manifest-only operation, no layer work (the image's `RUNNER_VERSION` label still
+records the version it was built at; the tag is the pointer). If the registry has lost a tag
+entirely, the plan falls back to a full build, and `workflow_dispatch` exposes `force_full_build`
+for the same override.
+
 Every build tags the image twice: `<image>:<version>` and `<image>:latest`, where `<version>` is the
 project version from `Cargo.toml` and `<image>`
 defaults to `ghcr.io/dylanschell/llm-benchmark-runner`. `:latest` is the development convenience

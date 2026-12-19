@@ -69,7 +69,10 @@ dispatch in `src/main.rs` before editing.
   have no prompt and log verbatim.
 - **Version pins.** `docker/pins.env` is the single source of truth for everything the runner image
   pulls. Any change there is a runner-image change and needs a `Cargo.toml` version bump; CI's
-  `docker-inputs` job enforces it via `./build.sh docker-verify`.
+  `docker-inputs` job enforces it via `./build.sh docker-verify`. `docker.yml` hash-gates the
+  sandbox/agent image builds on the same `docker/` inputs (`inputHash` vs `./build.sh docker-hash`):
+  they rebuild only when those inputs change, are retagged from `:latest` when the `:<version>` tag
+  is missing (source-only releases), and the app image builds on every triggered commit.
 - **Exercise content is not committed.** `exercises.manifest.yaml` pins upstream tracks; the build
   script re-fetches, prunes and rewrites `exercises.lock.yaml`, which *is* committed and which CI
   diffs. Touch the manifest → rebuild `benchmark-exercises` → commit the regenerated lock.

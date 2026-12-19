@@ -30,6 +30,7 @@ Commands:
   docker-push            Publish the built runner image to its registry (never automatic)
   docker-run             Run a command inside the runner container
   docker-verify          Check docker/ inputs against docker/runner.lock
+  docker-hash            Print the hash of the current docker/ inputs (CI build gating)
   cargo                  Pass-through to cargo
   test                   Run all workspace tests (unit + integration, as CI does)
   lint                   Formatting and clippy, exactly as the CI lint job runs them
@@ -595,7 +596,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             --arch)  ARCH="$2";       shift 2 ;;
             --tag)   TAG="$2";        shift 2 ;;
             --image) IMAGE_REPO="$2";  shift 2 ;;
-            docker-build|build|docker-build-sandbox|docker-build-agent|docker-build-app|docker-args|docker-repo|docker-push|push|docker-run|run|docker-verify|verify|cargo|test|lint|clean)
+            docker-build|build|docker-build-sandbox|docker-build-agent|docker-build-app|docker-args|docker-repo|docker-push|push|docker-run|run|docker-verify|verify|docker-hash|cargo|test|lint|clean)
                 COMMAND="$1"
                 shift
                 ;;
@@ -613,6 +614,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         docker-push|push)     docker_push ;;
         docker-run|run)       docker_run "$@" ;;
         docker-verify|verify) docker_verify ;;
+        docker-hash)      docker_input_hash ;;
         cargo)                cargo_cmd "$@" ;;
         test)                 test_all ;;
         lint)                 lint_all ;;

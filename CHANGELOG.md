@@ -1,3 +1,13 @@
+# Unreleased
+
+- **CI: hash-gated sandbox/agent image builds** — `docker.yml` no longer rebuilds the sandbox
+  (language toolchains) and agent images on every commit to `main`. They depend only on `docker/`
+  inputs, so they are rebuilt only when that input hash changes (a re-pin, which CI forces to carry
+  a version bump); a source-only release that leaves the `:<version>` tag absent triggers a
+  manifest-only retag from `:latest` instead. The app image (which carries the binary) still builds
+  on every triggered commit. New `./build.sh docker-hash` verb exposes the same hash `docker-verify`
+  checks; `workflow_dispatch` gains a `force_full_build` override.
+
 # Changelog — v1.7.0: grading overlap (detached grading)
 
 Throughput change for long runs: the worker slot is released at agent-phase end and verification
