@@ -49,6 +49,20 @@ pub async fn run_web_server(overrides: WebOverrides) -> anyhow::Result<()> {
 
     let app_config = AppConfig::load_with(&overrides);
 
+    // Orphan sweep (grading-overlap plan, task 8): grading now runs in tasks detached from the
+    // queue worker, and a detached task's pod teardown relies on Drop — which a crash never
+    // runs. Sweep the exercise Jobs a previous process left behind before anything else starts.
+    // Non-fatal by design: a sweep failure (unreachable API server, RBAC, timeout) is logged and
+    // startup continues — a leaked Job is still bounded by its own activeDeadlineSeconds and TTL,
+    // and the next startup sweeps again.
+    //
+    // Single-server assumption: one benchmark-web instance owns the benchmark namespace. A second
+    // server sharing the cluster would have its own running Jobs exposed to the sweep — protected
+    // only by the 30-minute age threshold. Do not run two servers against one namespace.
+    if let Err(e) = cluster::sweep_orphaned_exercise_jobs(&app_config.config_path).await {
+        tracing::warn!("Orphan sweep did not complete (continuing with startup): {e}");
+    }
+
     // =============================================================================
     // Initialize Services
     // =============================================================================

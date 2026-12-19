@@ -8,7 +8,10 @@
 
 mod exec;
 mod job;
+mod sweep;
 mod tar;
+
+pub use sweep::sweep_orphaned_exercise_jobs;
 
 use anyhow::{bail, Context};
 use benchmark_core::docker::watchdog::{CommandWatchdog, ProcessKiller};
