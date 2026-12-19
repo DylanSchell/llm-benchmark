@@ -284,6 +284,9 @@ impl ResultService {
         };
 
         let output = agent_result.output.clone();
+        let verdict = output.clone();
+        let error_message = agent_result.error_message.clone();
+        let grading_duration_ms = agent_result.grading_duration_ms;
 
         // Build results list for backward compatibility
         // Store duration as numeric value for proper sorting, format later for display
@@ -418,6 +421,9 @@ impl ResultService {
             tool_call_count,
             start_time,
             end_time,
+            verdict,
+            error_message,
+            grading_duration_ms,
         }))
     }
 
@@ -577,5 +583,88 @@ impl ResultService {
     /// Get the results directory.
     pub fn results_dir(&self) -> &Path {
         &self.results_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write a result file and load it back through the real loader.
+    fn load(json: &str, filename: &str) -> CachedResult {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(filename);
+        fs::write(&path, json).expect("write result");
+        let loaded = ResultService::load_cached_result(&path)
+            .expect("load must not error")
+            .expect("a well-formed result must load");
+        // Keep the tempdir alive for the duration of the assertions.
+        std::mem::forget(dir);
+        loaded
+    }
+
+    /// A phased SWE-bench result carries the grading verdict and the grading phase
+    /// duration. The loader must project both onto the cache; they were previously
+    /// dropped here, which is why the detail page could not show them.
+    #[test]
+    fn a_phased_result_carries_the_verdict_and_grading_duration() {
+        let cached = load(
+            r##"{
+              "exerciseName": "sympy__sympy-13773",
+              "language": "python",
+              "model": "desktop/splash-qwen4-35b",
+              "success": false,
+              "exitCode": 0,
+              "duration": 155000,
+              "startTime": "2026-12-19T17:06:06.155Z",
+              "endTime": "2026-12-19T17:08:32.447Z",
+              "modelTimeMs": 116091,
+              "toolTimeMs": 28852,
+              "output": "UNRESOLVED (F2P 0/1, P2P 69/69)",
+              "errorMessage": "UNRESOLVED \u2014 F2P failed: test_matmul",
+              "grading_duration_ms": 48213
+            }"##,
+            "result_pi_python_sympy__sympy-13773.json",
+        );
+
+        assert_eq!(cached.verdict, "UNRESOLVED (F2P 0/1, P2P 69/69)");
+        assert_eq!(
+            cached.error_message.as_deref(),
+            Some("UNRESOLVED \u{2014} F2P failed: test_matmul")
+        );
+        assert_eq!(cached.grading_duration_ms, Some(48213));
+    }
+
+    /// Every result file written before the grading fields existed — including the
+    /// historical Exercism samples — must still load, with the new fields absent
+    /// rather than defaulted to a misleading zero.
+    #[test]
+    fn a_legacy_result_loads_without_the_grading_fields() {
+        let cached = load(
+            r##"{
+              "exerciseName": "say",
+              "language": "javascript",
+              "model": "pi-mac-mini-desktop",
+              "success": true,
+              "exitCode": 0,
+              "duration": 12000,
+              "startTime": "2024-01-01T00:00:00Z",
+              "endTime": "2024-01-01T00:00:12Z",
+              "modelTimeMs": 9000,
+              "toolTimeMs": 3000,
+              "output": ""
+            }"##,
+            "result_pi_javascript_say.json",
+        );
+
+        assert!(cached.verdict.is_empty(), "no verdict on a legacy result");
+        assert!(
+            cached.error_message.is_none(),
+            "no error message on a successful legacy result"
+        );
+        assert_eq!(
+            cached.grading_duration_ms, None,
+            "grading duration must stay None, not become 0"
+        );
     }
 }

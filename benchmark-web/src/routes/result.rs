@@ -284,6 +284,11 @@ pub async fn result_detail_page(
         ctx.insert("tool_time", &r.tool_time);
         ctx.insert("model_time_ms", &r.model_time_ms);
         ctx.insert("tool_time_ms", &r.tool_time_ms);
+        // Grading verdict + phase timing: both are already persisted on the result
+        // file; they were simply never projected onto IndividualResult.
+        ctx.insert("verdict", &r.verdict);
+        ctx.insert("error_message", &r.error_message);
+        ctx.insert("grading_time", &r.grading_time);
         ctx.insert("has_trace", &r.has_trace_file);
         ctx.insert("trace_url", &r.trace_url);
         // Token statistics
@@ -409,6 +414,84 @@ mod tests {
         assert_eq!(
             String::from_utf8(body.to_vec()).unwrap(),
             "pi|desktop/splash-qwen4-35b|rust|gigasecond"
+        );
+    }
+
+    /// The detail page renders the grading verdict (F2P/P2P summary + the named
+    /// failing test) and the grading phase duration. Both are persisted on the
+    /// result file; they used to be dropped at the `IndividualResult` projection.
+    #[test]
+    fn detail_page_surfaces_the_grading_verdict_and_grading_time() {
+        let engine =
+            super::super::TemplateEngine::from_embedded().expect("embedded templates load");
+
+        let mut ctx = tera::Context::new();
+        ctx.insert("agent", "pi");
+        ctx.insert("model", "desktop/splash-qwen4-35b");
+        ctx.insert("language", "python");
+        ctx.insert("exercise", "sympy__sympy-13773");
+        ctx.insert("success", &false);
+        ctx.insert("duration", "2m 35s");
+        ctx.insert("grading_time", "48s");
+        ctx.insert("verdict", "UNRESOLVED (F2P 0/1, P2P 69/69)");
+        ctx.insert("error_message", "UNRESOLVED — F2P failed: test_matmul");
+
+        let html = engine
+            .tera
+            .render("result-detail.tera", &ctx)
+            .expect("result-detail must render with a verdict");
+
+        assert!(
+            html.contains("UNRESOLVED (F2P 0/1, P2P 69/69)"),
+            "the F2P/P2P verdict summary must be rendered"
+        );
+        assert!(
+            html.contains("F2P failed: test_matmul"),
+            "the named failing test must be rendered"
+        );
+        assert!(
+            html.contains("Grading Time") && html.contains("48s"),
+            "the grading phase duration must be rendered"
+        );
+        // The two verdict strings are separate stored values; they must not run
+        // together onto one line.
+        assert!(
+            !html.contains("P2P 69/69)UNRESOLVED"),
+            "verdict and error_message must not be concatenated"
+        );
+    }
+
+    /// Every result file written before these fields existed — and every monolithic
+    /// (non-phased) run — carries no verdict and no grading duration. The page must
+    /// still render, without a blank Grading Time card.
+    #[test]
+    fn detail_page_renders_a_legacy_result_without_verdict_or_grading_time() {
+        let engine =
+            super::super::TemplateEngine::from_embedded().expect("embedded templates load");
+
+        let mut ctx = tera::Context::new();
+        ctx.insert("agent", "pi");
+        ctx.insert("model", "gemma-4-26b");
+        ctx.insert("language", "rust");
+        ctx.insert("exercise", "gigasecond");
+        ctx.insert("success", &true);
+        ctx.insert("duration", "12s");
+        ctx.insert("verdict", &Option::<String>::None);
+        ctx.insert("error_message", &Option::<String>::None);
+        ctx.insert("grading_time", &Option::<String>::None);
+
+        let html = engine
+            .tera
+            .render("result-detail.tera", &ctx)
+            .expect("result-detail must render for a legacy result");
+
+        assert!(
+            !html.contains("Grading Time"),
+            "no Grading Time card when the run never measured grading separately"
+        );
+        assert!(
+            !html.contains("Verdict"),
+            "no empty Verdict section when the result carries none"
         );
     }
 }

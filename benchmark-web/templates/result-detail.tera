@@ -39,6 +39,12 @@
                 <div class="stat-value" style="font-size: 1.5rem;">{{ tool_time | default(value="-") }}</div>
                 <div class="stat-label">Tool Time</div>
             </div>
+            {% if grading_time %}
+            <div class="stat-card">
+                <div class="stat-value" style="font-size: 1.5rem;">{{ grading_time }}</div>
+                <div class="stat-label">Grading Time</div>
+            </div>
+            {% endif %}
             {% if output_tokens %}
             <div class="stat-card">
                 <div class="stat-value" style="font-size: 1.5rem;">{{ output_tokens | default(value="0") | format_number }}</div>
@@ -52,6 +58,21 @@
             </div>
             {% endif %}
         </div>
+
+        {% if verdict or error_message %}
+        <!-- Grading verdict: the F2P/P2P summary and the named failing test(s) -->
+        <div style="margin-bottom: 1.5rem;">
+            <h3 style="margin-bottom: 0.75rem;">Verdict</h3>
+            <div style="padding: 0.75rem 1rem; border-radius: 6px; border-left: 4px solid {% if success %}#27ae60{% else %}#e74c3c{% endif %}; background: {% if success %}#eafaf1{% else %}#fdf0ee{% endif %}; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.875rem; word-break: break-word;">
+                {% if verdict %}
+                <div>{{ verdict }}</div>
+                {% endif %}
+                {% if error_message %}
+                <div{% if verdict %} style="margin-top: 0.25rem; opacity: 0.85;"{% endif %}>{{ error_message }}</div>
+                {% endif %}
+            </div>
+        </div>
+        {% endif %}
 
         <!-- Details -->
         <div style="margin-bottom: 1.5rem;">
