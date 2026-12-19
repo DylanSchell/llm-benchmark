@@ -338,7 +338,7 @@ THIRD_PARTY_NOTICES                     # Exercism attribution per track
 - **Fidelity**: dev diff vs `../polyglot-benchmark`; structural shape signatures.
 - **Integration/offline**: with `../polyglot-benchmark` absent, reference agent for
   java/python/rust/cpp; docker mount asserted unchanged.
-- **Regression**: `cargo test --workspace`, existing `html_equality` suite.
+- **Regression**: `cargo test --workspace`, existing `template_rendering` suite.
 - **Reproducibility**: two clean builds produce identical staging hashes.
 
 ## Boundaries

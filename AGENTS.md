@@ -9,7 +9,7 @@ change, not a refactor.
 
 ```bash
 ./build.sh lint                                             # rustfmt + clippy -D warnings (CI gate)
-cargo test --workspace --lib --bins --tests --locked        # everything CI runs (403 tests)
+cargo test --workspace --lib --bins --tests --locked        # everything CI runs (354 tests)
 cargo build --release --workspace --locked                  # --workspace is load-bearing, see below
 ./build.sh docker-build                                     # the runner image
 ./build.sh docker-verify                                    # docker/ inputs vs runner.lock
@@ -73,9 +73,11 @@ dispatch in `src/main.rs` before editing.
 - **Exercise content is not committed.** `exercises.manifest.yaml` pins upstream tracks; the build
   script re-fetches, prunes and rewrites `exercises.lock.yaml`, which *is* committed and which CI
   diffs. Touch the manifest → rebuild `benchmark-exercises` → commit the regenerated lock.
-- **Wire formats are shared with the Java reference.** The SCREAMING_CASE variants of `RunStatus`
-  and `QueueItemStatus` are serde output that `benchmark-web/tests/html_equality.rs` compares
-  against; they are why `clippy::upper_case_acronyms` is allowed at those two enums.
+- **SCREAMING_CASE is the wire format, frozen by stored results and the dashboard.** The
+  `RunStatus` and `QueueItemStatus` variants are serde output that every stored result file and
+  the dashboard templates/JS read verbatim; they are why `clippy::upper_case_acronyms` is allowed
+  at those two enums. (The Java-reference `html_equality` suite that once protected this was
+  removed 2026-12-19 — Java is no longer a consumer, but the spelling is still load-bearing.)
 - **Config precedence** is flag → env (`CONFIG_PATH`, `SERVER_PORT`, `RESULTS_DIR`, `PARALLELISM`)
   → `config.yaml` → default, resolved once in `benchmark-web/src/config.rs::AppConfig`. Pass flags
   as data (`WebOverrides`); do not shuttle them through the process environment.

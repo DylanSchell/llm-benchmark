@@ -42,8 +42,8 @@ impl AppConfig {
     ///
     /// Precedence is explicit flag, then environment variable, then `config.yaml`, then
     /// the built-in default. The environment stays a supported layer on purpose: the
-    /// runner image and `benchmark-web/tests/html_equality.rs` drive the server through
-    /// `SERVER_PORT`/`RESULTS_DIR` rather than through any flag.
+    /// runner image drives the server through `SERVER_PORT`/`RESULTS_DIR` rather than
+    /// through any flag.
     pub fn load_with(overrides: &WebOverrides) -> Self {
         let config_path = overrides
             .config_path

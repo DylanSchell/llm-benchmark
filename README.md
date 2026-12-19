@@ -420,8 +420,6 @@ cargo test --package benchmark-core
 cargo test --package benchmark-core -- exercise_runner::tests::test_find_exercise
 ```
 
-The web UI test suite (`benchmark-web/tests/html_equality.rs`) starts its own server on port 3000 and will fail if anything else already holds that port; set `SERVER_URL` to point at an already-running instance to skip spawning one.
-
 ---
 
 ## Contributing

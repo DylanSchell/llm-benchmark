@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 /// Status of a queue item (separate from RunStatus for the queue).
 ///
-/// SCREAMING_CASE is the serde wire format and mirrors the Java implementation, so
-/// `clippy::upper_case_acronyms` would change what the queue persists and renders.
+/// SCREAMING_CASE is the serde wire format the queue persists and the dashboard
+/// renders, so `clippy::upper_case_acronyms` would change what both consume.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueItemStatus {

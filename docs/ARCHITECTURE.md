@@ -497,7 +497,7 @@ value), and the exercise manifest is checked the same way.
 | Kind | Where | What it covers |
 |---|---|---|
 | Unit tests | `#[cfg(test)]` in each crate | Config defaults and validation, endpoint probing against real ephemeral TCP servers, the model-load gate against a fake llama-swap, container-state classification, the exercise assembler, mode restoration, template rendering |
-| Integration tests | `benchmark-web/tests/` | `template_rendering.rs`, and `html_equality.rs`, which spawns a real server and compares rendered HTML |
+| Integration tests | `benchmark-web/tests/` | `template_rendering.rs`, which renders the dashboard/run/scoring templates |
 | Network-gated tests | `benchmark-exercises-build`, `benchmark-web/src/cluster/` | Cloning a pinned track; the fidelity check against a local polyglot checkout; two live-cluster tests (Job create/exec/tar and a reference exercise in a pod) |
 
 Current count: **454 tests pass — 294 unit and 160 integration — with 11 `#[ignore]`d** (some need
