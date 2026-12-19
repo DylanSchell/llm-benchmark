@@ -67,6 +67,16 @@ jobs:
   build:
     name: build
     runs-on: ubuntu-latest
+    env:
+      # sccache wraps every rustc invocation of this job — the test compile on every ref and,
+      # on main/tags, the release build. The cache is capped at 2G and sccache evicts LRU
+      # beyond that, so a long-lived cache dir cannot grow without bound.
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: 2G
+      # Fixed, workspace-local cache dir: actions/cache needs a literal path, and this keeps
+      # the dir with the checkout regardless of which user the job image runs as. The cache
+      # steps below point at the same path.
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache-cache
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +94,127 @@ jobs:
           toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
           rustup toolchain install "${toolchain}" --profile minimal --no-self-update
           rustup default "${toolchain}"
+
+      - name: Install sccache (pinned)
+        # Pinned release with the checksum hardcoded (taken from the release's own
+        # .sha256 asset), arch-detected; the musl build is statically linked, so it
+        # runs on the job pod regardless of the image's libc. The hash lives in the
+        # file rather than being downloaded: it halves the release-asset fetches
+        # (which 404 intermittently), sidesteps the .sha256 naming conventions that
+        # differ between projects, and makes the pin reviewable in the diff. Bump
+        # the version and both hashes together.
+        run: |
+          set -euo pipefail
+          version="0.21.0"
+          case "$(uname -m)" in
+            aarch64 | arm64)
+              arch="aarch64-unknown-linux-musl"
+              expected_sha="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"
+              ;;
+            x86_64 | amd64)
+              arch="x86_64-unknown-linux-musl"
+              expected_sha="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"
+              ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          repo="mozilla/sccache"
+          tag="v${version}"
+          asset="sccache-v${version}-${arch}.tar.gz"
+          # The release-asset CDN intermittently 404s for minutes at a time (a ~10 min
+          # window was observed during the trial); fall back to api.github.com when
+          # the direct fetch fails. The API is rate-limited per source IP, which may
+          # be a shared egress — a 403 here means wait out the window and re-run.
+          if ! curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$asset" \
+               "https://github.com/${repo}/releases/download/${tag}/${asset}"; then
+            echo "direct download of ${asset} failed; falling back to the GitHub API" >&2
+            code=$(curl --proto '=https' --tlsv1.2 -sS -o /tmp/release.json -w '%{http_code}' \
+                     -H 'Accept: application/vnd.github+json' \
+                     "https://api.github.com/repos/${repo}/releases/tags/${tag}")
+            echo "GitHub API lookup: HTTP ${code}" >&2
+            if [ "$code" != "200" ]; then head -c 300 /tmp/release.json >&2; echo >&2; exit 1; fi
+            id=$(python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$asset" < /tmp/release.json) \
+              || { echo "asset ${asset} not found in the API response" >&2; exit 1; }
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 \
+                 -H 'Accept: application/octet-stream' -o "$asset" \
+                 "https://api.github.com/repos/${repo}/releases/assets/${id}"
+            rm -f /tmp/release.json
+          fi
+          echo "${expected_sha}  ${asset}" | sha256sum -c -
+          tar xzf "$asset"
+          install -m 0755 "sccache-v${version}-${arch}/sccache" "$HOME/.cargo/bin/sccache"
+          rm -rf "$asset" "sccache-v${version}-${arch}"
+          mkdir -p "$SCCACHE_DIR"
+          echo "SCCACHE_DIR=${SCCACHE_DIR}"
+          "$HOME/.cargo/bin/sccache" --version
+
+      - name: Install cargo-nextest (pinned)
+        # Same pinned-and-verified pattern as sccache (see its comment for why the
+        # checksum is hardcoded). cargo-nextest is a cargo subcommand, so installing
+        # it into the cargo bin dir is enough for `cargo nextest` to find it.
+        run: |
+          set -euo pipefail
+          version="0.9.154"
+          case "$(uname -m)" in
+            aarch64 | arm64)
+              arch="aarch64-unknown-linux-musl"
+              expected_sha="175cfa276c1a5f13e26ea45ff75fed7e97e22b38d06bcd1dd0645d9c420c6358"
+              ;;
+            x86_64 | amd64)
+              arch="x86_64-unknown-linux-musl"
+              expected_sha="20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1"
+              ;;
+            *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          repo="nextest-rs/nextest"
+          tag="cargo-nextest-${version}"
+          asset="cargo-nextest-${version}-${arch}.tar.gz"
+          # See the sccache step: direct fetch first, loud api.github.com fallback.
+          if ! curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 -o "$asset" \
+               "https://github.com/${repo}/releases/download/${tag}/${asset}"; then
+            echo "direct download of ${asset} failed; falling back to the GitHub API" >&2
+            code=$(curl --proto '=https' --tlsv1.2 -sS -o /tmp/release.json -w '%{http_code}' \
+                     -H 'Accept: application/vnd.github+json' \
+                     "https://api.github.com/repos/${repo}/releases/tags/${tag}")
+            echo "GitHub API lookup: HTTP ${code}" >&2
+            if [ "$code" != "200" ]; then head -c 300 /tmp/release.json >&2; echo >&2; exit 1; fi
+            id=$(python3 -c 'import json,sys; n=sys.argv[1]; m=[a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n]; print(m[0]) if m else sys.exit(1)' "$asset" < /tmp/release.json) \
+              || { echo "asset ${asset} not found in the API response" >&2; exit 1; }
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 5 \
+                 -H 'Accept: application/octet-stream' -o "$asset" \
+                 "https://api.github.com/repos/${repo}/releases/assets/${id}"
+            rm -f /tmp/release.json
+          fi
+          echo "${expected_sha}  ${asset}" | sha256sum -c -
+          tar xzf "$asset" cargo-nextest
+          install -m 0755 cargo-nextest "$HOME/.cargo/bin/cargo-nextest"
+          rm -f "$asset" cargo-nextest
+          "$HOME/.cargo/bin/cargo-nextest" --version
+
+      - name: sccache cache
+        # actions/cache@v4 is main=restore / post=save: this step restores before the
+        # first compile step, and its post phase — which this runner executes at job
+        # end, after the last compile step (the release build on main/tags, the test
+        # compile on PRs) — saves once under the same key. Verified in run 1556:
+        # "Cache saved with key: sccache-1556-1" (~300 MB zstd blob). A second,
+        # explicit save step would make both steps' post phases race to reserve the
+        # same key (harmless "Unable to reserve cache ... another job may be creating
+        # this cache", but noise on every run), so there is exactly one step here.
+        #
+        # Cache problems must never fail a job — a missing cache only costs a
+        # recompile — hence continue-on-error.
+        #
+        # Key design: sccache hashes every cache entry by compiler, flags and inputs,
+        # so a stale or partially overlapping cache can only ever cost a miss, never
+        # produce a wrong artifact. A unique-per-run key with a prefix restore-key
+        # therefore always serves the most recent cache and lets old entries age out
+        # via the cache server's own eviction — no invalidation key to maintain.
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/.sccache-cache
+          key: sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sccache-
 
       - name: Ensure OpenSSL headers
         # reqwest keeps native-tls via hyper-tls, so openssl-sys compiles against the system
@@ -113,6 +244,21 @@ jobs:
             exit 1
           fi
 
+      - name: Test
+        # nextest runs the same test set as `cargo test --workspace --lib --bins --tests`
+        # (399 tests; neither runs doc tests) but schedules tests per test instead of per
+        # binary. `--locked` is a first-class nextest flag passed through to the cargo
+        # build, so the lock-freshness guarantee is unchanged (verified: it errors on a
+        # stale lock without needing a separate `cargo fetch --locked`).
+        # `--workspace` is load-bearing: Cargo.toml sets default-members = ["."].
+        run: cargo nextest run --workspace --locked
+
+      - name: sccache statistics
+        # Trial observability: hit/miss counters right after the test compile, so a cache
+        # run can be verified from the job log alone. Cheap; drop when it stops earning
+        # its keep.
+        run: "$HOME/.cargo/bin/sccache --show-stats"
+
       # `--workspace` is load-bearing: Cargo.toml sets default-members = ["."], so a bare
       # `cargo build` produces only the launcher and silently leaves benchmark-cli,
       # benchmark-reporter and benchmark-token-report unbuilt.
@@ -121,9 +267,6 @@ jobs:
       # is the single most expensive step here (~5.5 min on the arm64 runners), and a PR
       # cannot break the tag/packaging path any further than the tests and lint already
       # cover. main and tags still build and smoke-test them on every push.
-      - name: Test
-        run: cargo test --workspace --lib --bins --tests --locked
-
       - name: Build release binaries
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: cargo build --release --workspace --locked
