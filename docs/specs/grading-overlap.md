@@ -52,12 +52,20 @@ the previous item is still `GRADING`; long-run wall time drops by ≈ Σ grading
    + dashboard read it verbatim); the clippy allows stay.
 2. **No cap on concurrent grading tasks** + an observability counter. Rationale:
    grading makes zero LLM calls, so the `parallelism=1` endpoint-contention
-   rationale does not apply to it; expected concurrent gradings ≈ 0.23 at
-   parallelism=1 (45s grading vs 3.3 min agents); bursts (fast failures +
-   heavy matplotlib evals) stack a few pods on a mostly-idle cluster, spread by
-   the scheduler; a saturated cluster degrades to today's behavior (Pending
-   pods), never worse. A cap at `parallelism` would re-serialize exactly the
-   case the overlap exists to fix (eval outliving the next agent phase).
+   rationale does not apply to it; concurrency is **self-limiting by Little's
+   law** — grading tasks arrive at the phase-A completion rate (the queue gate
+   frees one slot per phase A, `active_workers ≤ parallelism`), so in-flight
+   gradings ≈ G/T_A: ≈ 0.23 for pi runs (45s grading vs 3.3 min agents), ≈ 3
+   on average for reference runs (fast phase A: pod creation + gold-patch
+   application), spiking to ~G_max/T_A ≈ 17 during a matplotlib-eval stretch
+   against warm-image phase A (~26 cpu/52Gi requested — fine on a mostly-idle
+   cluster; a saturated cluster degrades to today's Pending behavior, never
+   worse). A cap at `parallelism` would re-serialize exactly the case the
+   overlap exists to fix — and for **reference runs, where grading IS the
+   dominant phase**, any finite cap discards the win entirely (uncapped, the
+   323-instance reference baseline drops from ~5.4 h serial to ~1.6 h: grading
+   fully overlapped; cold-image runs self-throttle further since phase A is
+   then image pull). The counter makes any of this observable, not assumed.
 3. **Orphan-pod startup sweep included** in this batch — detached grading
    widens the crash-orphan window (pod outlives the process that held it;
    `Drop`-based cleanup cannot run).
@@ -196,7 +204,10 @@ cargo build --release --workspace --locked             # release smoke (--help)
 
 1. Log evidence on a real run: item N+1's `Starting queue item` precedes
    item N's grading completion; run wall time ≈ Σ(agent) + one final grading
-   tail (expected ≥ +20% on long SWE-bench runs at parallelism=1).
+   tail (expected ≥ +20% on long SWE-bench runs at parallelism=1). Reference
+   baseline runs should show the larger effect (grading-dominant path:
+   ~5.4 h → ~1.6 h projection for the 323-instance set); the grading counter
+   should peak around G_max/T_A during heavy-eval stretches, not run away.
 2. `grading_duration_ms` present on new results in both categories; the
    polyglot test-phase distribution measured from real results after deploy.
 3. Server crash mid-grading → restart sweeps the orphan (manual test, logged).
