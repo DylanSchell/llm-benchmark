@@ -284,7 +284,6 @@ impl ResultService {
         };
 
         let output = agent_result.output.clone();
-        let verdict = output.clone();
         let error_message = agent_result.error_message.clone();
         let grading_duration_ms = agent_result.grading_duration_ms;
 
@@ -421,7 +420,6 @@ impl ResultService {
             tool_call_count,
             start_time,
             end_time,
-            verdict,
             error_message,
             grading_duration_ms,
         }))
@@ -627,7 +625,10 @@ mod tests {
             "result_pi_python_sympy__sympy-13773.json",
         );
 
-        assert_eq!(cached.verdict, "UNRESOLVED (F2P 0/1, P2P 69/69)");
+        assert_eq!(
+            super::super::cached_verdict(&cached),
+            "UNRESOLVED (F2P 0/1, P2P 69/69)"
+        );
         assert_eq!(
             cached.error_message.as_deref(),
             Some("UNRESOLVED \u{2014} F2P failed: test_matmul")
@@ -657,7 +658,10 @@ mod tests {
             "result_pi_javascript_say.json",
         );
 
-        assert!(cached.verdict.is_empty(), "no verdict on a legacy result");
+        assert!(
+            super::super::cached_verdict(&cached).is_empty(),
+            "no verdict on a legacy result"
+        );
         assert!(
             cached.error_message.is_none(),
             "no error message on a successful legacy result"

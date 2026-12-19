@@ -268,8 +268,10 @@ impl ResultService {
                         .then(|| Self::format_duration(cached_result.tool_time_ms as f64 / 1000.0)),
                     sort_tool_time: (cached_result.tool_time_ms > 0)
                         .then_some(cached_result.tool_time_ms as f64 / 1000.0),
-                    verdict: (!cached_result.verdict.is_empty())
-                        .then(|| cached_result.verdict.clone()),
+                    verdict: {
+                        let v = super::cached_verdict(cached_result);
+                        (!v.is_empty()).then_some(v)
+                    },
                     error_message: cached_result.error_message.clone(),
                     grading_duration_ms: cached_result.grading_duration_ms,
                     grading_time: cached_result

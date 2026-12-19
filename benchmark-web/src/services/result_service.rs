@@ -82,10 +82,6 @@ pub struct CachedResult {
     pub start_time: String,
     #[serde(default)]
     pub end_time: String,
-    /// Grading verdict summary stored on the result (`AgentResult.output`), e.g.
-    /// `UNRESOLVED (F2P 0/1, P2P 69/69)`. Empty for older result files.
-    #[serde(default)]
-    pub verdict: String,
     /// Why the run did not succeed (`AgentResult.error_message`); `None` on success
     /// and on every result file written before this field existed.
     #[serde(default)]
@@ -94,6 +90,23 @@ pub struct CachedResult {
     /// runs and on result files predating the field.
     #[serde(default)]
     pub grading_duration_ms: Option<u64>,
+}
+
+/// The grading verdict summary (`AgentResult.output`) for a cached result.
+///
+/// Read from the `results` map rather than stored as its own field: `output` is
+/// already kept there, and it is large — averaging ~63 KB across the 19.5k result
+/// files, with a ~19 MB maximum. Storing a second copy cost ~1.3 GB of resident
+/// memory at startup and OOMKilled the pod against its 4Gi limit.
+///
+/// Empty for result files that carry no verdict.
+pub fn cached_verdict(cached: &CachedResult) -> String {
+    cached
+        .results
+        .iter()
+        .find_map(|m| m.get("output"))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Result of listing individual results.
