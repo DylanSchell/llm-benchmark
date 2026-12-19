@@ -125,7 +125,7 @@
                 <tr data-item-id="{{ item.id }}" style="border-bottom: 1px solid #eee;">
                     <td style="padding: 0.5rem;">
                         <span class="status-badge
-                              {% if item.status == "RUNNING" %}status-running{% elif item.status == "COMPLETED" %}status-completed{% elif item.status == "FAILED" %}status-failed{% elif item.status == "CANCELLED" %}status-cancelled{% else %}status-pending{% endif %}">
+                              {% if item.status == "RUNNING" %}status-running{% elif item.status == "GRADING" %}status-grading{% elif item.status == "COMPLETED" %}status-completed{% elif item.status == "FAILED" %}status-failed{% elif item.status == "CANCELLED" %}status-cancelled{% else %}status-pending{% endif %}">
                               {{ item.status }}</span>
                     </td>
                     <td style="padding: 0.5rem;"><a href="/results?agent={{ item.agent_name }}{% if item.category == "aoc2015" %}&category=aoc2015{% elif item.category == "sweb" %}&category=sweb{% endif %}" style="color: #3498db; text-decoration: none;">{{ item.agent_name }}</a></td>
@@ -467,6 +467,7 @@
     function buildQueueRowHTML(item) {
         let badgeClass = 'status-pending';
         if (item.status === 'RUNNING') badgeClass = 'status-running';
+        else if (item.status === 'GRADING') badgeClass = 'status-grading';
         else if (item.status === 'COMPLETED') badgeClass = 'status-completed';
         else if (item.status === 'FAILED') badgeClass = 'status-failed';
         else if (item.status === 'CANCELLED') badgeClass = 'status-cancelled';

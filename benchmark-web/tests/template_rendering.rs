@@ -80,6 +80,97 @@ fn test_dashboard_renders_with_minimal_context() {
 }
 
 #[test]
+fn test_dashboard_renders_grading_session_and_item() {
+    use serde_json::json;
+    let engine = engine();
+
+    // A session in GRADING (agent phase done, detached grading task running)
+    // and a queue item in GRADING must both render with the distinct
+    // `status-grading` badge class on both rendering paths: the
+    // server-rendered markup and the JS badge logic in `buildQueueRowHTML`.
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"Test");
+    ctx.insert(
+        "stats",
+        &json!({
+            "total_runs": 1,
+            "total_exercises": 1,
+            "successful_exercises": 0,
+            "success_rate": 0.0,
+            "language_stats": [],
+            "agent_stats": [],
+            "model_stats": []
+        }),
+    );
+    ctx.insert("active_runs", &1);
+    ctx.insert(
+        "active_sessions",
+        &json!([{
+            "id": "sess-grading",
+            "session_id": "sess-grading",
+            "status": "GRADING",
+            "agent_name": "pi",
+            "language": "python",
+            "exercise_name": "series",
+            "completed_exercises": 0,
+            "total_exercises": 1,
+            "progress": 0.0,
+            "started_at": "2026-12-19T00:00:00Z"
+        }]),
+    );
+    ctx.insert(
+        "queue_items",
+        &json!([{
+            "id": "item-grading",
+            "status": "GRADING",
+            "agent_name": "pi",
+            "category": "polyglot",
+            "language": "python",
+            "exercise": "series",
+            "model": "test-model"
+        }]),
+    );
+    ctx.insert("running_count", &0);
+    ctx.insert("pending_count", &0);
+    ctx.insert("completed_count", &0);
+    ctx.insert("failed_count", &0);
+    ctx.insert("cancelled_count", &0);
+    ctx.insert("running_width", &"0.0");
+    ctx.insert("pending_width", &"0.0");
+    ctx.insert("completed_width", &"0.0");
+    ctx.insert("failed_width", &"0.0");
+    ctx.insert("cancelled_width", &"0.0");
+    ctx.insert("quick_bench", &false);
+
+    let rendered = engine.tera.render("dashboard.tera", &ctx);
+    assert!(
+        rendered.is_ok(),
+        "Dashboard template failed to render with a GRADING session/item: {:?}",
+        rendered.err()
+    );
+    let html = rendered.unwrap();
+
+    // The distinct badge class is present (server-rendered active-run row and
+    // queue row both emit `status-grading`; the JS source carries the branch).
+    assert!(
+        html.contains("status-grading"),
+        "GRADING badge class missing from the rendered dashboard"
+    );
+    // The wire-format spelling renders verbatim in both rows.
+    assert!(
+        html.contains(">GRADING</span>"),
+        "GRADING status text missing from the rendered dashboard"
+    );
+    // The JS queue-badge path has its own GRADING branch (not just falling
+    // through to the pending default).
+    assert!(
+        html.contains("item.status === 'GRADING'")
+            && html.contains("badgeClass = 'status-grading'"),
+        "JS badge logic missing the GRADING branch"
+    );
+}
+
+#[test]
 fn test_run_template_renders_with_models() {
     let engine = engine();
 

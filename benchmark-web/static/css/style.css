@@ -149,6 +149,12 @@ nav a:hover {
     color: white;
 }
 
+/* GRADING: agent phase done, grading still running in a detached task */
+.status-grading {
+    background: #8e44ad;
+    color: white;
+}
+
 .status-completed {
     background: #27ae60;
     color: white;

@@ -15,12 +15,18 @@ use uuid::Uuid;
 pub enum QueueItemStatus {
     PENDING,
     RUNNING,
+    /// Mirrors `RunStatus::GRADING`: agent phase done, grading still running in
+    /// a detached task. Active, not terminal — the verdict is not saved yet.
+    GRADING,
     COMPLETED,
     FAILED,
     CANCELLED,
 }
 
 impl QueueItemStatus {
+    /// Terminal = verdict saved. GRADING is deliberately excluded: a grading
+    /// item is still in flight (detached grading task, pod alive) and may yet
+    /// transition to COMPLETED/FAILED/CANCELLED.
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::COMPLETED | Self::FAILED | Self::CANCELLED)
     }
@@ -31,6 +37,7 @@ impl From<RunStatus> for QueueItemStatus {
         match status {
             RunStatus::PENDING => Self::PENDING,
             RunStatus::RUNNING => Self::RUNNING,
+            RunStatus::GRADING => Self::GRADING,
             RunStatus::COMPLETED => Self::COMPLETED,
             RunStatus::FAILED => Self::FAILED,
             RunStatus::CANCELLED => Self::CANCELLED,
@@ -43,6 +50,7 @@ impl std::fmt::Display for QueueItemStatus {
         match self {
             Self::PENDING => write!(f, "PENDING"),
             Self::RUNNING => write!(f, "RUNNING"),
+            Self::GRADING => write!(f, "GRADING"),
             Self::COMPLETED => write!(f, "COMPLETED"),
             Self::FAILED => write!(f, "FAILED"),
             Self::CANCELLED => write!(f, "CANCELLED"),
@@ -122,12 +130,14 @@ impl BenchmarkQueueItem {
         }
     }
 
-    /// Cancel a pending or running item. A running item's in-flight session is
-    /// cancelled separately by `QueueProcessor::cancel_queue_item`.
+    /// Cancel a pending, running or grading item. A running item's in-flight
+    /// session is cancelled separately by `QueueProcessor::cancel_queue_item`;
+    /// a grading item's detached grading task is cancelled the same way (the
+    /// cancellation token reaches the phase-B test/eval run).
     pub fn cancel(&mut self) {
         if matches!(
             self.status,
-            QueueItemStatus::PENDING | QueueItemStatus::RUNNING
+            QueueItemStatus::PENDING | QueueItemStatus::RUNNING | QueueItemStatus::GRADING
         ) {
             self.status = QueueItemStatus::CANCELLED;
             self.finished_at = Some(Utc::now());
@@ -186,6 +196,43 @@ mod tests {
         running.cancel();
         assert_eq!(running.status, QueueItemStatus::CANCELLED);
         assert!(running.finished_at.is_some());
+    }
+
+    /// Cancel during GRADING must be allowed: the grading task holds the
+    /// cancellation token, so firing it kills the in-flight test/eval run.
+    #[test]
+    fn cancel_marks_grading_items_cancelled() {
+        let mut grading = item(QueueItemStatus::GRADING);
+        grading.cancel();
+        assert_eq!(grading.status, QueueItemStatus::CANCELLED);
+        assert!(grading.finished_at.is_some());
+    }
+
+    #[test]
+    fn grading_is_not_terminal() {
+        assert!(!QueueItemStatus::GRADING.is_terminal());
+        assert!(QueueItemStatus::COMPLETED.is_terminal());
+        assert!(QueueItemStatus::FAILED.is_terminal());
+        assert!(QueueItemStatus::CANCELLED.is_terminal());
+    }
+
+    /// SCREAMING_CASE is the wire format the queue persists and the dashboard
+    /// renders, so serde must round-trip the variant spelling verbatim.
+    #[test]
+    fn grading_serde_round_trip() {
+        let json = serde_json::to_string(&QueueItemStatus::GRADING).unwrap();
+        assert_eq!(json, "\"GRADING\"");
+        let back: QueueItemStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, QueueItemStatus::GRADING);
+    }
+
+    /// `From<RunStatus>` must cover every variant, including GRADING.
+    #[test]
+    fn from_run_status_covers_grading() {
+        assert_eq!(
+            QueueItemStatus::from(RunStatus::GRADING),
+            QueueItemStatus::GRADING
+        );
     }
 
     #[test]
