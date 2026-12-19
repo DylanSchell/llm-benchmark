@@ -2,6 +2,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Identifies which agent / coding assistant is being benchmarked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +219,49 @@ use crate::exercise_source::ExerciseSource;
 /// is the follow-up, and this alias is what makes it a one-file change.
 pub type AgentError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Opaque handle for a run whose agent phase has finished and whose
+/// verification (grading) is still owed.
+///
+/// Phase B — trace export, test/eval run, grading and result build — is the
+/// single [`complete`](VerificationHandle::complete) call. The handle is
+/// deliberately opaque (a trait object): the concrete handles live in
+/// `benchmark-core` and hold a `Sandbox`, so a typed handle here would cycle
+/// the dependency. The handle owns the sandbox `Arc` (dropping it tears the
+/// pod/container down — `Drop` runs on the normal path, on errors and on
+/// panics) and the work dir, so cleanup happens exactly once however phase B
+/// ends.
+#[async_trait::async_trait]
+pub trait VerificationHandle: Send + Sync {
+    /// Run the verification phase and return the final [`AgentResult`].
+    ///
+    /// Implementations must pass the cancellation token captured at phase-A
+    /// time to every sandbox command they issue: a token fired during grading
+    /// has to kill the test/eval run instead of waiting out the container
+    /// timeout. The agent's own token field must not be re-read here — the
+    /// agent object is shared across exercises and may already carry the next
+    /// session's token by the time this runs detached.
+    async fn complete(&self) -> Result<AgentResult, AgentError>;
+}
+
+/// Outcome of a phased agent run (see [`Agent::run_phased_sweb`] and
+/// [`Agent::run_phased_exercise`]).
+// The size difference is inherent to the settled design (`Complete(AgentResult)`
+// unboxed); this enum is constructed once per run and moved into a task, never
+// in a hot collection, so the 304-byte worst case is irrelevant.
+#[allow(clippy::large_enum_variant)]
+pub enum PhasedOutcome {
+    /// Agent phase done, grading owed. The handle carries everything phase B
+    /// needs (sandbox, work dir, identity, timing, agent exit status,
+    /// results dir, cancellation token); drop it to tear the pod down and
+    /// remove the work dir.
+    Pending(Arc<dyn VerificationHandle>),
+    /// Nothing to grade — the run finished inline (e.g. cancelled during the
+    /// agent phase, or a path with no verification step). Existing inline
+    /// flow: the caller owns any work-dir cleanup, exactly as with the
+    /// monolithic methods.
+    Complete(AgentResult),
+}
+
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
@@ -299,6 +343,89 @@ pub trait Agent: Send + Sync {
             eval_timeout_secs,
         );
         Err(format!("agent {} does not support SWE-bench runs", self.get_name()).into())
+    }
+
+    /// Phased SWE-bench entry point: run the agent phase (sandbox + agent run
+    /// + timing) and return either the final result (nothing to grade, e.g.
+    /// cancelled during the agent phase) or a [`PhasedOutcome::Pending`]
+    /// handle the caller can finish later in a detached task.
+    ///
+    /// Benchmark-time semantics are unchanged: `duration_ms` on the eventual
+    /// result is the agent phase only. On `Pending`, the handle owns the work
+    /// dir (its `Drop` removes it); on `Complete` or an error, the caller
+    /// owns the work dir, exactly as with [`Self::run_sweb`].
+    ///
+    /// Default: today's monolithic [`Self::run_sweb`] wrapped as
+    /// [`PhasedOutcome::Complete`], so adapters without a verification split
+    /// (`claude`, the CLI path) keep current behavior untouched.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_phased_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<PhasedOutcome, AgentError> {
+        Ok(PhasedOutcome::Complete(
+            self.run_sweb(
+                instance_id,
+                work_dir,
+                image,
+                model,
+                thinking_level,
+                results_dir,
+                eval_timeout_secs,
+            )
+            .await?,
+        ))
+    }
+
+    /// Phased polyglot (Exercism) entry point — same contract as
+    /// [`Self::run_phased_sweb`], against [`Self::run_exercise_with_timeout`].
+    ///
+    /// The source is taken by value (`Arc`) so a pending handle can own it:
+    /// phase B copies fresh tests from the source, and the borrowed form the
+    /// monolithic method takes cannot outlive the detached task.
+    ///
+    /// Default: today's monolithic flow wrapped as [`PhasedOutcome::Complete`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run_phased_exercise(
+        &self,
+        exercise: &crate::exercise::Exercise,
+        source: Arc<dyn ExerciseSource>,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        timeout_override_secs: Option<u64>,
+    ) -> Result<PhasedOutcome, AgentError> {
+        Ok(PhasedOutcome::Complete(
+            self.run_exercise_with_timeout(
+                exercise,
+                source.as_ref(),
+                model,
+                thinking_level,
+                results_dir,
+                timeout_override_secs,
+            )
+            .await?,
+        ))
+    }
+
+    /// Finish a phased run: execute phase B (verification/grading) on the
+    /// handle from [`PhasedOutcome::Pending`] and return the final
+    /// [`AgentResult`].
+    ///
+    /// Default: delegate to [`VerificationHandle::complete`] — the handle is
+    /// self-contained. Adapters override only if phase B needs adapter state
+    /// the handle does not carry.
+    async fn finish_verification(
+        &self,
+        handle: Arc<dyn VerificationHandle>,
+    ) -> Result<AgentResult, AgentError> {
+        handle.complete().await
     }
 
     /// Returns the agent's name (e.g., "reference", "claude", "pi").
@@ -386,6 +513,15 @@ pub struct AgentResult {
     /// Sum of tool-result execution durations from the agent trace, in milliseconds.
     #[serde(default, alias = "toolTimeMs")]
     pub tool_time_ms: u64,
+    /// Duration of the post-agent verification phase (trace export + test/eval +
+    /// grading + result build), in milliseconds.
+    ///
+    /// Set only by phased runs that measure grading separately (the handle behind
+    /// `PhasedOutcome::Pending`); `None` on monolithic runs and on every result
+    /// file written before this field existed. Additive per the result-schema
+    /// invariants: old files deserialize via the serde `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grading_duration_ms: Option<u64>,
 }
 
 fn default_attempts() -> u64 {
@@ -437,6 +573,7 @@ pub struct AgentResultBuilder {
     uncached_input_tokens: Option<u64>,
     model_time_ms: u64,
     tool_time_ms: u64,
+    grading_duration_ms: Option<u64>,
 }
 
 impl AgentResultBuilder {
@@ -544,6 +681,13 @@ impl AgentResultBuilder {
         self
     }
 
+    /// Duration of the post-agent verification phase, in milliseconds.
+    /// Phase A (the agent run) never sets this; phase B does.
+    pub fn grading_duration_ms(mut self, grading_duration_ms: Option<u64>) -> Self {
+        self.grading_duration_ms = grading_duration_ms;
+        self
+    }
+
     pub fn build(self) -> AgentResult {
         let now = chrono::Utc::now();
         AgentResult {
@@ -567,6 +711,7 @@ impl AgentResultBuilder {
             uncached_input_tokens: self.uncached_input_tokens.unwrap_or(0),
             model_time_ms: self.model_time_ms,
             tool_time_ms: self.tool_time_ms,
+            grading_duration_ms: self.grading_duration_ms,
         }
     }
 }
@@ -677,5 +822,129 @@ mod tests {
         let parsed: AgentResult = serde_json::from_str(alias).unwrap();
         assert_eq!(parsed.model_time_ms, 9);
         assert_eq!(parsed.tool_time_ms, 4);
+    }
+
+    /// A REAL historical result file (pre-dating `grading_duration_ms`, copied
+    /// verbatim from `~/Developer/benchmark-results`) must deserialize: the
+    /// absent field defaults to `None`, and the legacy float-epoch timestamps
+    /// and float-seconds duration still parse. The repo's real-file rule for
+    /// schema changes.
+    #[test]
+    fn historical_real_result_deserializes_without_grading_duration() {
+        let json = include_str!("fixtures/historical_result_pi_javascript_say.json");
+        let result: AgentResult =
+            serde_json::from_str(json).expect("real historical result must deserialize");
+        assert!(
+            result.grading_duration_ms.is_none(),
+            "pre-feature files must not carry grading_duration_ms"
+        );
+        assert_eq!(result.exercise_name, "say");
+        assert_eq!(result.language, "javascript");
+        assert!(result.success);
+        assert_eq!(result.exit_code, 0);
+        // Float seconds -> ms, as before this change.
+        assert_eq!(result.duration_ms, 19625);
+        assert!(result.start_ms().is_some());
+        assert!(result.end_ms().is_some());
+    }
+
+    /// New results carry the field and round-trip; `None` stays out of the
+    /// serialized form (additive, no noise for monolithic runs).
+    #[test]
+    fn grading_duration_ms_round_trips() {
+        let with_it = AgentResult::builder()
+            .exercise_name("foo".to_string())
+            .language("rust".to_string())
+            .success(true)
+            .grading_duration_ms(Some(1234))
+            .build();
+        let json = serde_json::to_string(&with_it).unwrap();
+        assert!(json.contains("\"grading_duration_ms\":1234"));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.grading_duration_ms, Some(1234));
+
+        let without = AgentResult::builder()
+            .exercise_name("foo".to_string())
+            .language("rust".to_string())
+            .success(true)
+            .build();
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("grading_duration_ms"));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.grading_duration_ms, None);
+    }
+
+    /// Opportunistic scan of the real results directory (read-only): every
+    /// `result_*.json` under `~/Developer/benchmark-results` must still
+    /// deserialize after the field was added. Skipped when the directory is
+    /// absent (CI machines). Bounded and deterministic: up to 400 files spread
+    /// evenly across the sorted path list.
+    #[test]
+    fn live_results_directory_still_deserializes() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("live-result scan: HOME not set, skipping");
+            return;
+        };
+        let root = std::path::Path::new(&home)
+            .join("Developer")
+            .join("benchmark-results");
+        if !root.is_dir() {
+            eprintln!("live-result scan: {} absent, skipping", root.display());
+            return;
+        }
+
+        fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("result_") && n.ends_with(".json"))
+                {
+                    out.push(path);
+                }
+            }
+        }
+
+        let mut paths = Vec::new();
+        collect(&root, &mut paths);
+        paths.sort();
+        assert!(
+            !paths.is_empty(),
+            "results directory holds no result files?"
+        );
+
+        const MAX: usize = 400;
+        let stride = (paths.len() / MAX).max(1);
+        let sampled: Vec<_> = paths.into_iter().step_by(stride).take(MAX).collect();
+
+        let mut failures = Vec::new();
+        for path in &sampled {
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    if let Err(e) = serde_json::from_str::<AgentResult>(&content) {
+                        failures.push(format!("{}: {e}", path.display()));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: read failed: {e}", path.display())),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} sampled real result files failed to deserialize:\n{}",
+            failures.len(),
+            sampled.len(),
+            failures.join("\n")
+        );
+        eprintln!(
+            "live-result scan: {} sampled files from {} all deserialize",
+            sampled.len(),
+            root.display()
+        );
     }
 }

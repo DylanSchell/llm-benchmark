@@ -1,7 +1,7 @@
 use crate::agent::{reference::ReferenceAgent, PiMessageProcessor};
 use crate::docker::DockerClient;
 use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFactory};
-use benchmark_types::agent::{Agent, AgentError, AgentResult};
+use benchmark_types::agent::{Agent, AgentError, AgentResult, PhasedOutcome, VerificationHandle};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
 use benchmark_types::util::{recover_poisoned, result_directory};
@@ -270,6 +270,32 @@ impl PiAgent {
         exercise: &str,
         model: &str,
     ) -> Result<String, AgentError> {
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        Self::collect_pi_trace_with_cancellation(
+            sandbox,
+            temp_work_dir,
+            results_dir,
+            language,
+            exercise,
+            model,
+            cancellation,
+        )
+        .await
+    }
+
+    /// The body of [`Self::collect_pi_trace`], parameterized by the cancellation
+    /// token: a phased run's handle exports the trace with the token captured at
+    /// phase-A time, because the agent's own token field may already carry the
+    /// next exercise's token once grading runs detached.
+    async fn collect_pi_trace_with_cancellation(
+        sandbox: &Arc<dyn Sandbox>,
+        temp_work_dir: &Path,
+        results_dir: &Path,
+        language: &str,
+        exercise: &str,
+        model: &str,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<String, AgentError> {
         let pi_sessions_dir = temp_work_dir.join(".pi").join("agent").join("sessions");
 
         if !pi_sessions_dir.exists() {
@@ -352,7 +378,6 @@ impl PiAgent {
 
                 // Run: pi --export <jsonl_file> <html_file>
                 // No .pi volume mount — just /workspace where the JSONL was copied.
-                let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
                 let host_dir = temp_work_dir.to_string_lossy().to_string();
                 let export_command = [
                     "pi",
@@ -370,7 +395,7 @@ impl PiAgent {
                         memory_limit: None,
                         volume_host_dir: Some(&host_dir),
                         enable_pi_volume: false,
-                        cancellation,
+                        cancellation: cancellation.clone(),
                     })
                     .await;
 
@@ -484,6 +509,240 @@ impl PiAgent {
 
         command.push(prompt.to_string());
         command
+    }
+}
+
+/// Phase B handle for a pi SWE-bench run: everything the detached grading task
+/// needs after the agent phase ends. Owns the sandbox `Arc` (dropping it tears
+/// the pod/container down) and the work dir (removed on `Drop`, which runs on
+/// the normal path, on errors and on panics).
+struct PiSwebVerification {
+    sandbox: Arc<dyn Sandbox>,
+    work_dir: PathBuf,
+    instance_id: String,
+    model: String,
+    eval_timeout_secs: u64,
+    results_dir: PathBuf,
+    /// Agent-phase timing. Benchmark time is the agent phase only — semantics
+    /// unchanged by the split.
+    start_dt: chrono::DateTime<chrono::Utc>,
+    end_dt: chrono::DateTime<chrono::Utc>,
+    duration_ms: u64,
+    /// Agent-phase outcome.
+    agent_completed: bool,
+    agent_exit_code: i32,
+    agent_container_id: String,
+    /// Token captured at phase-A time; phase B must pass it to every command
+    /// (the agent's own token field may already carry the next exercise's).
+    cancellation: Option<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl VerificationHandle for PiSwebVerification {
+    async fn complete(&self) -> Result<AgentResult, AgentError> {
+        let grading_start = Instant::now();
+
+        // Collect trace from pi session files — use the agent-model subdirectory
+        let _trace = PiAgent::collect_pi_trace_with_cancellation(
+            &self.sandbox,
+            &self.work_dir,
+            &self.results_dir,
+            crate::sweb_runner::SWEB_LANGUAGE,
+            &self.instance_id,
+            &self.model,
+            self.cancellation.clone(),
+        )
+        .await
+        .unwrap_or_default();
+        let timings = PiAgent::trace_timings(
+            &self.results_dir,
+            &self.model,
+            crate::sweb_runner::SWEB_LANGUAGE,
+            &self.instance_id,
+        );
+
+        // Run the official eval.sh against pi's edits and grade it.
+        let tests_json = fs::read(self.work_dir.join(crate::sweb_runner::TESTS_JSON))?;
+        let outcome = crate::sweb_runner::run_eval_and_grade(
+            &self.sandbox,
+            &self.instance_id,
+            &self.work_dir,
+            &tests_json,
+            self.eval_timeout_secs,
+            self.cancellation.clone(),
+        )
+        .await?;
+
+        let pi_success = self.agent_completed && self.agent_exit_code == 0;
+        let success = pi_success && outcome.success();
+        let error_message = if !success {
+            if !pi_success {
+                Some(format!(
+                    "Pi agent failed with exit code: {}",
+                    self.agent_exit_code
+                ))
+            } else {
+                outcome.error_message()
+            }
+        } else {
+            None
+        };
+
+        let mut builder = AgentResult::builder()
+            .category(benchmark_types::Category::Sweb)
+            .exercise_name(self.instance_id.clone())
+            .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+            .success(success)
+            .exit_code(outcome.exit_code)
+            .output(outcome.output())
+            .duration_ms(self.duration_ms)
+            .start_time(self.start_dt.to_rfc3339())
+            .end_time(self.end_dt.to_rfc3339())
+            .error_message(error_message)
+            .model_time_ms(timings.model_time_ms)
+            .tool_time_ms(timings.tool_time_ms)
+            .grading_duration_ms(Some(grading_start.elapsed().as_millis() as u64));
+        if let Some(id) = outcome.container_id.clone().or_else(|| {
+            (!self.agent_container_id.is_empty()).then(|| self.agent_container_id.clone())
+        }) {
+            builder = builder.container_id(id);
+        }
+        Ok(builder.build())
+    }
+}
+
+impl Drop for PiSwebVerification {
+    fn drop(&mut self) {
+        // Work-dir removal moved from phase A to the handle: it runs on every
+        // exit path, including a panic inside phase B. Dropping `self.sandbox`
+        // (field drop order follows `drop`) tears the pod down the same way.
+        let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
+/// Phase B handle for a pi polyglot run: everything the detached grading task
+/// needs after the agent phase ends. Owns the sandbox `Arc` (dropping it tears
+/// the pod/container down) and the work dir (removed on `Drop`, which runs on
+/// the normal path, on errors and on panics).
+struct PiExerciseVerification {
+    sandbox: Arc<dyn Sandbox>,
+    sandbox_factory: Arc<dyn SandboxFactory>,
+    work_dir: PathBuf,
+    exercise: Exercise,
+    model: String,
+    results_dir: PathBuf,
+    /// Agent-phase timing. Benchmark time is the agent phase only — semantics
+    /// unchanged by the split.
+    start_dt: chrono::DateTime<chrono::Utc>,
+    end_dt: chrono::DateTime<chrono::Utc>,
+    duration_ms: u64,
+    /// Agent-phase outcome.
+    agent_completed: bool,
+    agent_exit_code: i32,
+    agent_container_id: String,
+    /// Token captured at phase-A time; phase B must pass it to the trace
+    /// export and the test run — a fired token has to kill the test run.
+    cancellation: Option<CancellationToken>,
+}
+
+#[async_trait::async_trait]
+impl VerificationHandle for PiExerciseVerification {
+    async fn complete(&self) -> Result<AgentResult, AgentError> {
+        let grading_start = Instant::now();
+
+        // Collect trace from pi session files — use the agent-model subdirectory
+        let _trace = PiAgent::collect_pi_trace_with_cancellation(
+            &self.sandbox,
+            &self.work_dir,
+            &self.results_dir,
+            &self.exercise.language,
+            &self.exercise.name,
+            &self.model,
+            self.cancellation.clone(),
+        )
+        .await
+        .unwrap_or_default();
+        let timings = PiAgent::trace_timings(
+            &self.results_dir,
+            &self.model,
+            &self.exercise.language,
+            &self.exercise.name,
+        );
+
+        // Run tests in Docker to verify the agent's solution.
+        // This mirrors the Java flow where runReferenceSolution() calls
+        // runTestsInDocker() after runAgent(). Without this, a pi that
+        // crashes or can't connect still exits 0 and is incorrectly
+        // marked as success.
+        let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
+        let test_result = test_agent
+            .run_tests_with_sandbox(
+                &self.sandbox,
+                &self.exercise,
+                &self.work_dir,
+                self.cancellation.clone(),
+            )
+            .await;
+
+        // The overall success is determined by whether tests pass.
+        // If pi failed, we still report test failure (pi didn't produce a solution).
+        let test_ok = match &test_result {
+            Ok(t) => t.success,
+            Err(_) => false,
+        };
+        let pi_success = self.agent_completed && self.agent_exit_code == 0;
+        let success = pi_success && test_ok;
+
+        let error_message = if !success {
+            if !pi_success {
+                Some(format!(
+                    "Pi agent failed with exit code: {}",
+                    self.agent_exit_code
+                ))
+            } else {
+                test_result
+                    .as_ref()
+                    .ok()
+                    .and_then(|t| t.error_message.clone())
+            }
+        } else {
+            None
+        };
+
+        Ok(AgentResult::builder()
+            .exercise_name(self.exercise.name.clone())
+            .language(self.exercise.language.clone())
+            .success(success)
+            .exit_code(
+                test_result
+                    .as_ref()
+                    .map(|t| t.exit_code)
+                    .unwrap_or(self.agent_exit_code),
+            )
+            .output(String::new()) // Don't store raw output - trace is saved separately
+            .duration_ms(self.duration_ms)
+            .start_time(self.start_dt.to_rfc3339())
+            .end_time(self.end_dt.to_rfc3339())
+            .error_message(error_message)
+            .container_id(
+                test_result
+                    .as_ref()
+                    .map(|t| t.container_id.clone())
+                    .unwrap_or_else(|_| self.agent_container_id.clone()),
+            )
+            .model_time_ms(timings.model_time_ms)
+            .tool_time_ms(timings.tool_time_ms)
+            .grading_duration_ms(Some(grading_start.elapsed().as_millis() as u64))
+            .build())
+    }
+}
+
+impl Drop for PiExerciseVerification {
+    fn drop(&mut self) {
+        // Work-dir removal moved from phase A to the handle: it runs on every
+        // exit path, including a panic inside phase B. Dropping `self.sandbox`
+        // (field drop order follows `drop`) tears the pod down the same way.
+        let _ = fs::remove_dir_all(&self.work_dir);
     }
 }
 
@@ -746,7 +1005,7 @@ impl Agent for PiAgent {
                     memory_limit: None,
                     volume_host_dir: Some(&host_dir),
                     enable_pi_volume: true,
-                    cancellation,
+                    cancellation: cancellation.clone(),
                 },
                 Some(std::sync::Arc::new(move |line| {
                     let proc = recover_poisoned(processor.lock());
@@ -814,7 +1073,7 @@ impl Agent for PiAgent {
         // marked as success.
         let test_agent = ReferenceAgent::with_sandbox_factory(self.sandbox_factory.clone());
         let test_result = test_agent
-            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir)
+            .run_tests_with_sandbox(&sandbox, exercise, &temp_work_dir, cancellation)
             .await;
 
         // Cleanup
@@ -868,6 +1127,185 @@ impl Agent for PiAgent {
             .model_time_ms(timings.model_time_ms)
             .tool_time_ms(timings.tool_time_ms)
             .build())
+    }
+
+    #[tracing::instrument(skip(self, source), fields(exercise = %exercise.name, language = %exercise.language))]
+    async fn run_phased_exercise(
+        &self,
+        exercise: &Exercise,
+        source: Arc<dyn ExerciseSource>,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        timeout_override_secs: Option<u64>,
+    ) -> Result<PhasedOutcome, AgentError> {
+        // Phase A: sandbox + pi run + timing. Benchmark time ends at the
+        // `end_dt` capture below; trace export and test verification are
+        // phase B (the handle). On `Pending` the handle owns the work dir;
+        // on an error the caller's temp dir leaks exactly as the monolithic
+        // path's `?` early-returns do.
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running Pi agent for exercise: {}", exercise.name);
+        if let Some(t) = timeout_override_secs {
+            info!("  Timeout override: {}s", t);
+        }
+
+        // Create temporary working directory and copy exercise files (shared logic)
+        let temp_work_dir = super::exercise_files::create_temp_work_dir(exercise)?;
+        super::exercise_files::materialize_exercise(source.as_ref(), exercise, &temp_work_dir)?;
+
+        // Patch tests (remove @Disabled, #[ignore], xtest) — matches Java behavior
+        crate::agent::test_patches::run_patch_tests(exercise, &temp_work_dir)?;
+
+        // Create exercise prompt
+        let prompt = Self::create_exercise_prompt(exercise, &temp_work_dir)?;
+
+        // Use model from run_exercise parameter (matches Java behavior)
+        let model = model.to_string();
+
+        // Create models.json with the correct model and thinking level from queue
+        self.create_models_json(&temp_work_dir, &model, thinking_level)?;
+
+        // One sandbox per exercise. The pi run, its trace export and the test command share it,
+        // so a cluster run keeps one pod for the whole exercise and a local run keeps the
+        // historical fresh-container-per-command shape.
+        let sandbox = self.sandbox_factory.create().await?;
+
+        // Build and run pi command
+        let command = self.build_pi_command(&prompt, &model, thinking_level);
+        // Prompt is the last element — pass separately so it's never in logs
+        let prompt_arg = command.last().map(|s| s.as_str());
+        let command_refs: Vec<&str> = command[..command.len().saturating_sub(1)]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        // Log environment and configuration for debugging
+        let env_vars = self.sandbox_factory.environment().clone();
+        info!(
+            "Running Pi agent for exercise: {} (language: {})",
+            exercise.name, exercise.language
+        );
+        info!("Temp work dir: {:?}", temp_work_dir);
+        info!(
+            "Container work dir: /workspace{}",
+            if exercise.language == "cpp" {
+                "/<exercise_name>"
+            } else {
+                ""
+            }
+        );
+        info!("Model: {}", model);
+        info!(
+            "OPENAI_BASE_URL: {}",
+            env_vars
+                .get("OPENAI_BASE_URL")
+                .map(|s| s.as_str())
+                .unwrap_or("NOT SET")
+        );
+        info!(
+            "OPENAI_API_KEY set: {}",
+            env_vars
+                .get("OPENAI_API_KEY")
+                .map(|_| "yes")
+                .unwrap_or("no")
+        );
+        info!(
+            "ANTHROPIC_MODEL: {}",
+            env_vars
+                .get("ANTHROPIC_MODEL")
+                .map(|s| s.as_str())
+                .unwrap_or("NOT SET")
+        );
+        info!(
+            "ANTHROPIC_AUTH_TOKEN set: {}",
+            env_vars
+                .get("ANTHROPIC_AUTH_TOKEN")
+                .map(|_| "yes")
+                .unwrap_or("no")
+        );
+
+        let processor = Arc::clone(&self.message_processor);
+        // For C++, use subdirectory as work dir
+        let container_work_dir = if exercise.language == "cpp" {
+            format!("/workspace/{}", exercise.name)
+        } else {
+            "/workspace".to_string()
+        };
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        let host_dir = temp_work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_callback(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some(&container_work_dir),
+                    command: &command_refs,
+                    prompt: prompt_arg,
+                    timeout_seconds: timeout_override_secs,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    enable_pi_volume: true,
+                    cancellation: cancellation.clone(),
+                },
+                Some(std::sync::Arc::new(move |line| {
+                    let proc = recover_poisoned(processor.lock());
+                    proc.process(line);
+                })),
+            )
+            .await?;
+
+        // Capture end time and duration right after the agent finishes.
+        // Test verification and trace collection happen afterwards and should
+        // not count toward the agent's execution time.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+        let pi_success = result.completed && result.exit_code == 0;
+
+        if !pi_success {
+            let output_preview = if result.output.len() > 1000 {
+                format!(
+                    "{}...[truncated]",
+                    crate::safe_truncate(&result.output, 1000)
+                )
+            } else {
+                result.output.clone()
+            };
+            error!(
+                "Pi agent exercise FAILED: {} (language: {})\n\
+                 Exit code: {}\n\
+                 Completed: {}\n\
+                 Container ID: {}\n\
+                 Output (first 1000 chars): {}",
+                exercise.name,
+                exercise.language,
+                result.exit_code,
+                result.completed,
+                result.container_id,
+                output_preview
+            );
+        } else {
+            info!(
+                "Pi agent completed: {}. Duration: {}ms",
+                exercise.name, duration_ms
+            );
+        }
+
+        Ok(PhasedOutcome::Pending(Arc::new(PiExerciseVerification {
+            sandbox,
+            sandbox_factory: self.sandbox_factory.clone(),
+            work_dir: temp_work_dir,
+            exercise: exercise.clone(),
+            model,
+            results_dir: results_dir.to_path_buf(),
+            start_dt,
+            end_dt,
+            duration_ms,
+            agent_completed: result.completed,
+            agent_exit_code: result.exit_code,
+            agent_container_id: result.container_id,
+            cancellation,
+        })))
     }
 
     #[tracing::instrument(skip(self), fields(instance = %instance_id))]
@@ -1022,6 +1460,114 @@ impl Agent for PiAgent {
             builder = builder.container_id(id);
         }
         Ok(builder.build())
+    }
+
+    #[tracing::instrument(skip(self), fields(instance = %instance_id))]
+    async fn run_phased_sweb(
+        &self,
+        instance_id: &str,
+        work_dir: &Path,
+        image: &str,
+        model: &str,
+        thinking_level: Option<&str>,
+        results_dir: &Path,
+        eval_timeout_secs: u64,
+    ) -> Result<PhasedOutcome, AgentError> {
+        // Phase A: sandbox + agent run + timing. Benchmark time ends at the
+        // `end_dt` capture below; trace export and eval are phase B (the
+        // handle). On `Pending` the handle owns the work dir; on `Complete`
+        // or an error the caller does, exactly as with `run_sweb`.
+        let start_time = Instant::now();
+        let start_dt = chrono::Utc::now();
+        info!("Running Pi agent for SWE-bench instance: {instance_id} (image: {image})");
+
+        // models.json goes into the host work dir's .pi/agent (mounted/injected at
+        // /home/runner/.pi/agent — pi will not load it from an untrusted project dir).
+        self.create_models_json(work_dir, model, thinking_level)?;
+        let prompt = crate::sweb_runner::build_prompt(work_dir, instance_id)?;
+
+        // One sandbox for the whole instance: the pi run, trace export and eval.sh share it, so
+        // the agent's edits to /testbed survive to eval.
+        let sandbox = self.sandbox_factory.create_with_image(Some(image)).await?;
+
+        let command = self.build_pi_command(&prompt, model, thinking_level);
+        let prompt_arg = command.last().map(|s| s.as_str());
+        let command_refs: Vec<&str> = command[..command.len().saturating_sub(1)]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        let processor = Arc::clone(&self.message_processor);
+        let cancellation = recover_poisoned(self.cancellation_token.lock()).clone();
+        let host_dir = work_dir.to_string_lossy().to_string();
+        let result = sandbox
+            .run_with_callback(
+                SandboxCommand {
+                    container_image: None,
+                    work_dir: Some(crate::sweb_runner::CONTAINER_WORK_DIR),
+                    command: &command_refs,
+                    prompt: prompt_arg,
+                    timeout_seconds: None,
+                    memory_limit: None,
+                    volume_host_dir: Some(&host_dir),
+                    // Marks the agent phase: local docker injects pi from the agent image into
+                    // the task image on this flag, and the .pi volume is mounted.
+                    enable_pi_volume: true,
+                    cancellation: cancellation.clone(),
+                },
+                Some(std::sync::Arc::new(move |line| {
+                    let proc = recover_poisoned(processor.lock());
+                    proc.process(line);
+                })),
+            )
+            .await?;
+
+        // Capture end time right after pi finishes; trace collection and eval are verification.
+        let end_dt = chrono::Utc::now();
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+        let pi_success = result.completed && result.exit_code == 0;
+        if !pi_success {
+            error!(
+                "Pi agent SWE-bench instance {instance_id} FAILED: exit code {} completed {}",
+                result.exit_code, result.completed
+            );
+        }
+
+        if cancellation.as_ref().is_some_and(|t| t.is_cancelled()) {
+            // Cancelled: skip trace export and eval — the executor marks the session
+            // CANCELLED regardless, and a cancelled run should not burn an eval timeout.
+            let mut builder = AgentResult::builder()
+                .category(benchmark_types::Category::Sweb)
+                .exercise_name(instance_id.to_string())
+                .language(crate::sweb_runner::SWEB_LANGUAGE.to_string())
+                .success(false)
+                .exit_code(result.exit_code)
+                .output(result.output.clone())
+                .duration_ms(duration_ms)
+                .start_time(start_dt.to_rfc3339())
+                .end_time(end_dt.to_rfc3339())
+                .error_message(Some("cancelled".to_string()));
+            if !result.container_id.is_empty() {
+                builder = builder.container_id(result.container_id.clone());
+            }
+            return Ok(PhasedOutcome::Complete(builder.build()));
+        }
+
+        Ok(PhasedOutcome::Pending(Arc::new(PiSwebVerification {
+            sandbox,
+            work_dir: work_dir.to_path_buf(),
+            instance_id: instance_id.to_string(),
+            model: model.to_string(),
+            eval_timeout_secs,
+            results_dir: results_dir.to_path_buf(),
+            start_dt,
+            end_dt,
+            duration_ms,
+            agent_completed: result.completed,
+            agent_exit_code: result.exit_code,
+            agent_container_id: result.container_id,
+            cancellation,
+        })))
     }
 
     fn get_name(&self) -> &str {
@@ -1297,5 +1843,190 @@ mod models_json_tests {
 
         assert!(model.get("reasoning").is_none());
         assert!(model.get("compat").is_none());
+    }
+}
+
+#[cfg(test)]
+mod phased_sweb_tests {
+    use super::*;
+    use crate::docker::ProcessResult;
+    use crate::test_support::{
+        ok_result, sweb_resolved_eval_log, sweb_tests_json, FakeSwebSource, ScriptedSandbox,
+        ScriptedSandboxFactory,
+    };
+    use benchmark_types::agent::PhasedOutcome;
+    use benchmark_types::cancellation::CancellationToken;
+
+    const INSTANCE: &str = "psf__requests-3362";
+
+    /// Sandbox script: the pi run succeeds; `eval.sh` emits a log that grades
+    /// RESOLVED (F2P + P2P passed, end sentinel present).
+    fn scripted_sandbox() -> Arc<ScriptedSandbox> {
+        Arc::new(ScriptedSandbox::new(vec![
+            ("--mode json", ok_result("agent finished")),
+            (
+                "eval.sh",
+                ProcessResult {
+                    exit_code: 0,
+                    output: sweb_resolved_eval_log(),
+                    completed: true,
+                    container_id: "eval-container".to_string(),
+                },
+            ),
+        ]))
+    }
+
+    fn materialized_work_dir() -> (tempfile::TempDir, tempfile::TempDir) {
+        let work_dir = tempfile::tempdir().unwrap();
+        let source = FakeSwebSource::with_instance(INSTANCE, sweb_tests_json());
+        crate::sweb_runner::materialize_instance(&source, INSTANCE, work_dir.path()).unwrap();
+        (work_dir, tempfile::tempdir().unwrap())
+    }
+
+    /// Phase A returns `Pending` with a complete handle; phase B exports the
+    /// trace, runs eval, grades and builds the result — and the handle's Drop
+    /// removes the work dir.
+    #[tokio::test]
+    async fn phase_a_returns_pending_and_phase_b_grades() {
+        let sandbox = scripted_sandbox();
+        let factory = Arc::new(ScriptedSandboxFactory::new(Arc::clone(&sandbox)));
+        let agent = PiAgent::with_sandbox_factory(factory);
+        let token = CancellationToken::new();
+        agent.set_cancellation_token(Some(token));
+
+        let (work_dir, results_dir) = materialized_work_dir();
+        let outcome = agent
+            .run_phased_sweb(
+                INSTANCE,
+                work_dir.path(),
+                "task-image",
+                "test-model",
+                None,
+                results_dir.path(),
+                60,
+            )
+            .await
+            .expect("phase A must succeed");
+
+        let handle = match outcome {
+            PhasedOutcome::Pending(handle) => handle,
+            PhasedOutcome::Complete(result) => {
+                panic!("expected Pending, got Complete: {result:?}")
+            }
+        };
+
+        let result = agent.finish_verification(handle).await.unwrap();
+
+        assert!(
+            result.success,
+            "resolved eval must grade success: {:?}",
+            result.error_message
+        );
+        assert_eq!(result.exit_code, 0);
+        assert!(
+            result.output.starts_with("RESOLVED"),
+            "got: {}",
+            result.output
+        );
+        assert!(result.error_message.is_none());
+        assert_eq!(result.category, benchmark_types::Category::Sweb);
+        assert_eq!(result.exercise_name, INSTANCE);
+        assert_eq!(result.language, "python");
+        assert_eq!(result.container_id, "eval-container");
+        // Phase B measures the grading phase; phase A leaves it None.
+        assert!(result.grading_duration_ms.is_some());
+        // The agent phase ran and the eval ran, each with the token captured
+        // at phase A (the handle carries it — the agent's field is not read).
+        let commands = sandbox.commands();
+        assert!(commands.iter().any(|c| c.contains("--mode json")));
+        assert!(commands.iter().any(|c| c.contains("eval.sh")));
+        assert!(sandbox.saw_token());
+        // The handle (dropped inside finish_verification) removed the work dir.
+        assert!(
+            !work_dir.path().exists(),
+            "handle Drop must remove work dir"
+        );
+    }
+
+    /// A token fired between phase A and phase B reaches phase B's eval run:
+    /// the scripted sandbox sees the fired token and reports the killed run,
+    /// so the result is a grading failure — not a hang and not a false pass.
+    #[tokio::test]
+    async fn cancelled_token_kills_phase_b_eval() {
+        let sandbox = scripted_sandbox();
+        let factory = Arc::new(ScriptedSandboxFactory::new(Arc::clone(&sandbox)));
+        let agent = PiAgent::with_sandbox_factory(factory);
+        let token = CancellationToken::new();
+        agent.set_cancellation_token(Some(token.clone()));
+
+        let (work_dir, results_dir) = materialized_work_dir();
+        let outcome = agent
+            .run_phased_sweb(
+                INSTANCE,
+                work_dir.path(),
+                "task-image",
+                "test-model",
+                None,
+                results_dir.path(),
+                60,
+            )
+            .await
+            .unwrap();
+        let handle = match outcome {
+            PhasedOutcome::Pending(handle) => handle,
+            PhasedOutcome::Complete(result) => panic!("expected Pending, got {result:?}"),
+        };
+
+        // User cancels while grading is owed.
+        token.cancel();
+        let result = agent.finish_verification(handle).await.unwrap();
+
+        assert!(
+            !result.success,
+            "a killed eval must not grade success: {:?}",
+            result.error_message
+        );
+        assert!(
+            sandbox.saw_cancelled_token(),
+            "phase B must see the fired token"
+        );
+        assert!(result.error_message.is_some());
+    }
+
+    /// Cancelling during phase A skips grading entirely: phase A returns
+    /// `Complete` with the cancelled result (no eval burns an timeout).
+    #[tokio::test]
+    async fn cancelled_during_phase_a_returns_complete() {
+        let sandbox = scripted_sandbox();
+        let factory = Arc::new(ScriptedSandboxFactory::new(Arc::clone(&sandbox)));
+        let agent = PiAgent::with_sandbox_factory(factory);
+        let token = CancellationToken::new();
+        token.cancel();
+        agent.set_cancellation_token(Some(token));
+
+        let (work_dir, results_dir) = materialized_work_dir();
+        let outcome = agent
+            .run_phased_sweb(
+                INSTANCE,
+                work_dir.path(),
+                "task-image",
+                "test-model",
+                None,
+                results_dir.path(),
+                60,
+            )
+            .await
+            .unwrap();
+
+        match outcome {
+            PhasedOutcome::Complete(result) => {
+                assert!(!result.success);
+                assert_eq!(result.error_message.as_deref(), Some("cancelled"));
+            }
+            PhasedOutcome::Pending(_) => panic!("cancelled phase A must not return Pending"),
+        }
+        // No eval ran: the only command is the (killed) agent run.
+        let commands = sandbox.commands();
+        assert!(!commands.iter().any(|c| c.contains("eval.sh")));
     }
 }
