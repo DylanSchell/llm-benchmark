@@ -42,12 +42,13 @@ artifact makes its base state environment-dependent. The stand-in:
 `registry.schell.io/httpbin:latest` (self-hosted `postmanlabs/httpbin` pinned
 to commit `d6828c35`, see `../../httpbin/README.md`), served in-cluster under
 host `httpbin.org` (self-signed leaf; CA baked into the six images) and
-`httpbin.schell.io` (public LE cert) for general use; stdlib fallback in
-`../../mock-httpbin/`. The six images carry a four-layer trust bake
+`httpbin.schell.io` (public LE cert) for general use. (The stdlib mock that
+preceded it was deleted 2026-12-19; the PKI now lives in `../../httpbin/certs/`.)
+The six images carry a four-layer trust bake
 (`REQUESTS_CA_BUNDLE`, system store, `SSL_CERT_FILE`, appends to
 `certifi.where()`/`requests.certs.where()`); any rebuild must preserve it (the
 `extra-fixes.json` entries document it; the CA cert is committed at
-`../../mock-httpbin/certs/mock-ca.pem`).
+`../../httpbin/certs/mock-ca.pem`).
 
 **Deployed state:** gitops `thecollective-gitops` `apps/llm-benchmark/` carries
 the httpbin Deployment/Service/Ingresses/ImageRepository/ImagePolicy (mock
@@ -171,7 +172,7 @@ Gate before done: `./build.sh lint`, `cargo test --workspace --lib --bins
 
 1. Read `../../AGENTS.md`, this directory's `../README.md` (esp. "Notes for
    harness integration" and "Validation (full set)"), `docs/stale-f2p-
-   requests.md`, `../../httpbin/README.md`, `../../mock-httpbin/README.md`.
+   requests.md`, `../../httpbin/README.md`.
 2. Write the spec first (the `spec-driven-development` skill): category
    variant, eval contract, config block, scoring treatment, stale-F2P display
    semantics — then plan (`planning-and-task-breakdown`) and implement

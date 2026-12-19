@@ -8,13 +8,14 @@
 # leaf; exercise containers trust the CA via a baked combined bundle
 # (REQUESTS_CA_BUNDLE), which keeps real https (pip mirrors, ...) working.
 #
-# Committed:  certs/mock-ca.pem          (public; baked into the 5 task images)
-#             k8s/secret.yaml            (leaf + key inline, on purpose: fake
+# Committed:  certs/mock-ca.pem          (public; baked into the 6 task images)
+#             k8s/httpbin-org-tls-secret.yaml
+#                                         (leaf + key inline, on purpose: fake
 #                                         service on a fake hostname, nothing
 #                                         secret behind it -- do not reuse for
 #                                         real keys)
 # gitignored: certs/*.key                (working copy; the committed one is
-#                                         the stringData in k8s/secret.yaml)
+#                                         the stringData in k8s/httpbin-org-tls-secret.yaml)
 set -euo pipefail
 mkdir -p "$(dirname "$0")/certs"
 cd "$(dirname "$0")/certs"
@@ -39,4 +40,4 @@ rm -f httpbin.org.csr
 echo "certs ready:"
 echo "  certs/mock-ca.pem      -> commit (CA, public; baked into task images)"
 echo "  certs/httpbin.org.crt  -> commit-safe (public); image copies crt only"
-echo "  certs/httpbin.org.key  -> NEVER commit; gitops Secret for the mock pod"
+echo "  certs/httpbin.org.key  -> NEVER commit; gitops Secret for the stand-in ingress"

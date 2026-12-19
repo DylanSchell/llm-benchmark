@@ -1,7 +1,7 @@
 # Self-hosted httpbin (postmanlabs/httpbin, pinned commit) as the deterministic
 # stand-in for httpbin.org. Plain HTTP on 8080; the ingress terminates TLS for
-# SNI httpbin.org with the self-signed secret (mock-httpbin-secret.yaml -- the
-# PKI lives on, the mock server does not). cert-manager must NEVER try to
+# SNI httpbin.org with the self-signed secret (httpbin-org-tls-secret.yaml --
+# the PKI lives on; the mock server was deleted 2026-12-19). cert-manager must NEVER try to
 # issue for this host: no cert-manager annotations here, by design.
 # Image: registry.schell.io/httpbin (built from the pinned upstream commit,
 # arm64; see httpbin/README.md). Digest pinned by the shared IUA marker.

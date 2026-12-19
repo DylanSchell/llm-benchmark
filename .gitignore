@@ -61,6 +61,6 @@ dependency-proxy/maven/repository/
 node_modules/
 package.json
 package-lock.json
-mock-httpbin/certs/*.key
-mock-httpbin/certs/*.srl
-mock-httpbin/certs/*.csr
+httpbin/certs/*.key
+httpbin/certs/*.srl
+httpbin/certs/*.csr

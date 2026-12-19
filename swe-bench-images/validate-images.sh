@@ -158,7 +158,7 @@ run_eval() {
 
     docker rm -f "$cname" >/dev/null 2>&1 || true
     # EXTRA_RUN_ARGS: extra docker-run args at container creation, e.g.
-    # --add-host httpbin.org:host-gateway for hermetic mock-httpbin runs.
+    # --add-host httpbin.org:host-gateway for hermetic stand-in runs.
     # Word-split on purpose; empty/unset expands to nothing.
     if ! docker run -d --name "$cname" ${EXTRA_RUN_ARGS:-} "$tag" sleep infinity >/dev/null; then
         warn "[${iid}] container start failed"; return 2

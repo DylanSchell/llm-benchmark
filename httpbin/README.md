@@ -6,9 +6,11 @@ instances. Decision 2026-12-18: run the **real** httpbin
 instead of the stdlib mock, because the mock's fidelity gaps (digest-auth
 cookies, stream semantics, multipart edge cases, absolute-form targets) are a
 whole class of drift-chasing, and the real software is the reference
-implementation. The stdlib mock stays in `mock-httpbin/` as the zero-dependency
-fallback and dev tool; the PKI, ingress TLS pattern, trust bake and harness
-wiring carry over unchanged.
+implementation. The stdlib mock was deleted 2026-12-19 as superseded
+(recoverable from git history); the PKI, ingress TLS pattern, trust bake and
+harness wiring carried over unchanged and now live here: `certs/` +
+`gen-certs.sh` (private CA + `httpbin.org` leaf) and
+`k8s/httpbin-org-tls-secret.yaml` (the ingress TLS secret).
 
 ## Pin
 
@@ -50,9 +52,12 @@ synced verbatim to `thecollective-gitops` at `apps/llm-benchmark/`: ClusterIP
 pod on 8080, ingress terminates TLS for SNI `httpbin.org` with the self-signed
 secret (`mock-httpbin-tls`, shared with the mock era -- the leaf is the same),
 plain-HTTP backend. cert-manager must never try to issue for this host (no
-annotations, by design). The mock-httpbin Deployment/Service/Ingress and its
-ImageRepository/ImagePolicy are **replaced** by these; the Secret and the CA
-stay.
+annotations, by design). The mock-httpbin workload manifests were pruned from
+the cluster and deleted from the repo 2026-12-19; the Secret and the CA stay.
+The secret manifest lives in this repo as `k8s/httpbin-org-tls-secret.yaml`
+(gitops still carries it under the old filename `mock-httpbin-secret.yaml`;
+content and the Secret name `mock-httpbin-tls` are identical — the ingress
+references that name, so it must never change).
 
 ## Trust model (unchanged from the mock era)
 
@@ -61,7 +66,9 @@ cover, so TLS terminates with a private-CA leaf and clients trust it via the
 combined bundle baked into the six `psf/requests` images
 (`REQUESTS_CA_BUNDLE`, plus a certifi-bundle append where the env has
 certifi, plus `SSL_CERT_FILE` for envs without it). Real https verification is
-unchanged: the public CAs remain in every bundle.
+unchanged: the public CAs remain in every bundle. Regenerating the CA
+(`gen-certs.sh`) invalidates the bake: it requires rebuilding and re-pushing
+the six images.
 
 ## Measurement caveat
 
@@ -79,8 +86,8 @@ and is unaffected by this choice: see
 
 ```bash
 docker run -d --name httpbin-tls -p 443:8080 \
-  -v "$PWD/../mock-httpbin/certs/httpbin.org.crt:/certs/cert.pem:ro" \
-  -v "$PWD/../mock-httpbin/certs/httpbin.org.key:/certs/key.pem:ro" \
+  -v "$PWD/certs/httpbin.org.crt:/certs/cert.pem:ro" \
+  -v "$PWD/certs/httpbin.org.key:/certs/key.pem:ro" \
   registry.schell.io/httpbin:latest \
   gunicorn --certfile /certs/cert.pem --keyfile /certs/key.pem \
   -b 0.0.0.0:8080 httpbin:app -k gevent

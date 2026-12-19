@@ -154,8 +154,9 @@ validation used a hermetic stand-in:
   and rationale: `../httpbin/README.md`), served under host `httpbin.org`
   (self-signed leaf; the CA is baked into the six images) and under
   `httpbin.schell.io` (public Let's Encrypt cert) for general use.
-- **Local fallback:** `../mock-httpbin/` -- stdlib mock with the same PKI and
-  trust shape, zero dependencies.
+- **PKI:** the private CA and `httpbin.org` leaf live in `../httpbin/certs/`
+  (generator: `../httpbin/gen-certs.sh`); CA rotation requires rebuilding and
+  re-pushing the six images.
 - Trust bake inside the six images, all four layers proven in-image:
   `REQUESTS_CA_BUNDLE`, the system trust store, `SSL_CERT_FILE` (conda
   OpenSSL's compile-time cafile), and appends to `certifi.where()` /
