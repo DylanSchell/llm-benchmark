@@ -1,0 +1,18 @@
+# Image source for the httpbin deployment. registry.schell.io needs no auth,
+# so no secretRef; the shared ImageUpdateAutomation (Setters, path
+# apps/llm-benchmark) resolves the $imagepolicy marker and keeps the digest
+# pinned.
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImageRepository
+metadata:
+  name: httpbin
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+spec:
+  image: registry.schell.io/httpbin
+  interval: 1m
+  provider: generic
+  exclusionList:
+  - ^.*\\.sig$

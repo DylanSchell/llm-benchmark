@@ -1,0 +1,36 @@
+# General-use hostname for the shared httpbin: httpbin.schell.io with a real
+# Let's Encrypt cert (Cloudflare DNS-01, same cluster-issuer as every other
+# app), so general clients trust it with default CA stores. Separate ingress
+# object ON PURPOSE: the cert-manager annotation is per-ingress, and adding it
+# to the ingress that carries httpbin.org would make ACME attempt issuance for
+# a domain we don't own, forever. Same backend service as the exercise path.
+# DNS: A record httpbin.schell.io -> ingress IP, LAN-scoped like
+# llm-benchmark.schell.io (widen in Cloudflare only if deliberate); the
+# DNS-01 challenge record is created automatically by the issuer.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: httpbin-schell-io
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+  annotations:
+    cert-manager.io/cluster-issuer: cloudflare
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - httpbin.schell.io
+      secretName: httpbin-schell-io-tls
+  rules:
+    - host: httpbin.schell.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: httpbin
+                port:
+                  name: http

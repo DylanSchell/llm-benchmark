@@ -1,0 +1,40 @@
+# Self-hosted httpbin (postmanlabs/httpbin, pinned commit) as the deterministic
+# stand-in for httpbin.org. Plain HTTP on 8080; the ingress terminates TLS for
+# SNI httpbin.org with the self-signed secret (httpbin-org-tls-secret.yaml --
+# the PKI lives on; the mock server was deleted 2026-12-19). cert-manager must NEVER try to
+# issue for this host: no cert-manager annotations here, by design.
+# Image: registry.schell.io/httpbin (built from the pinned upstream commit,
+# arm64; see httpbin/README.md). Digest pinned by the shared IUA marker.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: httpbin
+  namespace: llm-benchmark
+  labels:
+    app.kubernetes.io/name: httpbin
+    app.kubernetes.io/part-of: llm-benchmark
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: httpbin
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: httpbin
+        app.kubernetes.io/part-of: llm-benchmark
+    spec:
+      containers:
+        - name: httpbin
+          image: registry.schell.io/httpbin:latest # {"$imagepolicy": "llm-benchmark:httpbin"}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /status/200
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 2
+            periodSeconds: 10

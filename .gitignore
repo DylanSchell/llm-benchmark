@@ -61,3 +61,6 @@ dependency-proxy/maven/repository/
 node_modules/
 package.json
 package-lock.json
+httpbin/certs/*.key
+httpbin/certs/*.srl
+httpbin/certs/*.csr
