@@ -107,11 +107,16 @@ impl SessionManager {
     pub fn cancel_session(&self, session_id: &str) -> bool {
         let mut sessions = recover_poisoned(self.sessions.write());
         if let Some(session) = sessions.get_mut(session_id) {
-            if session.status == RunStatus::RUNNING || session.status == RunStatus::PENDING {
+            if session.status == RunStatus::RUNNING
+                || session.status == RunStatus::PENDING
+                || session.status == RunStatus::GRADING
+            {
                 session.cancel();
                 // Fire the cancellation token so the in-flight Docker
                 // container (and any between-exercise loops) abort promptly
-                // instead of waiting out the container timeout.
+                // instead of waiting out the container timeout. GRADING is
+                // cancellable too: the token reaches the detached grading
+                // task's eval/test run and kills it.
                 if let Some(token) = recover_poisoned(self.tokens.read()).get(session_id) {
                     token.cancel();
                 }
@@ -217,6 +222,39 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "cancelling a session must fire its token"
+        );
+    }
+
+    #[test]
+    fn cancel_session_works_from_grading_and_fires_token() {
+        // GRADING sessions are cancellable: the token reaches the detached
+        // grading task and kills the eval/test run (grading-overlap T7).
+        let manager = create_test_manager();
+        let session = manager.create_session(
+            "pi".to_string(),
+            vec!["python".to_string()],
+            "default".to_string(),
+            None,
+            None,
+            false,
+            300_000,
+        );
+        let session_id = session.id.clone();
+        let token = manager
+            .get_cancellation_token(&session_id)
+            .expect("token should be registered at create_session");
+
+        {
+            let mut sessions = recover_poisoned(manager.sessions.write());
+            let s = sessions.get_mut(&session_id).expect("session present");
+            s.status = RunStatus::GRADING;
+        }
+
+        assert!(manager.cancel_session(&session_id));
+        assert!(token.is_cancelled());
+        assert_eq!(
+            manager.get_session(&session_id).expect("session").status,
+            RunStatus::CANCELLED
         );
     }
 

@@ -4,7 +4,7 @@
 use crate::models::queue::BenchmarkQueue;
 use crate::models::queue_item::BenchmarkQueueItem;
 use crate::models::status::RunStatus;
-use crate::services::benchmark_executor::BenchmarkExecutor;
+use crate::services::benchmark_executor::{BenchmarkExecutor, GradingContext};
 use crate::services::result_service::ResultService;
 use crate::services::session_manager::SessionManager;
 use anyhow::Result;
@@ -629,9 +629,23 @@ impl QueueProcessor {
 
         info!("Starting benchmark execution for session: {}", session.id);
 
+        // Handoff context: if a phased run finishes its agent phase, the
+        // detached grading task uses this to finalize the session and queue
+        // item after verification completes (see benchmark_executor).
+        let grading_ctx = GradingContext {
+            queue: queue.clone(),
+            item_id: item.id.clone(),
+            session_manager: session_manager.clone(),
+            session_id: session.id.clone(),
+        };
+
         // Execute the benchmark (session is passed mutably for output consumer setup)
         if let Err(e) = benchmark_executor
-            .execute(&mut session_clone, Some(session_manager))
+            .execute(
+                &mut session_clone,
+                Some(session_manager),
+                Some(&grading_ctx),
+            )
             .await
         {
             error!("Benchmark execution error: {:?}", e);
@@ -663,6 +677,16 @@ impl QueueProcessor {
                 Some(s) if s.status == RunStatus::FAILED => {
                     queue.fail_current(&item.id);
                     warn!("Queue item failed: {}", item.id);
+                    break;
+                }
+                Some(s) if s.status == RunStatus::GRADING => {
+                    // Agent phase handed off; the detached grading task owns the
+                    // item's terminal transition. Release the worker slot now —
+                    // the next item may start while grading runs.
+                    info!(
+                        "Queue item handed off to detached grading: {} (session {})",
+                        item.id, s.id
+                    );
                     break;
                 }
                 Some(_) => {
@@ -756,6 +780,12 @@ impl QueueProcessor {
     /// Get the configured parallelism limit.
     pub fn get_parallelism_limit(&self) -> usize {
         self.config.parallelism
+    }
+
+    /// Number of detached grading tasks currently in flight (agent phase done,
+    /// verification still running on the item's pod).
+    pub fn grading_active_count(&self) -> usize {
+        self.benchmark_executor.grading_active_count()
     }
 
     /// Retry a failed queue item.

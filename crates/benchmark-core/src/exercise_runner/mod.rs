@@ -435,7 +435,7 @@ impl ExerciseRunner {
     }
 
     /// Finds a specific exercise by language and name.
-    fn find_exercise(&self, language: &str, exercise_name: &str) -> Option<Exercise> {
+    pub fn find_exercise(&self, language: &str, exercise_name: &str) -> Option<Exercise> {
         if DEPRECATED_EXERCISES.contains(&exercise_name) {
             debug!(
                 "Skipping deprecated exercise: {}/{}",

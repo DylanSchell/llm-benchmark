@@ -122,6 +122,31 @@ impl BenchmarkQueue {
         }
     }
 
+    /// Mark a running item as GRADING: its agent phase finished and verification
+    /// (grading) continues in a detached task. The item stays in `current_items`
+    /// — the grading task owns its terminal transition (complete/fail/cancel are
+    /// idempotent against an already-cancelled item because cancel removes it
+    /// from `current_items` first). Only a RUNNING item can transition; a
+    /// terminal or cancelled item is left untouched.
+    pub fn mark_grading_current(&self, item_id: &str) -> bool {
+        let mut data = recover_poisoned(self.data.lock());
+        let mut found = false;
+        if let Some(item) = data.current_items.get_mut(item_id) {
+            if item.status == QueueItemStatus::RUNNING {
+                item.status = QueueItemStatus::GRADING;
+                found = true;
+            }
+        }
+        for existing in data.all_items.iter_mut() {
+            if existing.id == item_id && existing.status == QueueItemStatus::RUNNING {
+                existing.status = QueueItemStatus::GRADING;
+                found = true;
+                break;
+            }
+        }
+        found
+    }
+
     /// Cancel a specific item by ID.
     pub fn cancel_item(&self, item_id: &str) -> bool {
         let mut data = recover_poisoned(self.data.lock());
@@ -305,5 +330,58 @@ mod tests {
             false,
         ));
         assert_eq!(queue.get_all_items().len(), 1);
+    }
+
+    /// mark_grading_current transitions only a RUNNING item; terminal or
+    /// cancelled items are untouched, and unknown ids report false.
+    #[test]
+    fn mark_grading_current_transitions_running_only() {
+        let queue = BenchmarkQueue::new();
+        let make = |exercise: &str| {
+            crate::models::queue_item::BenchmarkQueueItem::new(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                "python".to_string(),
+                exercise.to_string(),
+                false,
+            )
+        };
+        queue.add(make("running-item"));
+        queue.add(make("done-item"));
+
+        // Poll both so they are RUNNING and in current_items.
+        let first = queue.poll_next().expect("first");
+        let second = queue.poll_next().expect("second");
+
+        // Complete the second one, then try to move it to GRADING.
+        queue.complete_current(&second.id);
+        assert!(!queue.mark_grading_current(&second.id));
+        let done = queue
+            .get_all_items()
+            .into_iter()
+            .find(|i| i.id == second.id)
+            .expect("second item");
+        assert_eq!(done.status, QueueItemStatus::COMPLETED);
+
+        // The RUNNING item transitions; unknown ids report false.
+        assert!(queue.mark_grading_current(&first.id));
+        assert!(!queue.mark_grading_current("no-such-item"));
+        let running = queue
+            .get_all_items()
+            .into_iter()
+            .find(|i| i.id == first.id)
+            .expect("first item");
+        assert_eq!(running.status, QueueItemStatus::GRADING);
+
+        // Terminal finalize still works from GRADING (complete_current does
+        // not inspect the pre-transition status).
+        assert!(queue.complete_current(&first.id));
+        let finished = queue
+            .get_all_items()
+            .into_iter()
+            .find(|i| i.id == first.id)
+            .expect("first item");
+        assert_eq!(finished.status, QueueItemStatus::COMPLETED);
     }
 }

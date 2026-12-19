@@ -173,6 +173,7 @@ pub async fn dashboard(
     ctx.insert("title", &"Dashboard");
     ctx.insert("stats", &stats);
     ctx.insert("active_runs", &active_sessions.len());
+    ctx.insert("grading_active", &state.service.grading_active_count());
     ctx.insert("active_sessions", &active_sessions_simple);
     ctx.insert("queue_items", &queue_items_simple);
     ctx.insert("running_count", &running_count);
@@ -561,6 +562,7 @@ mod tests {
         ctx.insert("completed_width", &"0.0");
         ctx.insert("failed_width", &"0.0");
         ctx.insert("cancelled_width", &"0.0");
+        ctx.insert("grading_active", &0usize);
         ctx.insert("quick_bench", &false);
         ctx.insert("complete_bench", &false);
         ctx

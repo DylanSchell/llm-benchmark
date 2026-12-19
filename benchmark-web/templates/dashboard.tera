@@ -80,6 +80,11 @@
                 ({{ queue_items | length }} items)
             </span>
             {% endif %}
+            {% if grading_active is defined and grading_active > 0 %}
+            <span class="status-badge status-grading" style="margin-left: 0.5rem;"
+                  title="Agent phases finished; verification still running on the item's pod">
+                grading: {{ grading_active }}</span>
+            {% endif %}
         </h3>
 
         <!-- Progress Bar -->
@@ -140,6 +145,12 @@
                             Cancel
                         </button>
                         {% elif item.status == "RUNNING" %}
+                        <button class="btn btn-danger"
+                                style="font-size: 0.75rem; padding: 0.25rem 0.5rem; background: #e74c3c; color: white;"
+                                onclick="cancelQueueItem('{{ item.id }}')">
+                            Cancel
+                        </button>
+                        {% elif item.status == "GRADING" %}
                         <button class="btn btn-danger"
                                 style="font-size: 0.75rem; padding: 0.25rem 0.5rem; background: #e74c3c; color: white;"
                                 onclick="cancelQueueItem('{{ item.id }}')">
@@ -476,6 +487,8 @@
         if (item.status === 'PENDING') {
             actions = '<button class="btn btn-secondary" style="font-size:0.75rem;padding:0.25rem 0.5rem;" onclick="cancelQueueItem(\'' + item.id + '\')">Cancel</button>';
         } else if (item.status === 'RUNNING') {
+            actions = '<button class="btn btn-danger" style="font-size:0.75rem;padding:0.25rem 0.5rem;background:#e74c3c;color:white;" onclick="cancelQueueItem(\'' + item.id + '\')">Cancel</button>';
+        } else if (item.status === 'GRADING') {
             actions = '<button class="btn btn-danger" style="font-size:0.75rem;padding:0.25rem 0.5rem;background:#e74c3c;color:white;" onclick="cancelQueueItem(\'' + item.id + '\')">Cancel</button>';
         } else if (item.status === 'FAILED') {
             actions = '<button class="btn btn-primary" style="font-size:0.75rem;padding:0.25rem 0.5rem;" onclick="retryQueueItem(\'' + item.id + '\')">Retry</button>';

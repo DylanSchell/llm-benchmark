@@ -3,6 +3,7 @@
 //! Integrates with benchmark-core's ExerciseRunner and ResultPersister.
 
 use crate::cluster::{PodDependencyMirror, PodSandboxConfig, PodSandboxFactory};
+use crate::models::queue::BenchmarkQueue;
 use crate::models::session::BenchmarkSession;
 use crate::models::status::RunStatus;
 use crate::services::result_service::ResultService;
@@ -17,10 +18,12 @@ use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_types::agent::Agent;
 use benchmark_types::agent::AgentResult;
+use benchmark_types::agent::{PhasedOutcome, VerificationHandle};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::config::Config;
 use benchmark_types::config::SandboxMode;
 use benchmark_types::util::result_directory;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -60,6 +63,229 @@ struct RunRequest<'a> {
     thinking_level: Option<&'a str>,
     agent_name: &'a str,
     cancellation_token: Option<CancellationToken>,
+    /// Set on the web queue path: when a phased run finishes its agent phase,
+    /// the grading task this context is handed to finalizes the session and
+    /// queue item after verification completes in the background.
+    grading: Option<&'a GradingContext>,
+}
+
+/// Everything the detached grading task needs to finalize a handed-off run.
+/// Built by the queue processor (which owns the queue item and the session);
+/// both handles are cheap clones sharing state with the live queue/manager.
+pub struct GradingContext {
+    pub queue: BenchmarkQueue,
+    pub item_id: String,
+    pub session_manager: SessionManager,
+    pub session_id: String,
+}
+
+/// Finalizes the session and queue item of a handed-off (grading) run,
+/// exactly once. If the grading task dies without finalizing — panic, abort —
+/// `Drop` marks the run FAILED so the item never sticks in GRADING, and it
+/// releases the in-flight grading counter. A user cancellation wins: a session
+/// or item already in a terminal state is never overwritten.
+struct FinalizeGuard {
+    session_manager: SessionManager,
+    queue: BenchmarkQueue,
+    item_id: String,
+    session_id: String,
+    grading_active: Arc<AtomicUsize>,
+    finalized: bool,
+}
+
+impl FinalizeGuard {
+    fn new(
+        session_manager: SessionManager,
+        queue: BenchmarkQueue,
+        item_id: String,
+        session_id: String,
+        grading_active: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            session_manager,
+            queue,
+            item_id,
+            session_id,
+            grading_active,
+            finalized: false,
+        }
+    }
+
+    /// Terminal transition for session + queue item. `increment` bumps the
+    /// session's completed counter (COMPLETED/FAILED; a cancelled run does
+    /// not count); `output` is emitted to the session (the grading verdict
+    /// summary); `error` becomes the session's error message.
+    fn finalize(
+        &mut self,
+        status: RunStatus,
+        output: Option<&str>,
+        error: Option<&str>,
+        increment: bool,
+    ) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+
+        if let Some(mut session) = self.session_manager.get_session(&self.session_id) {
+            let already_terminal = matches!(
+                session.status,
+                RunStatus::COMPLETED | RunStatus::FAILED | RunStatus::CANCELLED
+            );
+            if !already_terminal {
+                if let Some(line) = output {
+                    session.emit_output(line);
+                }
+                if let Some(err) = error {
+                    session.set_error_message(err);
+                }
+                if increment {
+                    session.increment_completed();
+                }
+                if status == RunStatus::COMPLETED {
+                    session.complete();
+                } else {
+                    session.status = status;
+                    session.finished_at = Some(chrono::Utc::now());
+                }
+                self.session_manager.update_session(session);
+            }
+        }
+
+        // Queue item: cancel_item/complete_current/fail_current are all
+        // no-ops against an already-terminal item (cancel removes it from
+        // current_items, and complete/fail require that removal).
+        match status {
+            RunStatus::CANCELLED => {
+                self.queue.cancel_item(&self.item_id);
+            }
+            RunStatus::COMPLETED => {
+                self.queue.complete_current(&self.item_id);
+            }
+            _ => {
+                self.queue.fail_current(&self.item_id);
+            }
+        }
+    }
+}
+
+impl Drop for FinalizeGuard {
+    fn drop(&mut self) {
+        self.grading_active.fetch_sub(1, Ordering::Relaxed);
+        if !self.finalized {
+            warn!(
+                "Grading task ended without finalizing item {} (session {}) — marking FAILED",
+                self.item_id, self.session_id
+            );
+            self.finalize(
+                RunStatus::FAILED,
+                Some("Grading task ended unexpectedly\n"),
+                Some("grading task ended unexpectedly"),
+                false,
+            );
+        }
+    }
+}
+
+/// Phase B plus finalization for a handed-off run. Runs detached on its own
+/// task after the worker slot was released. The guard guarantees a terminal
+/// session/item transition on every exit path (its `Drop` fires even on a
+/// panic inside `complete`); the handle's own `Drop` tears the pod down and
+/// removes the work dir.
+// The argument list is the fixed wiring shape of a handoff (handle, token,
+// persistence deps, identity, guard); grouping them would only move the
+// unpacking into the one caller.
+#[allow(clippy::too_many_arguments)]
+async fn run_grading_task(
+    handle: Arc<dyn VerificationHandle>,
+    cancellation: Option<CancellationToken>,
+    persister: Arc<ResultPersister>,
+    result_service: Option<Arc<ResultService>>,
+    results_dir: std::path::PathBuf,
+    agent_name: String,
+    model: String,
+    language: String,
+    display_name: String,
+    mut guard: FinalizeGuard,
+) {
+    let outcome = handle.complete().await;
+
+    // A cancellation fired during grading wins over the verdict: the session
+    // and item end CANCELLED (the cancel path already moved the item), even
+    // if the eval happened to finish.
+    let cancelled = cancellation.as_ref().is_some_and(|t| t.is_cancelled());
+
+    match outcome {
+        Ok(result) => {
+            // Mirror the monolithic path: the result is saved even when the
+            // run failed — a failure result is the product — and a cancelled
+            // run's killed-eval result is saved too; save_result's overwrite
+            // rules (failure never overwrites success) protect prior results.
+            let saved = persister
+                .save_result(&result, &agent_name, &model, &results_dir)
+                .with_context(|| {
+                    format!(
+                        "Failed to save graded result for {}/{}",
+                        language, result.exercise_name
+                    )
+                });
+            match saved {
+                Ok(path) => {
+                    if let Some(rs) = &result_service {
+                        rs.update_single_result(&path);
+                    }
+                }
+                Err(e) => warn!("{:#}", e),
+            }
+
+            let status = if cancelled {
+                RunStatus::CANCELLED
+            } else if result.success {
+                RunStatus::COMPLETED
+            } else {
+                RunStatus::FAILED
+            };
+            let output = format!(
+                "Grading complete for {}: {}\n",
+                display_name,
+                result.output.trim()
+            );
+            let error_message = if status == RunStatus::FAILED {
+                Some(format!(
+                    "{} failed: {}",
+                    display_name,
+                    result.error_message.as_deref().unwrap_or("unknown")
+                ))
+            } else {
+                None
+            };
+            info!(
+                "Grading finished for {} ({}), grading_duration_ms={:?}",
+                display_name, status, result.grading_duration_ms
+            );
+            guard.finalize(status, Some(&output), error_message.as_deref(), !cancelled);
+        }
+        Err(e) => {
+            if cancelled {
+                // User cancellation wins over the grading error: the eval/test
+                // run was killed by the token — that is not a failure.
+                guard.finalize(
+                    RunStatus::CANCELLED,
+                    Some(&format!("Grading cancelled for {}\n", display_name)),
+                    None,
+                    false,
+                );
+            } else {
+                error!("Grading failed for {}: {:#}", display_name, e);
+                guard.finalize(
+                    RunStatus::FAILED,
+                    Some(&format!("Grading failed for {}\n", display_name)),
+                    Some(&format!("Grading failed: {:#}", e)),
+                    true,
+                );
+            }
+        }
+    }
 }
 
 /// Executes benchmark runs.
@@ -76,6 +302,9 @@ pub struct BenchmarkExecutor {
     /// in cluster mode.
     aoc_validator_url: String,
     result_service: Option<Arc<ResultService>>,
+    /// In-flight detached grading tasks (incremented at handoff, decremented
+    /// by the FinalizeGuard's Drop exactly once per task).
+    grading_active: Arc<AtomicUsize>,
 }
 
 impl BenchmarkExecutor {
@@ -179,6 +408,7 @@ impl BenchmarkExecutor {
             config_ref,
             aoc_validator_url,
             result_service: None,
+            grading_active: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -190,6 +420,7 @@ impl BenchmarkExecutor {
         &self,
         session: &mut BenchmarkSession,
         session_manager: Option<&SessionManager>,
+        grading: Option<&GradingContext>,
     ) -> Result<()> {
         // Per-session cancellation signal. Fired by SessionManager::cancel_session;
         // consulted at exercise boundaries and attached to agents so in-flight
@@ -266,6 +497,7 @@ impl BenchmarkExecutor {
                 thinking_level: thinking_level.as_deref(),
                 agent_name: &agent_name,
                 cancellation_token: cancellation_token.clone(),
+                grading,
             };
             if session.category == benchmark_types::Category::Aoc2015 {
                 // AoC runs are one day per session (one queue item per day), so the
@@ -286,7 +518,9 @@ impl BenchmarkExecutor {
         }.await;
 
         // Finalize: always run regardless of whether execute_inner succeeded or errored.
-        session.emit_output("Benchmark execution completed\n");
+        if session.status != RunStatus::GRADING {
+            session.emit_output("Benchmark execution completed\n");
+        }
         // If the execution returned an error, mark as FAILED.
         if let Err(err) = &result {
             session.status = RunStatus::FAILED;
@@ -305,10 +539,15 @@ impl BenchmarkExecutor {
             session.status = RunStatus::CANCELLED;
         }
         // Only transition to COMPLETED if the session is not already in a terminal failure state.
-        if session.status != RunStatus::FAILED && session.status != RunStatus::CANCELLED {
-            session.complete();
-        } else {
-            session.finished_at = Some(chrono::Utc::now());
+        match session.status {
+            // Handed off to detached grading: the grading task owns the terminal
+            // transition (FinalizeGuard). GRADING is pushed to the manager so the
+            // queue worker sees it and releases the slot.
+            RunStatus::GRADING => {}
+            RunStatus::FAILED | RunStatus::CANCELLED => {
+                session.finished_at = Some(chrono::Utc::now());
+            }
+            _ => session.complete(),
         }
         // Update session manager with final status — ALWAYS, even on error.
         if let Some(sm) = session_manager {
@@ -335,6 +574,17 @@ impl BenchmarkExecutor {
             .exercise_name
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
+
+        // Single-cycle handoff: one language and a grading context — run the
+        // agent phase, detach grading, release the slot. Multi-language and
+        // batch sessions keep inline grading (spec: grading-overlap, scope).
+        if languages.len() == 1 {
+            if let Some(ctx) = req.grading {
+                return self
+                    .execute_single_exercise_phased(session, req, &exercise_name, ctx)
+                    .await;
+            }
+        }
 
         for language in languages {
             // Check for cancellation — the token fires even though this local
@@ -414,6 +664,116 @@ impl BenchmarkExecutor {
         session.emit_output("All exercises completed successfully!\n");
 
         Ok(())
+    }
+
+    /// Phased single-exercise path (one language, web queue item): run the
+    /// agent phase, hand verification to a detached grading task, and return
+    /// with the session in GRADING so the worker slot is released.
+    async fn execute_single_exercise_phased(
+        &self,
+        session: &mut BenchmarkSession,
+        req: &RunRequest<'_>,
+        exercise_name: &str,
+        ctx: &GradingContext,
+    ) -> Result<()> {
+        let language = req.languages[0].clone();
+        let agent_name = req.agent_name.to_string();
+        let model = req.model.to_string();
+
+        // Check for cancellation — the token fires even though this local
+        // session copy never sees the manager's status change.
+        if session.status == RunStatus::CANCELLED
+            || req
+                .cancellation_token
+                .as_ref()
+                .is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        session.emit_output(&format!(
+            "Running exercise: {} for language: {}\n",
+            exercise_name, language
+        ));
+
+        let timeout_override = if session.retry {
+            self.compute_retry_timeout(&agent_name, &language, exercise_name, &model)
+        } else {
+            None
+        };
+
+        // Mirror run_exercise_with_timeout's not-found result shape so the
+        // Complete tail below behaves identically.
+        let outcome = match self.exercise_runner.find_exercise(&language, exercise_name) {
+            Some(exercise) => req
+                .agent
+                .run_phased_exercise(
+                    &exercise,
+                    self.exercise_runner.source().clone(),
+                    &model,
+                    req.thinking_level,
+                    &self.results_dir(),
+                    timeout_override,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::Error::msg(e).context(format!(
+                        "exercise run failed: {}/{}",
+                        language, exercise_name
+                    ))
+                })?,
+            None => PhasedOutcome::Complete(
+                AgentResult::builder()
+                    .exercise_name(exercise_name.to_string())
+                    .language(language.clone())
+                    .success(false)
+                    .error_message(Some("Exercise not found".to_string()))
+                    .build(),
+            ),
+        };
+
+        match outcome {
+            PhasedOutcome::Pending(handle) => {
+                let display_name = format!("{}/{}", language, exercise_name);
+                session.emit_output(&format!(
+                    "Agent phase complete for {}/{} — grading in progress\n",
+                    language, exercise_name
+                ));
+                session.status = RunStatus::GRADING;
+                self.spawn_grading_task(
+                    handle,
+                    ctx,
+                    req.cancellation_token.clone(),
+                    agent_name,
+                    model,
+                    language,
+                    display_name,
+                );
+                Ok(())
+            }
+            PhasedOutcome::Complete(result) => {
+                session.emit_output(&result.output);
+                if let Err(e) = self.save_single_result(&result, &agent_name, &language, &model) {
+                    warn!("Failed to save result: {}", e);
+                }
+                session.increment_completed();
+                if !result.success {
+                    session.status = RunStatus::FAILED;
+                    let error_msg = format!(
+                        "Exercise failed for language {}: {}",
+                        language,
+                        result.error_message.as_deref().unwrap_or("Unknown error")
+                    );
+                    session.set_error_message(&error_msg);
+                    session.emit_output(&error_msg);
+                    return Ok(());
+                }
+                session.status = RunStatus::COMPLETED;
+                session.emit_output("All exercises completed successfully!\n");
+                Ok(())
+            }
+        }
     }
 
     /// Execute all exercises for all selected languages.
@@ -651,41 +1011,138 @@ impl BenchmarkExecutor {
             self.config_ref.sweb.clone(),
         )
         .with_model_gate(self.exercise_runner.model_gate());
-        let result = sweb_runner
-            .run_instance(
-                Arc::clone(&req.agent),
-                instance,
-                &source,
-                model,
-                thinking_level,
-            )
-            .await
-            .map_err(|e| {
-                anyhow::Error::msg(e).context(format!("SWE-bench instance {instance} failed"))
-            })?;
 
-        session.emit_output(&result.output);
-        if let Err(e) = self.save_sweb_result(&result, agent_name, model) {
-            warn!("Failed to save SWE-bench result: {}", e);
+        // Phased path needs a grading context to hand off to; without one (any
+        // future non-queue caller) fall back to the monolithic run_instance.
+        let phased = req.grading.is_some();
+
+        if phased {
+            // Model load before the agent's clock starts — mirrors
+            // SwebRunner::run_instance; the phased entry points do not own the gate.
+            self.exercise_runner.model_gate().ensure_ready(model).await;
         }
 
-        session.increment_completed();
-        if !result.success {
-            session.status = RunStatus::FAILED;
-            let msg = format!(
-                "SWE-bench instance {instance} failed: {}",
-                result.error_message.as_deref().unwrap_or("unknown")
-            );
-            session.set_error_message(&msg);
-            session.emit_output(&msg);
-            return Ok(());
-        }
+        let outcome = if phased {
+            let work_dir = benchmark_core::sweb_runner::SwebRunner::create_temp_work_dir(instance)
+                .map_err(|e| {
+                    anyhow::Error::from(e)
+                        .context(format!("SWE-bench instance {instance} failed: work dir"))
+                })?;
+            if let Err(e) =
+                benchmark_core::sweb_runner::materialize_instance(&source, instance, &work_dir)
+            {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return Err(
+                    anyhow::Error::msg(e).context(format!("SWE-bench instance {instance} failed"))
+                );
+            }
+            let image = sweb_runner.image_for(instance);
 
-        session.status = RunStatus::COMPLETED;
-        session.emit_output(&format!(
-            "SWE-bench instance {instance} completed successfully\n"
-        ));
-        Ok(())
+            let outcome = match req
+                .agent
+                .run_phased_sweb(
+                    instance,
+                    &work_dir,
+                    &image,
+                    model,
+                    thinking_level,
+                    &results_dir,
+                    sweb_runner.sweb.eval_timeout_secs,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // Caller owns the work dir on the error path (handle contract).
+                    let _ = std::fs::remove_dir_all(&work_dir);
+                    return Err(anyhow::Error::msg(e)
+                        .context(format!("SWE-bench instance {instance} failed")));
+                }
+            };
+            (outcome, Some(work_dir))
+        } else {
+            let result = sweb_runner
+                .run_instance(
+                    Arc::clone(&req.agent),
+                    instance,
+                    &source,
+                    model,
+                    thinking_level,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::Error::msg(e).context(format!("SWE-bench instance {instance} failed"))
+                })?;
+            (PhasedOutcome::Complete(result), None)
+        };
+
+        let (outcome, work_dir) = outcome;
+        match outcome {
+            PhasedOutcome::Pending(handle) => {
+                // Hand off: the detached grading task finalizes session + item;
+                // this worker's slot is released when execute returns.
+                let ctx = req.grading.ok_or_else(|| {
+                    anyhow::anyhow!("phased sweb run handed off without a grading context")
+                })?;
+                self.spawn_grading_task(
+                    handle,
+                    ctx,
+                    cancellation_token.clone(),
+                    agent_name.to_string(),
+                    model.to_string(),
+                    benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
+                    instance.to_string(),
+                );
+                session.emit_output(&format!(
+                    "Agent phase complete for {instance} — grading in progress\n"
+                ));
+                session.status = RunStatus::GRADING;
+                Ok(())
+            }
+            PhasedOutcome::Complete(result) => {
+                // Caller owns the work dir on this path (handle contract).
+                if let Some(dir) = work_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+
+                // Default-impl agents (claude) return the raw run_sweb result;
+                // apply the post-processing SwebRunner::run_instance does, so
+                // every Complete path yields the same shape. Phased phase B
+                // (pi/reference) already applied it internally — the guards
+                // below are idempotent for those.
+                let mut final_result = result;
+                final_result.category = benchmark_types::Category::Sweb;
+                if final_result.exercise_name.is_empty() {
+                    final_result.exercise_name = instance.to_string();
+                }
+                if final_result.language.is_empty() {
+                    final_result.language = benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string();
+                }
+
+                session.emit_output(&final_result.output);
+                if let Err(e) = self.save_sweb_result(&final_result, agent_name, model) {
+                    warn!("Failed to save SWE-bench result: {}", e);
+                }
+
+                session.increment_completed();
+                if !final_result.success {
+                    session.status = RunStatus::FAILED;
+                    let msg = format!(
+                        "SWE-bench instance {instance} failed: {}",
+                        final_result.error_message.as_deref().unwrap_or("unknown")
+                    );
+                    session.set_error_message(&msg);
+                    session.emit_output(&msg);
+                    return Ok(());
+                }
+
+                session.status = RunStatus::COMPLETED;
+                session.emit_output(&format!(
+                    "SWE-bench instance {instance} completed successfully\n"
+                ));
+                Ok(())
+            }
+        }
     }
 
     /// Run a single exercise and return the result.
@@ -767,6 +1224,49 @@ impl BenchmarkExecutor {
             duration_ms
         );
         Some(timeout_secs)
+    }
+
+    /// Spawn the detached grading task for a handed-off run. The in-flight
+    /// counter is incremented here and decremented exactly once by the
+    /// FinalizeGuard's Drop — including when phase B panics (the guard's Drop
+    /// runs when the task's state is torn down). The handle's own Drop tears
+    /// the pod down and removes the work dir on every exit path.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_grading_task(
+        &self,
+        handle: Arc<dyn VerificationHandle>,
+        ctx: &GradingContext,
+        cancellation: Option<CancellationToken>,
+        agent_name: String,
+        model: String,
+        language: String,
+        display_name: String,
+    ) {
+        self.grading_active.fetch_add(1, Ordering::Relaxed);
+        let guard = FinalizeGuard::new(
+            ctx.session_manager.clone(),
+            ctx.queue.clone(),
+            ctx.item_id.clone(),
+            ctx.session_id.clone(),
+            Arc::clone(&self.grading_active),
+        );
+        tokio::spawn(run_grading_task(
+            handle,
+            cancellation,
+            Arc::clone(&self.persister),
+            self.result_service.clone(),
+            self.results_dir(),
+            agent_name,
+            model,
+            language,
+            display_name,
+            guard,
+        ));
+    }
+
+    /// Number of detached grading tasks currently in flight.
+    pub fn grading_active_count(&self) -> usize {
+        self.grading_active.load(Ordering::Relaxed)
     }
 
     /// Save a single exercise result to disk and update the in-memory cache.
@@ -936,5 +1436,344 @@ mod tests {
         assert_eq!(failures, 0);
         assert!(!session.get_accumulated_output().contains("WARNING"));
         assert!(session.error_message.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // Grading handoff (T6/T7): FinalizeGuard + detached grading task
+    // ------------------------------------------------------------------
+
+    use crate::models::queue::BenchmarkQueue;
+    use crate::models::queue_item::BenchmarkQueueItem;
+    use std::time::Duration;
+
+    /// A session in GRADING on the manager's copy + a RUNNING queue item,
+    /// wired the way the queue processor leaves them at handoff.
+    fn grading_fixture() -> (
+        SessionManager,
+        BenchmarkQueue,
+        String,
+        String,
+        Arc<AtomicUsize>,
+    ) {
+        let sm = SessionManager::new();
+        let session = sm.create_session(
+            "pi".to_string(),
+            vec!["python".to_string()],
+            "m".to_string(),
+            None,
+            None,
+            false,
+            300_000,
+        );
+        let mut s = sm.get_session(&session.id).expect("session registered");
+        s.status = RunStatus::GRADING;
+        sm.update_session(s);
+
+        let queue = BenchmarkQueue::new();
+        queue.add(BenchmarkQueueItem::new(
+            "pi".to_string(),
+            "m".to_string(),
+            None,
+            "python".to_string(),
+            "inst-1".to_string(),
+            false,
+        ));
+        let item_id = queue.poll_next().expect("item polled").id;
+
+        (
+            sm,
+            queue,
+            item_id,
+            session.id,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    fn guard_for(
+        sm: &SessionManager,
+        queue: &BenchmarkQueue,
+        item_id: &str,
+        session_id: &str,
+        counter: &Arc<AtomicUsize>,
+    ) -> FinalizeGuard {
+        FinalizeGuard::new(
+            sm.clone(),
+            queue.clone(),
+            item_id.to_string(),
+            session_id.to_string(),
+            Arc::clone(counter),
+        )
+    }
+
+    fn session_status(sm: &SessionManager, session_id: &str) -> RunStatus {
+        sm.get_session(session_id).expect("session present").status
+    }
+
+    fn item_status(queue: &BenchmarkQueue, item_id: &str) -> Option<QueueItemStatusForTest> {
+        queue
+            .get_all_items()
+            .into_iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.status)
+    }
+    type QueueItemStatusForTest = crate::models::queue_item::QueueItemStatus;
+
+    /// A dropped-unfinalized guard marks the run FAILED (panic safety) and
+    /// releases the counter exactly once.
+    #[test]
+    fn guard_drop_without_finalize_marks_failed_and_releases_counter() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        counter.fetch_add(1, Ordering::Relaxed);
+        {
+            let _guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+            // dropped here without finalize
+        }
+        assert_eq!(session_status(&sm, &session_id), RunStatus::FAILED);
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::FAILED)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// finalize is idempotent and updates session + item; the guard's Drop
+    /// afterwards is a no-op (counter still released exactly once).
+    #[test]
+    fn guard_finalize_updates_session_and_item_once() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        counter.fetch_add(1, Ordering::Relaxed);
+        let mut guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+        guard.finalize(
+            RunStatus::COMPLETED,
+            Some("Grading complete for inst-1: RESOLVED\n"),
+            None,
+            true,
+        );
+        // A second finalize must not re-run (e.g. cancel racing the task).
+        guard.finalize(RunStatus::FAILED, Some("late"), Some("late"), true);
+
+        let session = sm.get_session(&session_id).expect("session");
+        assert_eq!(session.status, RunStatus::COMPLETED);
+        assert_eq!(session.completed_exercises, 1);
+        assert!(session
+            .get_accumulated_output()
+            .contains("Grading complete for inst-1"));
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::COMPLETED)
+        );
+        drop(guard);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// A user cancellation wins: an already-terminal session/item is never
+    /// overwritten by a late grading finalize.
+    #[test]
+    fn guard_finalize_never_overwrites_cancellation() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        // Mimic cancel_queue_item: session cancelled + token fired, item
+        // cancelled (removed from current_items).
+        sm.cancel_session(&session_id);
+        queue.cancel_item(&item_id);
+
+        let mut guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+        guard.finalize(RunStatus::COMPLETED, Some("late verdict\n"), None, true);
+
+        assert_eq!(session_status(&sm, &session_id), RunStatus::CANCELLED);
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::CANCELLED)
+        );
+    }
+
+    enum FakeOutcome {
+        Ok(Box<AgentResult>),
+        Err(&'static str),
+    }
+
+    struct FakeHandle {
+        outcome: FakeOutcome,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl VerificationHandle for FakeHandle {
+        async fn complete(&self) -> Result<AgentResult, benchmark_types::agent::AgentError> {
+            tokio::time::sleep(self.delay).await;
+            match &self.outcome {
+                FakeOutcome::Ok(r) => Ok((**r).clone()),
+                FakeOutcome::Err(m) => Err(Box::<dyn std::error::Error + Send + Sync>::from(
+                    std::io::Error::other(*m),
+                )),
+            }
+        }
+    }
+
+    fn count_json_files(dir: &std::path::Path) -> usize {
+        let mut n = 0;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    n += count_json_files(&p);
+                } else if p.extension().is_some_and(|x| x == "json") {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The happy path: phase B succeeds, the result is saved, the session and
+    /// item go COMPLETED, and the counter returns to zero.
+    #[tokio::test]
+    async fn grading_task_success_saves_result_and_completes() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        counter.fetch_add(1, Ordering::Relaxed);
+        let guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+
+        run_grading_task(
+            Arc::new(FakeHandle {
+                outcome: FakeOutcome::Ok(Box::new(test_result("inst-1"))),
+                delay: Duration::from_millis(10),
+            }),
+            None,
+            Arc::new(ResultPersister::new()),
+            None,
+            tmp.path().to_path_buf(),
+            "pi".to_string(),
+            "m".to_string(),
+            "python".to_string(),
+            "inst-1".to_string(),
+            guard,
+        )
+        .await;
+
+        assert_eq!(session_status(&sm, &session_id), RunStatus::COMPLETED);
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::COMPLETED)
+        );
+        assert_eq!(count_json_files(tmp.path()), 1, "result file saved");
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// Cancellation fired during phase B: the session and item end CANCELLED
+    /// (not COMPLETED/FAILED), even though the eval result arrived.
+    #[tokio::test]
+    async fn grading_task_cancellation_wins_over_verdict() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let token = sm
+            .get_cancellation_token(&session_id)
+            .expect("token registered");
+        counter.fetch_add(1, Ordering::Relaxed);
+        let guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+
+        let token2 = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            token2.cancel();
+        });
+
+        run_grading_task(
+            Arc::new(FakeHandle {
+                outcome: FakeOutcome::Ok(Box::new(test_result("inst-1"))),
+                delay: Duration::from_millis(50),
+            }),
+            Some(token),
+            Arc::new(ResultPersister::new()),
+            None,
+            tmp.path().to_path_buf(),
+            "pi".to_string(),
+            "m".to_string(),
+            "python".to_string(),
+            "inst-1".to_string(),
+            guard,
+        )
+        .await;
+
+        assert_eq!(session_status(&sm, &session_id), RunStatus::CANCELLED);
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::CANCELLED)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// Phase B error without cancellation: FAILED, named in the session.
+    #[tokio::test]
+    async fn grading_task_error_marks_failed() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        counter.fetch_add(1, Ordering::Relaxed);
+        let guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+
+        run_grading_task(
+            Arc::new(FakeHandle {
+                outcome: FakeOutcome::Err("eval exploded"),
+                delay: Duration::from_millis(1),
+            }),
+            None,
+            Arc::new(ResultPersister::new()),
+            None,
+            tmp.path().to_path_buf(),
+            "pi".to_string(),
+            "m".to_string(),
+            "python".to_string(),
+            "inst-1".to_string(),
+            guard,
+        )
+        .await;
+
+        assert_eq!(session_status(&sm, &session_id), RunStatus::FAILED);
+        let session = sm.get_session(&session_id).expect("session");
+        assert!(session
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("eval exploded")));
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::FAILED)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// Phase B error WITH cancellation: CANCELLED, not FAILED — the eval was
+    /// killed by the user's token, that is not a failure.
+    #[tokio::test]
+    async fn grading_task_error_with_cancellation_is_cancelled() {
+        let (sm, queue, item_id, session_id, counter) = grading_fixture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let token = sm
+            .get_cancellation_token(&session_id)
+            .expect("token registered");
+        token.cancel();
+        counter.fetch_add(1, Ordering::Relaxed);
+        let guard = guard_for(&sm, &queue, &item_id, &session_id, &counter);
+
+        run_grading_task(
+            Arc::new(FakeHandle {
+                outcome: FakeOutcome::Err("eval killed"),
+                delay: Duration::from_millis(1),
+            }),
+            Some(token),
+            Arc::new(ResultPersister::new()),
+            None,
+            tmp.path().to_path_buf(),
+            "pi".to_string(),
+            "m".to_string(),
+            "python".to_string(),
+            "inst-1".to_string(),
+            guard,
+        )
+        .await;
+
+        assert_eq!(session_status(&sm, &session_id), RunStatus::CANCELLED);
+        assert_eq!(
+            item_status(&queue, &item_id),
+            Some(crate::models::queue_item::QueueItemStatus::CANCELLED)
+        );
     }
 }

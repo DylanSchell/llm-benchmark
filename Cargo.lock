@@ -376,6 +376,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "tar",
+ "tempfile",
  "tera",
  "tokio",
  "tower",

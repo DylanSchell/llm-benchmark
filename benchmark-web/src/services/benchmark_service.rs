@@ -141,6 +141,11 @@ impl BenchmarkService {
         self.queue_processor.get_queue_items()
     }
 
+    /// Number of detached grading tasks currently in flight.
+    pub fn grading_active_count(&self) -> usize {
+        self.queue_processor.grading_active_count()
+    }
+
     /// Clear pending items from queue.
     pub fn clear_pending_queue(&self) {
         self.queue_processor.clear_pending_queue();

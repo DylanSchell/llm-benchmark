@@ -140,6 +140,7 @@ fn test_dashboard_renders_grading_session_and_item() {
     ctx.insert("completed_width", &"0.0");
     ctx.insert("failed_width", &"0.0");
     ctx.insert("cancelled_width", &"0.0");
+    ctx.insert("grading_active", &2usize);
     ctx.insert("quick_bench", &false);
 
     let rendered = engine.tera.render("dashboard.tera", &ctx);
@@ -167,6 +168,21 @@ fn test_dashboard_renders_grading_session_and_item() {
         html.contains("item.status === 'GRADING'")
             && html.contains("badgeClass = 'status-grading'"),
         "JS badge logic missing the GRADING branch"
+    );
+    // GRADING items are cancellable: the danger Cancel button renders for
+    // them on the server path (T7 made cancel_session accept GRADING).
+    let grading_row_start = html
+        .find("item-grading")
+        .expect("grading queue row present");
+    let row = &html[grading_row_start..grading_row_start.saturating_add(2000)];
+    assert!(
+        row.contains("cancelQueueItem"),
+        "GRADING queue row missing its Cancel button"
+    );
+    // The in-flight grading counter renders in the queue header.
+    assert!(
+        html.contains("grading: 2"),
+        "grading counter badge missing from the queue header"
     );
 }
 

@@ -41,3 +41,4 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 tower = { workspace = true }
 dotenv = "0.15"
+tempfile = { workspace = true }
