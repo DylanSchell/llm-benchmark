@@ -110,6 +110,91 @@ fn default_attempts() -> u64 {
     1
 }
 
+// =============================================================================
+// Cache identity and MMLU recency helpers
+// =============================================================================
+
+/// The internal in-memory cache key for one result.
+///
+/// Non-MMLU categories keep the exact legacy key `{directory}/{language}/{exercise}`
+/// (`directory` is the `{agent}-{model}` run directory), so their caching, merge
+/// and lookup behaviour is byte-for-byte unchanged. MMLU appends the category
+/// (`{directory}/{language}/{exercise}/mmlu`) so an MMLU record can never collide
+/// with a non-MMLU record that happens to share directory/language/exercise, while
+/// MMLU records that *do* share those fields still collapse onto one key — and
+/// that merge is resolved newest-result-wins (see [`mmlu_is_newer`]), never by the
+/// rayon/traversal order.
+///
+/// The key is purely internal: public result URLs and the wire format are built
+/// from the individual fields and are deliberately not affected.
+fn cache_key_for(directory: &str, language: &str, exercise: &str, category: &str) -> String {
+    if benchmark_types::Category::parse(category) == benchmark_types::Category::Mmlu {
+        format!(
+            "{directory}/{language}/{exercise}/{}",
+            benchmark_types::Category::Mmlu
+        )
+    } else {
+        format!("{directory}/{language}/{exercise}")
+    }
+}
+
+/// Parse an RFC3339 end timestamp into Unix epoch **nanoseconds** (full precision).
+///
+/// `None` when the timestamp is absent or unparseable. Nanosecond — not second or
+/// microsecond — precision is what lets two reruns of the same MMLU question that
+/// finish inside the same second (or even the same millisecond) still be ordered by
+/// [`recency_beats`].
+fn parse_epoch_ns(timestamp: Option<&str>) -> Option<i64> {
+    timestamp.and_then(|ts| {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .ok()
+            .and_then(|dt| dt.timestamp_nanos_opt())
+    })
+}
+
+/// The "newest result wins" recency order, shared by the MMLU cache merge and the
+/// MMLU ranking so the rule has a single definition. Each side is
+/// `(end-timestamp epoch nanos, attempts, path)`; the candidate beats the current
+/// when:
+///
+/// 1. both carry a timestamp and they differ -> the larger (newer) wins;
+/// 2. otherwise the larger persisted `attempts` counter wins (a higher counter is
+///    the later save);
+/// 3. otherwise the lexicographically larger `path` wins, so a full tie is
+///    deterministic and independent of HashMap/rayon iteration order.
+///
+/// Correctness and duration never decide. A `None` timestamp is deliberately *not*
+/// treated as "older": it falls through to the attempts tie-break.
+fn recency_beats(candidate: (Option<i64>, u64, &str), current: (Option<i64>, u64, &str)) -> bool {
+    if let (Some(a), Some(b)) = (candidate.0, current.0) {
+        if a != b {
+            return a > b;
+        }
+    }
+    if candidate.1 != current.1 {
+        return candidate.1 > current.1;
+    }
+    candidate.2 > current.2
+}
+
+/// Whether `candidate` is the newer of two duplicate MMLU results that share one
+/// cache key. Thin [`CachedResult`] wrapper over [`recency_beats`], used by both
+/// cache insert paths so a merged duplicate always resolves to the newest run.
+fn mmlu_is_newer(candidate: &CachedResult, current: &CachedResult) -> bool {
+    recency_beats(
+        (
+            parse_epoch_ns(candidate.timestamp.as_deref()),
+            candidate.attempts,
+            candidate.path.as_str(),
+        ),
+        (
+            parse_epoch_ns(current.timestamp.as_deref()),
+            current.attempts,
+            current.path.as_str(),
+        ),
+    )
+}
+
 /// Read the grading verdict (the agent's final `output`) for one result file.
 ///
 /// `output` is an **attachment**, not core result data: the startup migration
@@ -678,5 +763,59 @@ mod tests {
         drop(cached);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shared "newest result wins" recency order is a total order at
+    /// nanosecond precision (timestamp -> attempts -> path), used by both the MMLU
+    /// cache merge and the MMLU ranking so the two cannot drift apart.
+    #[test]
+    fn recency_beats_is_a_total_order_at_nanosecond_precision() {
+        // Nanosecond timestamps: a 1 ns difference decides even with equal attempts
+        // and path (microsecond truncation would have tied these).
+        let a = (Some(1_700_000_000_123_456_700), 1u64, "same/path");
+        let b = (Some(1_700_000_000_123_456_701), 1u64, "same/path");
+        assert!(super::recency_beats(b, a));
+        assert!(!super::recency_beats(a, b));
+
+        // Equal timestamps: attempts decide (higher = saved later).
+        let low = (Some(5), 1u64, "p");
+        let high = (Some(5), 9u64, "p");
+        assert!(super::recency_beats(high, low));
+        assert!(!super::recency_beats(low, high));
+
+        // Equal timestamp and attempts: path decides, deterministically.
+        let pa = (Some(5), 1u64, "aaa");
+        let pb = (Some(5), 1u64, "bbb");
+        assert!(super::recency_beats(pb, pa));
+        assert!(!super::recency_beats(pa, pb));
+
+        // A missing timestamp is not "older": it falls through to attempts.
+        let no_ts_high = (None, 3u64, "p");
+        let with_ts_low = (Some(99), 1u64, "p");
+        assert!(super::recency_beats(no_ts_high, with_ts_low));
+        assert!(!super::recency_beats(with_ts_low, no_ts_high));
+    }
+
+    /// `parse_epoch_ns` keeps full nanosecond precision from an RFC3339 string and
+    /// returns `None` for missing/unparseable input. Sub-microsecond digits must
+    /// survive - that is the whole point of nanosecond over microsecond.
+    #[test]
+    fn parse_epoch_ns_keeps_nanosecond_precision() {
+        let whole = super::parse_epoch_ns(Some("2026-01-01T00:00:00+00:00")).expect("parses");
+        let frac =
+            super::parse_epoch_ns(Some("2026-01-01T00:00:00.123456789+00:00")).expect("parses");
+        assert_eq!(
+            frac - whole,
+            123_456_789,
+            "fractional seconds kept as nanos"
+        );
+
+        // Sub-microsecond digits distinguish two stamps microseconds would tie.
+        let micro =
+            super::parse_epoch_ns(Some("2026-01-01T00:00:00.123456000+00:00")).expect("parses");
+        assert_eq!(frac - micro, 789, "sub-microsecond digits survive");
+
+        assert_eq!(super::parse_epoch_ns(None), None);
+        assert_eq!(super::parse_epoch_ns(Some("not a timestamp")), None);
     }
 }

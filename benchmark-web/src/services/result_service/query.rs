@@ -298,13 +298,20 @@ impl ResultService {
 
         // Extract duration from cached results and calculate tokens/sec
         for result in &mut results {
-            // Look up the cached result to get duration
-            // Cache key format: {directory}/{language}/{exercise}
-            // where directory = {agent}-{model} (internal implementation detail, NOT exposed in URLs).
-            // For category-namespaced results (e.g. {agent}-{model}/aoc2015/) the run
-            // directory must be derived, not the immediate parent (which is the category).
+            // Look up the cached result to get duration.
+            // Cache key: legacy `{directory}/{language}/{exercise}` for non-MMLU,
+            // category-qualified `{directory}/{language}/{exercise}/mmlu` for MMLU
+            // (see `cache_key_for`). `directory` = {agent}-{model} (internal
+            // implementation detail, NOT exposed in URLs). For category-namespaced
+            // results (e.g. {agent}-{model}/aoc2015/) the run directory must be
+            // derived, not the immediate parent (which is the category).
             let directory = Self::derive_run_directory(std::path::Path::new(&result.path));
-            let cache_key = format!("{}/{}/{}", directory, result.language, result.exercise);
+            let cache_key = super::cache_key_for(
+                &directory,
+                &result.language,
+                &result.exercise,
+                &result.category,
+            );
             if let Some(cached) = recover_poisoned(self.cached_results.read()).get(&cache_key) {
                 if let Some(single_result) = cached.results.first() {
                     if let Some(dur_str) = single_result.get("duration") {
@@ -357,7 +364,7 @@ impl ResultService {
                         && c.language == language
                         && c.exercise == exercise
                 })
-                .map(|c| format!("{}/{}/{}", c.directory, c.language, c.exercise))
+                .map(|c| super::cache_key_for(&c.directory, &c.language, &c.exercise, &c.category))
         };
         match key {
             Some(key) => self.get_trace_content(&key),
@@ -743,5 +750,44 @@ mod tests {
             Category::Polyglot,
             dir
         ));
+    }
+
+    /// The duration lookup must find an MMLU result under its category-qualified
+    /// cache key - the same key `load_all_results` inserted it under - so the
+    /// list/detail projection still shows its duration after category-aware
+    /// identity landed.
+    #[test]
+    fn mmlu_result_duration_is_found_under_the_category_qualified_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let run_dir = dir.join(result_directory("direct", "m")).join("mmlu");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("result_direct_college_biology_college_biology-0001.json"),
+            r#"{"category": "mmlu", "exerciseName": "college_biology-0001",
+                "language": "college_biology", "success": true, "model": "m",
+                "duration": 2.5, "endTime": "2026-01-01T00:00:02.500000000+00:00"}"#,
+        )
+        .unwrap();
+
+        let service = ResultService::empty(dir.to_path_buf());
+        service.load_all_results();
+
+        let results = service.list_individual_results(
+            None,
+            None,
+            None,
+            Some("college_biology-0001"),
+            false,
+            None,
+        );
+        assert_eq!(results.len(), 1, "the MMLU result must be listed");
+        let r = &results[0];
+        assert_eq!(r.category, "mmlu");
+        assert!(
+            r.duration.is_some(),
+            "the duration lookup must find the MMLU result under its category-qualified key"
+        );
+        assert_eq!(r.sort_duration, Some(2.5));
     }
 }

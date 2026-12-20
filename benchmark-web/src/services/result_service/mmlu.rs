@@ -102,9 +102,9 @@ pub struct MmluRanking {
 struct QuestionRun {
     subject: String,
     success: bool,
-    /// End timestamp as epoch **microseconds** (full precision); `None` when
-    /// the result records no end time.
-    epoch_us: Option<i64>,
+    /// End timestamp as epoch **nanoseconds** (full precision); `None` when the
+    /// result records no end time.
+    epoch_ns: Option<i64>,
     /// The persister's save counter (`attempts`): a higher counter means the
     /// run was saved later. The tie-break when timestamps are equal or unknown.
     attempts: u64,
@@ -138,15 +138,11 @@ impl ResultService {
                 if c.mmlu_graded == Some(false) {
                     continue;
                 }
-                let epoch_us = c.timestamp.as_deref().and_then(|ts| {
-                    chrono::DateTime::parse_from_rfc3339(ts)
-                        .ok()
-                        .map(|dt| dt.timestamp_micros())
-                });
+                let epoch_ns = super::parse_epoch_ns(c.timestamp.as_deref());
                 let run = QuestionRun {
                     subject: c.language.clone(),
                     success: c.successful > 0,
-                    epoch_us,
+                    epoch_ns,
                     attempts: c.attempts,
                     path: c.path.clone(),
                 };
@@ -258,21 +254,23 @@ impl ResultService {
 /// (model, question): the newest saved run wins, matching ResultPersister's
 /// MMLU overwrite rule — correctness and duration never decide.
 ///
-/// Recency order:
-/// 1. Full-precision end timestamp, when both runs have one and they differ.
+/// Recency order (delegated to the shared [`super::recency_beats`] so the cache
+/// merge and the ranking cannot drift apart):
+/// 1. Full-precision end timestamp in epoch **nanoseconds**, when both runs have
+///    one and they differ.
 /// 2. The persisted `attempts` counter (higher = saved later) — the tie-break
 ///    for equal or unknown timestamps.
 /// 3. Source path, so a full tie resolves deterministically instead of
 ///    depending on HashMap iteration order.
 fn beats(candidate: &QuestionRun, current: &QuestionRun) -> bool {
-    match (candidate.epoch_us, current.epoch_us) {
-        (Some(a), Some(b)) if a != b => return a > b,
-        _ => {}
-    }
-    if candidate.attempts != current.attempts {
-        return candidate.attempts > current.attempts;
-    }
-    candidate.path > current.path
+    super::recency_beats(
+        (
+            candidate.epoch_ns,
+            candidate.attempts,
+            candidate.path.as_str(),
+        ),
+        (current.epoch_ns, current.attempts, current.path.as_str()),
+    )
 }
 
 // =============================================================================
@@ -315,15 +313,15 @@ mod tests {
         assert!(hi_large < hi_small, "larger n must narrow the interval");
     }
 
-    /// Recency order: full-precision timestamp first, the attempts counter as
-    /// the tie-break, the source path as the deterministic last resort.
+    /// Recency order: full-precision (nanosecond) timestamp first, the attempts
+    /// counter as the tie-break, the source path as the deterministic last resort.
     /// Correctness and duration never decide.
     #[test]
     fn recency_order_timestamp_then_attempts_then_path() {
-        let run = |epoch_us: Option<i64>, success: bool, attempts: u64, path: &str| QuestionRun {
+        let run = |epoch_ns: Option<i64>, success: bool, attempts: u64, path: &str| QuestionRun {
             subject: "college_biology".to_string(),
             success,
-            epoch_us,
+            epoch_ns,
             attempts,
             path: path.to_string(),
         };
@@ -337,8 +335,9 @@ mod tests {
             &run(Some(1), true, 1, "b"),
             &run(Some(2), false, 1, "a")
         ));
-        // ... and sub-second precision is kept: 900 ms beats 100 ms of the
-        // same second (second-precision truncation used to call them equal).
+        // ... and sub-second precision is kept: a larger nanosecond stamp beats a
+        // smaller one of the same second (second- or microsecond truncation used to
+        // call close reruns equal).
         assert!(beats(
             &run(Some(900), false, 1, "a"),
             &run(Some(100), true, 1, "b")
