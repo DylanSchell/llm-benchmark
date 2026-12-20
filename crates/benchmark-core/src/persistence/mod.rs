@@ -34,6 +34,13 @@ impl ResultPersister {
     ///   - Never overwrite a successful result with a failed one
     ///   - Only overwrite a successful result if the new run is faster
     ///   - Attempts counter always increments on overwrite
+    ///
+    /// Exception — `Mmlu` category: correctness is the measurement, not a
+    /// retention policy, so the newest saved result always overwrites the
+    /// older one regardless of correctness or duration, and attempts always
+    /// increments. The ranking reads a question's current state from the
+    /// latest graded run; keeping the old "best ever" result would hide
+    /// regressions.
     pub fn save_result(
         &self,
         result: &AgentResult,
@@ -92,8 +99,13 @@ impl ResultPersister {
                         })
                         .unwrap_or(u64::MAX);
 
-                    // Never overwrite a successful result with a failed one
-                    if existing_success && !result.success {
+                    // MMLU: the newest graded run is the model's current
+                    // state — always overwrite, regardless of correctness or
+                    // duration; attempts always increment.
+                    if result.category == benchmark_types::Category::Mmlu {
+                        attempts = existing_attempts + 1;
+                    } else if existing_success && !result.success {
+                        // Never overwrite a successful result with a failed one
                         info!("Skipping save for {}/{}: new run failed but existing result already succeeded",
                             agent_name, filename);
                         should_save = false;
@@ -633,6 +645,182 @@ mod tests {
         assert_eq!(value.get("success").and_then(|v| v.as_bool()), Some(true));
 
         assert!(persister.result_file_success("test", "claude", "sonnet", "rust", &temp_dir));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    // ------------------------------------------------------------------
+    // MMLU overwrite rule: newest always wins, attempts always increment
+    // ------------------------------------------------------------------
+
+    fn create_mmlu_result(exercise: &str, subject: &str, success: bool, duration_ms: u64) -> AgentResult {
+        AgentResult::builder()
+            .category(benchmark_types::Category::Mmlu)
+            .exercise_name(exercise.to_string())
+            .language(subject.to_string())
+            .success(success)
+            .exit_code(if success { 0 } else { 1 })
+            .output("verdict".to_string())
+            .duration_ms(duration_ms)
+            .mmlu_graded(Some(true))
+            .start_time(chrono::Utc::now().to_rfc3339())
+            .end_time(chrono::Utc::now().to_rfc3339())
+            .build()
+    }
+
+    /// MMLU: a failed (graded wrong) run overwrites a previous correct one —
+    /// the newest answer is the model's current state.
+    #[test]
+    fn mmlu_failed_overwrites_previous_success() {
+        let persister = ResultPersister::new();
+        let temp_dir = create_temp_dir();
+
+        let path = persister
+            .save_result(
+                &create_mmlu_result("college_biology-0001", "college_biology", true, 1_000),
+                "direct",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+        persister
+            .save_result(
+                &create_mmlu_result("college_biology-0001", "college_biology", false, 2_000),
+                "direct",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value.get("success").and_then(|v| v.as_bool()),
+            Some(false),
+            "newest MMLU run must win regardless of correctness"
+        );
+        assert_eq!(value.get("attempts").and_then(|v| v.as_u64()), Some(2));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// MMLU: a slower run overwrites a faster one — duration is not a
+    /// retention criterion for MMLU (unlike the Polyglot faster-wins rule).
+    #[test]
+    fn mmlu_slower_overwrites_faster() {
+        let persister = ResultPersister::new();
+        let temp_dir = create_temp_dir();
+
+        let path = persister
+            .save_result(
+                &create_mmlu_result("astronomy-0001", "astronomy", true, 1_000),
+                "direct",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+        persister
+            .save_result(
+                &create_mmlu_result("astronomy-0001", "astronomy", true, 9_000),
+                "direct",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value.get("attempts").and_then(|v| v.as_u64()), Some(2));
+        // The content is the newer run: duration serializes as seconds.
+        assert_eq!(value.get("duration").and_then(|v| v.as_f64()), Some(9.0));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// MMLU: attempts increments on every overwrite, success or not.
+    #[test]
+    fn mmlu_attempts_increment_on_every_overwrite() {
+        let persister = ResultPersister::new();
+        let temp_dir = create_temp_dir();
+
+        for success in [true, false, true, false] {
+            persister
+                .save_result(
+                    &create_mmlu_result("college_biology-0002", "college_biology", success, 1_000),
+                    "direct",
+                    "m",
+                    &temp_dir,
+                )
+                .unwrap();
+        }
+
+        let subdir = temp_dir.join(result_directory("direct", "m")).join("mmlu");
+        let path = subdir.join("result_direct_college_biology_college_biology-0002.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value.get("attempts").and_then(|v| v.as_u64()), Some(4));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Regression guard for the other categories: the Polyglot rules are
+    /// untouched — a failure never overwrites a success, and a success only
+    /// overwrites a faster one — while the MMLU rule diverges in the same
+    /// fixture shape.
+    #[test]
+    fn non_mmlu_categories_keep_the_best_result_rule() {
+        let persister = ResultPersister::new();
+        let temp_dir = create_temp_dir();
+
+        // Polyglot: success stands against a later failure and a later slower success.
+        let path = persister
+            .save_result(&create_test_result("two-fer", "rust", true), "pi", "m", &temp_dir)
+            .unwrap();
+        persister
+            .save_result(&create_test_result("two-fer", "rust", false), "pi", "m", &temp_dir)
+            .unwrap();
+        let mut slower = create_test_result("two-fer", "rust", true);
+        slower.duration_ms = 99_000;
+        persister.save_result(&slower, "pi", "m", &temp_dir).unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            value.get("success").and_then(|v| v.as_bool()),
+            Some(true),
+            "polyglot: a failure must not overwrite a success"
+        );
+        assert_eq!(
+            value.get("duration").and_then(|v| v.as_f64()),
+            Some(10.0),
+            "polyglot: a slower success must not overwrite a faster one"
+        );
+        assert_eq!(value.get("attempts").and_then(|v| v.as_u64()), Some(3));
+
+        // The same sequence in the MMLU namespace overwrites instead.
+        let mmlu_path = persister
+            .save_result(
+                &create_mmlu_result("two-fer", "rust", true, 10_000),
+                "pi",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+        persister
+            .save_result(
+                &create_mmlu_result("two-fer", "rust", false, 99_000),
+                "pi",
+                "m",
+                &temp_dir,
+            )
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mmlu_path).unwrap()).unwrap();
+        assert_eq!(
+            value.get("success").and_then(|v| v.as_bool()),
+            Some(false),
+            "mmlu: the newest run overwrites regardless"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
