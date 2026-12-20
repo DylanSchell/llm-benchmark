@@ -10,8 +10,9 @@
 //! - It reads the endpoint, API key and request timeout from [`Config`]
 //!   (`inference_endpoint`, `api_key`, `mmlu.request_timeout_secs`).
 //! - Requests are cancellation-token-aware: the token is checked before every
-//!   attempt and raced against the in-flight send, so a cancelled session
-//!   aborts the HTTP request instead of waiting out the timeout.
+//!   attempt and raced against the in-flight send and the response body read,
+//!   so a cancelled session aborts the HTTP request — including a 200 whose
+//!   body is delayed — instead of waiting out the timeout.
 //! - Transient failures (HTTP 429, HTTP 5xx, connection errors) are retried a
 //!   bounded number of times with a short backoff; every other failure is
 //!   final.
@@ -120,10 +121,11 @@ impl MmluClient {
 
     /// Send `prompt` to `model` and return the assistant's reply text.
     ///
-    /// `cancellation`, when given, aborts the request (or the retry backoff)
-    /// the moment its token fires. Transient failures (429, 5xx, connection
-    /// errors) are retried up to [`MAX_ATTEMPTS`] times; a timed-out or
-    /// non-retryable failure is returned as-is.
+    /// `cancellation`, when given, aborts the request, its response body
+    /// read (or the retry backoff) the moment its token fires. Transient
+    /// failures (429, 5xx, connection errors) are retried up to
+    /// [`MAX_ATTEMPTS`] times; a timed-out or non-retryable failure is
+    /// returned as-is.
     pub async fn chat(
         &self,
         model: &str,
@@ -162,7 +164,7 @@ impl MmluClient {
                 SendOutcome::Response(response) => {
                     let status = response.status().as_u16();
                     if status == 200 {
-                        return parse_chat_completion(response).await;
+                        return parse_chat_completion(response, cancellation).await;
                     }
                     let transient = status == 429 || (500..=599).contains(&status);
                     if transient && attempt < MAX_ATTEMPTS {
@@ -281,11 +283,29 @@ fn classify_send_error(e: &reqwest::Error) -> String {
 ///
 /// The raw body is parsed but never logged: only the extracted string (which
 /// the caller grades) or a content-free protocol error leaves this function.
-async fn parse_chat_completion(response: reqwest::Response) -> Result<String, MmluClientError> {
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| MmluClientError::Transport(classify_send_error(&e.without_url())))?;
+///
+/// The body read is raced against a cancellation watcher — the same race
+/// [`send_with_cancellation`] runs for the request itself. The send race
+/// only covers the time to the response head: a 200 whose body is delayed
+/// would otherwise be awaited to completion even after the token fired. With
+/// a token, the body read is dropped (the connection aborted) the moment the
+/// token fires and [`MmluClientError::Cancelled`] is returned; with none,
+/// this is a plain read. A body-read failure classifies as a transport
+/// failure exactly as before — cancellation only changes what happens to a
+/// read that would have succeeded.
+async fn parse_chat_completion(
+    response: reqwest::Response,
+    cancellation: Option<&CancellationToken>,
+) -> Result<String, MmluClientError> {
+    let read = response.bytes();
+    let bytes = match cancellation {
+        None => read.await,
+        Some(token) => tokio::select! {
+            read = read => read,
+            _ = poll_cancellation(token) => return Err(MmluClientError::Cancelled),
+        },
+    }
+    .map_err(|e| MmluClientError::Transport(classify_send_error(&e.without_url())))?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         // serde_json's errors are structural ("expected value at line 1
         // column 5"), never body content.
@@ -312,13 +332,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    /// One scripted endpoint reply: status, body, and an optional delay
-    /// before answering (for timeout/cancellation tests).
+    /// One scripted endpoint reply: status, body, an optional delay before
+    /// answering (for timeout/cancellation tests), and an optional delay
+    /// between the response head and the body (delayed-body cancellation
+    /// tests).
     #[derive(Clone)]
     struct Scripted {
         status: u16,
         body: String,
         delay: Option<Duration>,
+        body_delay: Option<Duration>,
     }
 
     impl Scripted {
@@ -330,6 +353,7 @@ mod tests {
                 })
                 .to_string(),
                 delay: None,
+                body_delay: None,
             }
         }
         fn status(status: u16, body: &str) -> Self {
@@ -337,10 +361,17 @@ mod tests {
                 status,
                 body: body.to_string(),
                 delay: None,
+                body_delay: None,
             }
         }
         fn delayed(mut self, delay: Duration) -> Self {
             self.delay = Some(delay);
+            self
+        }
+        /// Answer immediately, but withhold the body for `delay` — the head
+        /// arrives, so the request itself is not what stalls.
+        fn with_body_delay(mut self, delay: Duration) -> Self {
+            self.body_delay = Some(delay);
             self
         }
     }
@@ -396,14 +427,20 @@ mod tests {
                         503 => "Service Unavailable",
                         _ => "Error",
                     };
-                    let reply = format!(
-                        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    let head = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         response.status,
                         reason,
                         response.body.len(),
-                        response.body
                     );
-                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                    // Delayed-body scripts answer the head first and hold the
+                    // body: the request completes, the body read stalls.
+                    if let Some(delay) = response.body_delay {
+                        std::thread::sleep(delay);
+                    }
+                    let _ = stream.write_all(response.body.as_bytes());
                     let _ = stream.flush();
                     let _ = stream.shutdown(Shutdown::Both);
                 });
@@ -615,6 +652,32 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "cancellation must abort, not await out the 2s request"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_body_read_returns_cancelled_promptly() {
+        // The endpoint answers 200 with the head immediately but withholds
+        // the body for 2s. The token fires at ~150ms: the body read must be
+        // dropped — not awaited out — and the call must end Cancelled well
+        // before the body would have arrived.
+        let (endpoint, _, _) = spawn_mock(vec![
+            Scripted::ok("B").with_body_delay(Duration::from_secs(2))
+        ]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(30));
+        let token = token();
+        let tok = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tok.cancel();
+        });
+        let started = tokio::time::Instant::now();
+        let err = client.chat("m", "p", Some(&token)).await.unwrap_err();
+        assert_eq!(err, MmluClientError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a cancelled body read must abort, not await out the 2s delay (took {:?})",
+            started.elapsed()
         );
     }
 
