@@ -374,3 +374,87 @@ fn test_results_template_renders_with_category_context() {
         rendered.err()
     );
 }
+
+#[test]
+fn test_mmlu_template_compiles() {
+    let engine = engine();
+    let result = engine.tera.get_template("mmlu.tera");
+    assert!(
+        result.is_ok(),
+        "MMLU template failed to load: {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn test_mmlu_renders_with_minimal_context() {
+    use serde_json::json;
+    let engine = engine();
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"MMLU Accuracy Ranking");
+    ctx.insert("models", &json!([]));
+    ctx.insert("min_questions", &100usize);
+    ctx.insert("ranked_count", &0usize);
+    ctx.insert("insufficient_count", &0usize);
+    let rendered = engine.tera.render("mmlu.tera", &ctx);
+    assert!(
+        rendered.is_ok(),
+        "MMLU template failed to render: {:?}",
+        rendered.err()
+    );
+    assert!(
+        rendered.unwrap().contains("No MMLU results yet"),
+        "the empty state must be visible"
+    );
+}
+
+#[test]
+fn test_mmlu_renders_ranked_and_insufficient_models() {
+    use serde_json::json;
+    let engine = engine();
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"MMLU Accuracy Ranking");
+    ctx.insert(
+        "models",
+        &json!([
+            {
+                "model": "good", "questions": 120, "correct": 96, "accuracy": 0.8,
+                "ci_lower": 0.7249, "ci_upper": 0.8521, "eligible": true, "rank": 1,
+                "subjects": [
+                    {"subject": "astronomy", "questions": 60, "correct": 50, "accuracy": 0.8333},
+                    {"subject": "college_biology", "questions": 60, "correct": 46, "accuracy": 0.7667}
+                ]
+            },
+            {
+                // Below the floor: numbers shown, no rank, insufficient badge.
+                "model": "tiny", "questions": 50, "correct": 50, "accuracy": 1.0,
+                "ci_lower": 0.9286, "ci_upper": 1.0, "eligible": false, "rank": null,
+                "subjects": [
+                    {"subject": "astronomy", "questions": 50, "correct": 50, "accuracy": 1.0}
+                ]
+            }
+        ]),
+    );
+    ctx.insert("min_questions", &100usize);
+    ctx.insert("ranked_count", &1usize);
+    ctx.insert("insufficient_count", &1usize);
+    let rendered = engine.tera.render("mmlu.tera", &ctx);
+    assert!(
+        rendered.is_ok(),
+        "MMLU template failed to render: {:?}",
+        rendered.err()
+    );
+    let html = rendered.unwrap();
+    assert_eq!(
+        html.matches(r#"class="insufficient-badge""#).count(),
+        1,
+        "only the below-floor model is badged"
+    );
+    assert!(html.contains("insufficient data"));
+    assert!(html.contains("80%"), "accuracy must be shown");
+    assert!(html.contains("72.5%"), "CI lower bound must be shown");
+    // Both subject rows of the ranked model render in its breakdown.
+    assert!(html.contains("college_biology") && html.contains("astronomy"));
+    // The nav integration must be present in the layout the page extends.
+    assert!(html.contains(r#"href="/mmlu""#));
+}

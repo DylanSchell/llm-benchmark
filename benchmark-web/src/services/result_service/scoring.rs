@@ -88,13 +88,14 @@ fn scoring_time(result: &IndividualResult) -> Option<f64> {
         .or_else(|| result.sort_duration.filter(|d| *d > 0.0))
 }
 
-/// Which results a scoring view includes. `None` is the Exercism family — AoC days
-/// and SWE-bench instances never pollute it; `Some("aoc2015")` and `Some("sweb")`
-/// score only their own category. SWE-bench instances explicitly marked not graded
-/// (the known-broken pyvista oracle) are excluded from scoring as well.
+/// Which results a scoring view includes. `None` is the Exercism family — AoC days,
+/// SWE-bench instances and MMLU questions never pollute it; `Some("aoc2015")` and
+/// `Some("sweb")` score only their own category. SWE-bench instances explicitly
+/// marked not graded (the known-broken pyvista oracle) are excluded from scoring
+/// as well. MMLU has no scoring category at all: its ranking lives on `/mmlu`.
 fn in_scored_category(result: &IndividualResult, category: Option<&str>) -> bool {
     match category {
-        None | Some("") => !result.is_aoc2015() && !result.is_sweb(),
+        None | Some("") => !result.is_aoc2015() && !result.is_sweb() && !result.is_mmlu(),
         Some("aoc2015") => result.is_aoc2015(),
         Some("sweb") => {
             result.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&result.exercise)
@@ -566,6 +567,22 @@ mod tests {
         }
     }
 
+    /// An MMLU question, in its own category and directory, under the `direct`
+    /// agent like every MMLU run.
+    fn mmlu_run(model: &str, question: &str, subject: &str, duration_ms: u64) -> FixtureRun {
+        FixtureRun {
+            agent: "direct",
+            result: AgentResult::builder()
+                .category(Category::Mmlu)
+                .exercise_name(question.to_string())
+                .language(subject.to_string())
+                .success(true)
+                .duration_ms(duration_ms)
+                .model(model.to_string())
+                .build(),
+        }
+    }
+
     /// A reference-agent baseline: it copies the reference solution and calls no
     /// model, so it is correct by construction and takes no output tokens.
     fn reference_run(language: &str, exercise: &str, duration_ms: u64) -> FixtureRun {
@@ -889,6 +906,41 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
         assert!(!scores[0].perfect);
+    }
+
+    /// MMLU questions are correctness-only items with their own ranking page:
+    /// they neither become scoring rows nor count towards an Exercism
+    /// denominator, and `category=mmlu` selects no scoring view at all.
+    #[test]
+    fn mmlu_questions_are_not_scored() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            mmlu_run("swift", "college_biology-0001", "college_biology", 500),
+            mmlu_run("swift", "astronomy-0002", "astronomy", 500),
+        ];
+        let expected = expected(&["one", "two"]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, None);
+        let scores = service.get_model_scores(None, None, false, None, &expected);
+        // Even an explicit `mmlu` category selects nothing: there is no MMLU
+        // scoring view, and unknown categories score no results.
+        let mmlu_rows = service.calculate_scores(None, None, None, None, false, Some("mmlu"));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            rows.iter().all(|r| r.exercise == "one"),
+            "MMLU rows must not be scored: {:?}",
+            rows.iter().map(|r| &r.exercise).collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len(), 1);
+        // Two MMLU passes must not carry a 1-of-2 Exercism model to 100%.
+        assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
+        assert!(!scores[0].perfect);
+        assert!(
+            mmlu_rows.is_empty(),
+            "the mmlu category has no scoring view"
+        );
     }
 
     /// The Sweb category scores only SWE-bench results against the SWE-bench

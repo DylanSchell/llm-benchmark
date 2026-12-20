@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 use tracing::info;
 
 mod load;
+pub mod mmlu;
 mod query;
 mod scoring;
 mod statistics;
@@ -229,6 +230,18 @@ impl IndividualResult {
     /// an Exercism denominator cannot inflate correctness.
     pub fn is_sweb(&self) -> bool {
         benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Sweb
+    }
+
+    /// Whether this result belongs to the MMLU family.
+    ///
+    /// MMLU questions are multiple-choice items measured by correctness only,
+    /// not speed or token efficiency, and they are listed on their own ranking
+    /// page (`/mmlu`). Views that compare or score models across the Exercism
+    /// set drop them — an MMLU correct answer counted against an Exercism
+    /// denominator would inflate correctness, and its lack of speed/token
+    /// signal would pollute those axes.
+    pub fn is_mmlu(&self) -> bool {
+        benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Mmlu
     }
 
     /// Whether this result came from the reference agent: the baseline that
@@ -524,6 +537,13 @@ mod tests {
             .join("aoc2015")
             .join("result_pi_aoc2015_day07.json");
         assert_eq!(ResultService::derive_run_directory(&nested), "pi-sonnet");
+        // MMLU results are namespaced the same way; without excluding `mmlu`
+        // every run's questions would collide on the `mmlu/...` cache key.
+        let mmlu = base
+            .join("direct-gpt-5")
+            .join("mmlu")
+            .join("result_direct_astronomy_test.json");
+        assert_eq!(ResultService::derive_run_directory(&mmlu), "direct-gpt-5");
     }
 
     #[tokio::test]

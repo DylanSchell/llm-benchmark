@@ -72,6 +72,7 @@
                 <a href="/results">Results</a>
                 <a href="/compare">Compare</a>
                 <a href="/scoring">Scoring</a>
+                <a href="/mmlu">MMLU Ranking</a>
             </nav>
         </div>
     </header>
