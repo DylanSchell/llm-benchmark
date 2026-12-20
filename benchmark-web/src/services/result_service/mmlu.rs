@@ -122,6 +122,12 @@ impl ResultService {
                 if c.exercise.is_empty() {
                     continue;
                 }
+                // A result explicitly marked ungraded carries no verdict —
+                // there is nothing to rank. Results predating the field
+                // (`None`) are not retroactively ungraded.
+                if c.mmlu_graded == Some(false) {
+                    continue;
+                }
                 let epoch = c.timestamp.as_deref().and_then(|ts| {
                     chrono::DateTime::parse_from_rfc3339(ts)
                         .ok()
@@ -513,6 +519,29 @@ mod tests {
         assert_eq!(bio.questions, 4);
         assert_eq!(bio.correct, 3);
         assert!((bio.accuracy - 0.75).abs() < 1e-9);
+    }
+
+    /// A result explicitly marked ungraded (`mmlu_graded == Some(false)`) is
+    /// excluded from the ranking even when it says `success`, while graded
+    /// results and legacy results (field absent → `None`) are included.
+    #[test]
+    fn ungraded_results_are_excluded_from_the_ranking() {
+        let mut graded = mmlu_run("m", "college_biology", "college_biology-0001", true, None);
+        graded.mmlu_graded = Some(true);
+        let mut ungraded = mmlu_run("m", "college_biology", "college_biology-0002", true, None);
+        ungraded.mmlu_graded = Some(false);
+        // Legacy: no verdict field at all — not retroactively ungraded.
+        let legacy = mmlu_run("m", "college_biology", "college_biology-0003", true, None);
+        assert_eq!(legacy.mmlu_graded, None);
+
+        let (service, _dir) = fixture(&[graded, ungraded, legacy]);
+        let ranking = service.mmlu_ranking();
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(
+            ranking.models[0].questions, 2,
+            "the ungraded result is excluded; graded and legacy both count"
+        );
+        assert_eq!(ranking.models[0].correct, 2);
     }
 
     /// Non-MMLU results never enter the ranking, whatever their success.

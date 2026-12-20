@@ -92,6 +92,11 @@ pub struct CachedResult {
     /// runs and on result files predating the field.
     #[serde(default)]
     pub grading_duration_ms: Option<u64>,
+    /// Whether an MMLU result carries a grading verdict (`AgentResult.mmlu_graded`):
+    /// `Some(true)` graded, `Some(false)` explicitly ungraded, `None` on results
+    /// predating the field. The MMLU ranking excludes `Some(false)` only.
+    #[serde(default)]
+    pub mmlu_graded: Option<bool>,
 }
 
 /// Read the grading verdict (the agent's final `output`) for one result file.
