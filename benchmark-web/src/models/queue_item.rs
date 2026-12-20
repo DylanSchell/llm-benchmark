@@ -73,6 +73,15 @@ pub struct BenchmarkQueueItem {
     /// AoC seed user (drives input generation). Only used for `Aoc2015` runs.
     #[serde(default)]
     pub aoc_user: Option<String>,
+    /// MMLU sampling seed: the seed of the stratified draw that produced this
+    /// question, recorded on the item so the run is reproducible from the
+    /// queue (and the saved result) alone. Only used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_seed: Option<u64>,
+    /// Number of few-shot exemplars the MMLU prompt carries (0 or 5). Only
+    /// used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_shots: Option<u8>,
     pub retry: bool,
     pub status: QueueItemStatus,
     pub session_id: Option<String>,
@@ -121,6 +130,8 @@ impl BenchmarkQueueItem {
             exercise,
             category,
             aoc_user: None,
+            mmlu_seed: None,
+            mmlu_shots: None,
             retry,
             status: QueueItemStatus::PENDING,
             session_id: None,
@@ -162,6 +173,18 @@ impl BenchmarkQueueItem {
     /// Set the AoC seed user on this item.
     pub fn with_aoc_user(mut self, user: impl Into<String>) -> Self {
         self.aoc_user = Some(user.into());
+        self
+    }
+
+    /// Set the MMLU sampling seed on this item (builder-style).
+    pub fn with_mmlu_seed(mut self, seed: Option<u64>) -> Self {
+        self.mmlu_seed = seed;
+        self
+    }
+
+    /// Set the MMLU few-shot count on this item (builder-style).
+    pub fn with_mmlu_shots(mut self, shots: Option<u8>) -> Self {
+        self.mmlu_shots = shots;
         self
     }
 }
@@ -246,5 +269,50 @@ mod tests {
             item.cancel();
             assert_eq!(item.status, status);
         }
+    }
+
+    /// The MMLU params default to `None` and deserialize from files/JSON that
+    /// predate them, and the builders set them when present.
+    #[test]
+    fn mmlu_params_default_and_round_trip() {
+        // Absent keys (pre-MMLU queue JSON): both default to None.
+        let plain = BenchmarkQueueItem::new(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "college_biology-0001".to_string(),
+            false,
+        );
+        assert_eq!(plain.mmlu_seed, None);
+        assert_eq!(plain.mmlu_shots, None);
+
+        // Builders record the run's seed and shots.
+        let with_mmlu = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "college_biology-0001".to_string(),
+            false,
+            benchmark_types::Category::Mmlu,
+        )
+        .with_mmlu_seed(Some(42))
+        .with_mmlu_shots(Some(5));
+        assert_eq!(with_mmlu.mmlu_seed, Some(42));
+        assert_eq!(with_mmlu.mmlu_shots, Some(5));
+
+        let json = serde_json::to_string(&with_mmlu).unwrap();
+        assert!(json.contains("\"mmlu_seed\":42"));
+        assert!(json.contains("\"mmlu_shots\":5"));
+        let back: BenchmarkQueueItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mmlu_seed, Some(42));
+        assert_eq!(back.mmlu_shots, Some(5));
+
+        // Explicit nulls deserialize to None as well.
+        let json = r#"{"id":"x","agent_name":"direct","model":"m","thinking_level":null,"language":"l","exercise":"e","category":"mmlu","retry":false,"status":"PENDING","session_id":null,"scheduled_at":null,"started_at":null,"finished_at":null,"mmlu_seed":null,"mmlu_shots":null}"#;
+        let back: BenchmarkQueueItem = serde_json::from_str(json).unwrap();
+        assert_eq!(back.mmlu_seed, None);
+        assert_eq!(back.mmlu_shots, None);
     }
 }
