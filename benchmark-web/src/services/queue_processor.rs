@@ -9,6 +9,7 @@ use crate::services::result_service::ResultService;
 use crate::services::session_manager::SessionManager;
 use anyhow::Result;
 use benchmark_core::exercise_runner::ExerciseRunner;
+use benchmark_mmlu::MmluQuestion;
 use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::result_directory;
 use benchmark_types::Category;
@@ -29,6 +30,31 @@ impl Default for QueueConfig {
     fn default() -> Self {
         Self { parallelism: 2 }
     }
+}
+
+/// The agent name MMLU queue items carry. MMLU runs bypass agents and CLI
+/// adapters entirely — the executor answers questions with direct
+/// chat-completions calls — so "direct" is the only identity they have. It
+/// also names the results directory (`{agent}-{model}/mmlu/`).
+pub const MMLU_AGENT: &str = "direct";
+
+/// Generate a fresh MMLU sampling seed for a schedule that left the field
+/// blank: the clock's nanoseconds and the process id, run through the
+/// SplitMix64 finalizer so two schedules on one host diverge. The seed is
+/// recorded on every queue item (and every saved result), so the draw it
+/// produced stays reproducible.
+pub fn generate_mmlu_seed() -> u64 {
+    let nanos = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let mut z = nanos ^ ((std::process::id() as u64) << 32);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
 }
 
 /// Processes benchmark queue items.
@@ -441,6 +467,71 @@ impl QueueProcessor {
 
         self.queue.add_all(items.clone());
         info!("Scheduled {} SWE-bench queue items", items.len());
+        items
+    }
+
+    /// Schedule an MMLU run: one queue item per sampled question, all with
+    /// `category = Mmlu`, `language = question.subject` and `exercise =
+    /// question.id`. MMLU runs bypass agents entirely, so every item carries
+    /// `agent_name = "direct"`. The draw's `seed` and the few-shot `shots`
+    /// are recorded on every item, so the run is reproducible from the queue
+    /// (and from each saved result) alone.
+    pub fn schedule_mmlu(
+        &self,
+        questions: Vec<MmluQuestion>,
+        model: String,
+        shots: u8,
+        seed: u64,
+        retry: bool,
+    ) -> Vec<BenchmarkQueueItem> {
+        let mut items = Vec::new();
+        let existing = self.queue.get_pending_items();
+        let existing_keys: std::collections::HashSet<(String, String, String)> = existing
+            .iter()
+            .map(|i| (i.agent_name.clone(), i.language.clone(), i.exercise.clone()))
+            .collect();
+
+        for question in questions {
+            if !retry
+                && self.result_exists_in_category(
+                    &question.id,
+                    MMLU_AGENT,
+                    &model,
+                    &question.subject,
+                    Category::Mmlu,
+                )
+            {
+                debug!(
+                    "Skipping MMLU question {} (already completed successfully)",
+                    question.id
+                );
+                continue;
+            }
+            let key = (
+                MMLU_AGENT.to_string(),
+                question.subject.clone(),
+                question.id.clone(),
+            );
+            if !retry && existing_keys.contains(&key) {
+                debug!("Skipping MMLU question {} (already in queue)", question.id);
+                continue;
+            }
+            let item = BenchmarkQueueItem::with_category(
+                MMLU_AGENT.to_string(),
+                model.clone(),
+                None,
+                question.subject.clone(),
+                question.id.clone(),
+                retry,
+                benchmark_types::Category::Mmlu,
+            )
+            .with_mmlu_seed(Some(seed))
+            .with_mmlu_shots(Some(shots));
+            items.push(item);
+        }
+
+        self.queue.add_all(items.clone());
+        info!("Scheduled {} MMLU queue items", items.len());
         items
     }
 
@@ -989,5 +1080,138 @@ mod tests {
         );
         assert_eq!(items.len(), 1, "completed day01 must be skipped");
         assert_eq!(items[0].exercise, "day02");
+    }
+
+    // =====================================================================
+    // MMLU scheduling
+    // =====================================================================
+
+    fn mmlu_question(id: &str, subject: &str) -> MmluQuestion {
+        MmluQuestion {
+            id: id.to_string(),
+            subject: subject.to_string(),
+            question: format!("Question {id}?"),
+            choices: ["a".into(), "b".into(), "c".into(), "d".into()],
+            answer: 0,
+        }
+    }
+
+    /// A saved MMLU result under the `direct` agent namespace, the way the
+    /// executor writes it (`{results}/direct-m/mmlu/result_direct_...json`).
+    fn write_mmlu_result(
+        results_dir: &std::path::Path,
+        subject: &str,
+        exercise: &str,
+        success: bool,
+    ) {
+        let dir = results_dir
+            .join(benchmark_types::util::result_directory(MMLU_AGENT, "m"))
+            .join("mmlu");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("result_{MMLU_AGENT}_{subject}_{exercise}.json")),
+            format!(
+                r#"{{"success": {}, "category": "mmlu", "language": "{}", "exerciseName": "{}"}}"#,
+                success, subject, exercise
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Every MMLU item carries the direct identity, the question as exercise,
+    /// the subject as language, the Mmlu category, and the recorded seed/shots.
+    #[tokio::test]
+    async fn schedule_mmlu_records_direct_identity_and_run_params() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+        let questions = vec![
+            mmlu_question("college_biology-0001", "college_biology"),
+            mmlu_question("astronomy-0002", "astronomy"),
+        ];
+
+        let items = processor.schedule_mmlu(questions, "m".to_string(), 5, 4242, false);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.agent_name, MMLU_AGENT);
+            assert_eq!(item.category, benchmark_types::Category::Mmlu);
+            assert_eq!(item.mmlu_seed, Some(4242));
+            assert_eq!(item.mmlu_shots, Some(5));
+            assert_eq!(item.model, "m");
+            assert!(!item.retry);
+        }
+        assert_eq!(items[0].exercise, "college_biology-0001");
+        assert_eq!(items[0].language, "college_biology");
+        assert_eq!(items[1].exercise, "astronomy-0002");
+        assert_eq!(items[1].language, "astronomy");
+    }
+
+    /// A question with a successful saved result is skipped without retry —
+    /// the existing category pattern (same as SWE-bench/AoC scheduling).
+    #[tokio::test]
+    async fn schedule_mmlu_skips_completed_questions_without_retry() {
+        let results = tempdir().expect("tempdir");
+        write_mmlu_result(
+            results.path(),
+            "college_biology",
+            "college_biology-0001",
+            true,
+        );
+
+        let processor = test_processor(results.path()).await;
+        let questions = vec![
+            mmlu_question("college_biology-0001", "college_biology"),
+            mmlu_question("college_biology-0002", "college_biology"),
+        ];
+        let items = processor.schedule_mmlu(questions, "m".to_string(), 0, 7, false);
+        assert_eq!(
+            items.len(),
+            1,
+            "the completed question must be skipped when retry=false"
+        );
+        assert_eq!(items[0].exercise, "college_biology-0002");
+    }
+
+    /// Retry re-runs completed questions; a graded-wrong (failed) result never
+    /// suppresses a re-run even without retry.
+    #[tokio::test]
+    async fn schedule_mmlu_retry_reruns_and_failures_never_suppress() {
+        let results = tempdir().expect("tempdir");
+        write_mmlu_result(
+            results.path(),
+            "college_biology",
+            "college_biology-0001",
+            true,
+        );
+        write_mmlu_result(
+            results.path(),
+            "college_biology",
+            "college_biology-0002",
+            false,
+        );
+
+        let processor = test_processor(results.path()).await;
+        let questions = vec![
+            mmlu_question("college_biology-0001", "college_biology"),
+            mmlu_question("college_biology-0002", "college_biology"),
+        ];
+
+        // Without retry: the graded-wrong 0002 is still scheduled, the
+        // successful 0001 is skipped.
+        let items = processor.schedule_mmlu(questions.clone(), "m".to_string(), 0, 7, false);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].exercise, "college_biology-0002");
+
+        // With retry: both run.
+        let items = processor.schedule_mmlu(questions, "m".to_string(), 0, 7, true);
+        assert_eq!(items.len(), 2, "retry=true re-runs completed questions");
+    }
+
+    /// A blank seed generates a fresh one; two generations diverge (the draw
+    /// must be reproducible per recorded seed, but not the same across runs).
+    #[test]
+    fn generate_mmlu_seed_is_fresh_and_diverges() {
+        let a = generate_mmlu_seed();
+        let b = generate_mmlu_seed();
+        assert_ne!(a, b, "consecutive seeds must diverge");
     }
 }

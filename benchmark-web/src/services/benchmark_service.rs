@@ -131,6 +131,26 @@ impl BenchmarkService {
             .schedule_sweb(agent_name, instances, model, thinking_level, retry)
     }
 
+    /// Schedule an MMLU run: draw `n` questions from the frozen test pool
+    /// with the seeded stratified sampler and queue one direct item per
+    /// question. A blank (`None`) seed generates a fresh one and records it
+    /// on every item — and therefore on every saved result — so the draw the
+    /// run made stays reproducible.
+    pub fn schedule_mmlu(
+        &self,
+        model: String,
+        n: usize,
+        shots: u8,
+        seed: Option<u64>,
+        retry: bool,
+    ) -> Vec<BenchmarkQueueItem> {
+        let seed = seed.unwrap_or_else(crate::services::queue_processor::generate_mmlu_seed);
+        let questions =
+            benchmark_mmlu::stratified_sample(benchmark_mmlu::test_questions(), n, seed);
+        self.queue_processor
+            .schedule_mmlu(questions, model, shots, seed, retry)
+    }
+
     /// Cancel a queue item.
     pub async fn cancel_queue_item(&self, item_id: &str) -> bool {
         self.queue_processor.cancel_queue_item(item_id).await

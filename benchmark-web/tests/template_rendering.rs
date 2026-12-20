@@ -458,3 +458,65 @@ fn test_mmlu_renders_ranked_and_insufficient_models() {
     // The nav integration must be present in the layout the page extends.
     assert!(html.contains(r#"href="/mmlu""#));
 }
+
+#[test]
+fn test_run_mmlu_template_compiles() {
+    let engine = engine();
+    let result = engine.tera.get_template("run-mmlu.tera");
+    assert!(
+        result.is_ok(),
+        "run-mmlu template failed to load: {:?}",
+        result.err()
+    );
+}
+
+/// The MMLU run form must offer exactly the direct-run choices — model, N,
+/// shots 0/5, optional seed, retry — and no agent or thinking selector.
+#[test]
+fn test_run_mmlu_renders_the_direct_run_form() {
+    let engine = engine();
+
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"Run MMLU Benchmark");
+    ctx.insert("models", &vec!["model1".to_string(), "model2".to_string()]);
+
+    let result = engine.tera.render("run-mmlu.tera", &ctx);
+    assert!(
+        result.is_ok(),
+        "run-mmlu template failed to render: {:?}",
+        result.err()
+    );
+
+    let html = result.unwrap();
+    assert!(html.contains("Start MMLU Benchmark"), "the submit button");
+    assert!(html.contains(r#"name="model""#), "the model selector");
+    assert!(
+        html.contains("model1") && html.contains("model2"),
+        "the model list"
+    );
+    assert!(html.contains(r#"name="n""#), "the N field");
+    assert!(
+        html.contains(r#"<option value="5""#) && html.contains(r#"<option value="0""#),
+        "the shots choices are 5 and 0"
+    );
+    assert!(html.contains(r#"name="seed""#), "the optional seed field");
+    assert!(html.contains(r#"name="retry""#), "the retry checkbox");
+    assert!(
+        html.contains("/api/mmlu/queue/schedule"),
+        "the form posts to the scheduling endpoint"
+    );
+    // The direct-run form has no agent and no thinking selector.
+    assert!(
+        !html.contains(r#"name="agent""#),
+        "no agent selector on the MMLU form"
+    );
+    assert!(
+        !html.contains(r#"name="thinking_level""#),
+        "no thinking selector on the MMLU form"
+    );
+    // The nav integration must be present in the layout the page extends.
+    assert!(
+        html.contains(r#"href="/run/mmlu""#),
+        "nav links to the MMLU run form"
+    );
+}
