@@ -114,6 +114,12 @@ fn default_attempts() -> u64 {
 // Cache identity and MMLU recency helpers
 // =============================================================================
 
+/// The legacy internal key shared by every category before MMLU cache
+/// qualification was introduced.
+fn legacy_cache_key(directory: &str, language: &str, exercise: &str) -> String {
+    format!("{directory}/{language}/{exercise}")
+}
+
 /// The internal in-memory cache key for one result.
 ///
 /// Non-MMLU categories keep the exact legacy key `{directory}/{language}/{exercise}`
@@ -128,14 +134,41 @@ fn default_attempts() -> u64 {
 /// The key is purely internal: public result URLs and the wire format are built
 /// from the individual fields and are deliberately not affected.
 fn cache_key_for(directory: &str, language: &str, exercise: &str, category: &str) -> String {
+    let legacy = legacy_cache_key(directory, language, exercise);
     if benchmark_types::Category::parse(category) == benchmark_types::Category::Mmlu {
-        format!(
-            "{directory}/{language}/{exercise}/{}",
-            benchmark_types::Category::Mmlu
-        )
+        format!("{legacy}/{}", benchmark_types::Category::Mmlu)
     } else {
-        format!("{directory}/{language}/{exercise}")
+        legacy
     }
+}
+
+/// Look up a cached result by its current key, with a compatibility fallback
+/// for callers that still hold the pre-category-qualified MMLU key. Exact keys
+/// always win (so a non-MMLU record keeps the legacy lookup); if only MMLU
+/// records match the old key, choose the same newest-result-wins order used by
+/// cache merges and ranking.
+fn cached_result_by_key<'a>(
+    cached: &'a HashMap<String, CachedResult>,
+    key: &str,
+) -> Option<&'a CachedResult> {
+    if let Some(result) = cached.get(key) {
+        return Some(result);
+    }
+    cached
+        .values()
+        .filter(|result| {
+            legacy_cache_key(&result.directory, &result.language, &result.exercise) == key
+        })
+        .reduce(|current, candidate| {
+            if benchmark_types::Category::parse(&candidate.category)
+                == benchmark_types::Category::Mmlu
+                && mmlu_is_newer(candidate, current)
+            {
+                candidate
+            } else {
+                current
+            }
+        })
 }
 
 /// Parse an RFC3339 end timestamp into Unix epoch **nanoseconds** (full precision).

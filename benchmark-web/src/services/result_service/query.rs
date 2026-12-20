@@ -338,10 +338,11 @@ impl ResultService {
         results
     }
 
-    /// Get a result by its cache key (directory/language/exercise).
+    /// Get a result by its cache key. The legacy directory/language/exercise
+    /// spelling remains accepted for MMLU as well as for older categories.
     pub fn get_result_by_key(&self, key: &str) -> Option<HashMap<String, String>> {
         let cached = recover_poisoned(self.cached_results.read());
-        cached.get(key).map(Self::to_metadata_map)
+        super::cached_result_by_key(&cached, key).map(Self::to_metadata_map)
     }
 
     /// Get trace content for a result identified by its public fields, rather than by
@@ -383,7 +384,7 @@ impl ResultService {
     /// Otherwise, if a JSONL trace file exists, generates the HTML via 'pi --export'.
     pub fn get_trace_content(&self, key: &str) -> Result<Option<String>> {
         let cached = recover_poisoned(self.cached_results.read());
-        let cached_result = match cached.get(key) {
+        let cached_result = match super::cached_result_by_key(&cached, key) {
             Some(c) => c,
             None => {
                 info!("TRACE MISS: No cached result for key='{}'", key);
@@ -789,5 +790,12 @@ mod tests {
             "the duration lookup must find the MMLU result under its category-qualified key"
         );
         assert_eq!(r.sort_duration, Some(2.5));
+
+        // The old opaque-key API remains usable even though MMLU entries are
+        // stored under a category-qualified internal key.
+        let legacy = service
+            .get_result_by_key("direct-m/college_biology/college_biology-0001")
+            .expect("legacy MMLU cache-key lookup");
+        assert_eq!(legacy.get("agent").map(String::as_str), Some("direct"));
     }
 }
