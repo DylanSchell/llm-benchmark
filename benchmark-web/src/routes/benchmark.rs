@@ -91,6 +91,10 @@ pub async fn dashboard(
         .iter()
         .filter(|i| i.status.to_string() == "CANCELLED")
         .count();
+    let grading_count = queue_items
+        .iter()
+        .filter(|i| i.status.to_string() == "GRADING")
+        .count();
     let total = queue_items.len();
 
     let running_width = if total > 0 {
@@ -115,6 +119,11 @@ pub async fn dashboard(
     };
     let cancelled_width = if total > 0 {
         cancelled_count as f64 / total as f64 * 100.0
+    } else {
+        0.0
+    };
+    let grading_width = if total > 0 {
+        grading_count as f64 / total as f64 * 100.0
     } else {
         0.0
     };
@@ -181,11 +190,13 @@ pub async fn dashboard(
     ctx.insert("completed_count", &completed_count);
     ctx.insert("failed_count", &failed_count);
     ctx.insert("cancelled_count", &cancelled_count);
+    ctx.insert("grading_count", &grading_count);
     ctx.insert("running_width", &format!("{:.1}", running_width));
     ctx.insert("pending_width", &format!("{:.1}", pending_width));
     ctx.insert("completed_width", &format!("{:.1}", completed_width));
     ctx.insert("failed_width", &format!("{:.1}", failed_width));
     ctx.insert("cancelled_width", &format!("{:.1}", cancelled_width));
+    ctx.insert("grading_width", &format!("{:.1}", grading_width));
     // Pass quick_bench and complete_bench to template so checkboxes reflect URL params
     let complete_only = params.complete.is_some_and(|c| c);
     ctx.insert("quick_bench", &quick_only);
@@ -557,11 +568,13 @@ mod tests {
         ctx.insert("completed_count", &0);
         ctx.insert("failed_count", &0);
         ctx.insert("cancelled_count", &0);
+        ctx.insert("grading_count", &0);
         ctx.insert("running_width", &"0.0");
         ctx.insert("pending_width", &"0.0");
         ctx.insert("completed_width", &"0.0");
         ctx.insert("failed_width", &"0.0");
         ctx.insert("cancelled_width", &"0.0");
+        ctx.insert("grading_width", &"0.0");
         ctx.insert("grading_active", &0usize);
         ctx.insert("quick_bench", &false);
         ctx.insert("complete_bench", &false);
@@ -603,5 +616,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An item handed off to detached grading must render with the GRADING badge,
+    /// a cancel action, and its own progress-bar segment. The worker sets the item
+    /// status at handoff (`mark_grading_current`); before that was wired the item
+    /// jumped RUNNING → terminal and this branch never rendered.
+    #[test]
+    fn dashboard_renders_a_grading_item_with_cancel_and_bar_segment() {
+        let engine = TemplateEngine::from_embedded().expect("embedded templates load");
+        let mut item = BenchmarkQueueItem::with_category(
+            "pi".to_string(),
+            "desktop/splash-qwen4-35b".to_string(),
+            None,
+            "python".to_string(),
+            "rest-api".to_string(),
+            false,
+            Category::Polyglot,
+        );
+        item.status = crate::models::queue_item::QueueItemStatus::GRADING;
+
+        let mut ctx = dashboard_ctx(vec![queue_item_to_json(&item)]);
+        ctx.insert("grading_count", &1usize);
+        ctx.insert("grading_width", &"100.0");
+
+        let html = engine
+            .tera
+            .render("dashboard.tera", &ctx)
+            .expect("dashboard must render with a GRADING item");
+
+        assert!(
+            html.contains("status-grading"),
+            "the GRADING badge must render"
+        );
+        assert!(
+            html.contains("cancelQueueItem"),
+            "a grading item must offer cancel"
+        );
+        assert!(
+            html.contains("seg-grading") && html.contains("Grading (1)"),
+            "the progress bar must carry a grading segment"
+        );
     }
 }

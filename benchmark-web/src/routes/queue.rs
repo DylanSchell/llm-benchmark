@@ -190,6 +190,8 @@ pub struct QueueResponse {
     pub items: Vec<HashMap<String, String>>,
     pub pending: usize,
     pub running: usize,
+    /// Items whose agent phase handed off to detached grading.
+    pub grading: usize,
     pub completed: usize,
     pub failed: usize,
     pub cancelled: usize,
@@ -220,6 +222,10 @@ pub async fn get_queue(
         .iter()
         .filter(|i| i.status == QueueItemStatus::RUNNING)
         .count();
+    let grading = items
+        .iter()
+        .filter(|i| i.status == QueueItemStatus::GRADING)
+        .count();
     let completed = items
         .iter()
         .filter(|i| i.status == QueueItemStatus::COMPLETED)
@@ -247,6 +253,7 @@ pub async fn get_queue(
         items: filtered_items,
         pending,
         running,
+        grading,
         completed,
         failed,
         cancelled,

@@ -69,6 +69,8 @@ fn test_dashboard_renders_with_minimal_context() {
     ctx.insert("completed_width", &"0.0");
     ctx.insert("failed_width", &"0.0");
     ctx.insert("cancelled_width", &"0.0");
+    ctx.insert("grading_count", &0);
+    ctx.insert("grading_width", &"0.0");
     ctx.insert("quick_bench", &false);
 
     let result = engine.tera.render("dashboard.tera", &ctx);
@@ -140,6 +142,8 @@ fn test_dashboard_renders_grading_session_and_item() {
     ctx.insert("completed_width", &"0.0");
     ctx.insert("failed_width", &"0.0");
     ctx.insert("cancelled_width", &"0.0");
+    ctx.insert("grading_count", &0);
+    ctx.insert("grading_width", &"0.0");
     ctx.insert("grading_active", &2usize);
     ctx.insert("quick_bench", &false);
 
@@ -354,6 +358,7 @@ fn test_results_template_renders_with_category_context() {
             "duration": "/results?sort=duration&order=asc",
             "model_time": "/results?sort=model_time&order=asc",
             "tool_time": "/results?sort=tool_time&order=asc",
+            "grading": "/results?sort=grading&order=asc",
             "success": "/results?sort=success&order=desc",
             "tokens": "/results?sort=tokens&order=desc",
             "tps": "/results?sort=tps&order=desc"
