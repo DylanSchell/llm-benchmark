@@ -728,8 +728,17 @@ impl QueueProcessor {
                 }
                 Some(s) if s.status == RunStatus::GRADING => {
                     // Agent phase handed off; the detached grading task owns the
-                    // item's terminal transition. Release the worker slot now —
-                    // the next item may start while grading runs.
+                    // item's terminal transition. Mark the item GRADING so the
+                    // dashboard's per-item status reflects the detached phase —
+                    // only a RUNNING item transitions, so one cancelled mid-handoff
+                    // stays terminal (the cancel path owns it). Release the worker
+                    // slot now — the next item may start while grading runs.
+                    if !queue.mark_grading_current(&item.id) {
+                        debug!(
+                            "Item {} was not RUNNING at grading handoff (cancelled?): session {}",
+                            item.id, s.id
+                        );
+                    }
                     info!(
                         "Queue item handed off to detached grading: {} (session {})",
                         item.id, s.id

@@ -93,6 +93,9 @@
             <div id="seg-running"
                  style="width:{{ running_width }}%; background:#3498db; height:100%; display:{% if running_count == 0 %}none{% else %}block{% endif %}; border-radius:6px 0 0 6px;"
                  title="Running ({{ running_count }})"></div>
+            <div id="seg-grading"
+                 style="width:{{ grading_width }}%; background:#8e44ad; height:100%; display:{% if grading_count == 0 %}none{% else %}block{% endif %};"
+                 title="Grading ({{ grading_count }})"></div>
             <div id="seg-pending"
                  style="width:{{ pending_width }}%; background:#f39c12; height:100%; display:{% if pending_count == 0 %}none{% else %}block{% endif %};"
                  title="Pending ({{ pending_count }})"></div>
@@ -513,11 +516,12 @@
     }
 
     function updateProgressBar(data) {
-        const total = (data.pending || 0) + (data.running || 0) + (data.completed || 0) + (data.failed || 0) + (data.cancelled || 0);
+        const total = (data.pending || 0) + (data.running || 0) + (data.grading || 0) + (data.completed || 0) + (data.failed || 0) + (data.cancelled || 0);
         if (total === 0) return;
 
         const segs = {
             'seg-running':    { count: data.running || 0,    color: '#3498db' },
+            'seg-grading':    { count: data.grading || 0,    color: '#8e44ad' },
             'seg-pending':    { count: data.pending || 0,    color: '#f39c12' },
             'seg-completed':  { count: data.completed || 0,  color: '#27ae60' },
             'seg-failed':     { count: data.failed || 0,     color: '#e74c3c' },

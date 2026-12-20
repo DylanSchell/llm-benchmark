@@ -91,6 +91,7 @@ const SORT_KEYS: &[&str] = &[
     "duration",
     "model_time",
     "tool_time",
+    "grading",
     "success",
     "tokens",
     "tps",
@@ -150,6 +151,13 @@ fn sort_individual_results(
         "duration" => results.sort_by(|a, b| cmp_opt(a.sort_duration, b.sort_duration, asc)),
         "model_time" => results.sort_by(|a, b| cmp_opt(a.sort_model_time, b.sort_model_time, asc)),
         "tool_time" => results.sort_by(|a, b| cmp_opt(a.sort_tool_time, b.sort_tool_time, asc)),
+        "grading" => results.sort_by(|a, b| {
+            cmp_opt(
+                a.grading_duration_ms.map(|ms| ms as f64),
+                b.grading_duration_ms.map(|ms| ms as f64),
+                asc,
+            )
+        }),
         "success" => results.sort_by(|a, b| {
             cmp_opt(
                 Some(a.success as u8 as f64),
@@ -237,6 +245,14 @@ fn result_to_map(r: &crate::services::result_service::IndividualResult) -> HashM
     );
     map.insert("model_time_ms".to_string(), r.model_time_ms.to_string());
     map.insert("tool_time_ms".to_string(), r.tool_time_ms.to_string());
+    // Grading phase timing — present only on phased runs; absent (not "-") when
+    // the result never measured grading separately.
+    if let Some(ref gt) = r.grading_time {
+        map.insert("grading_time".to_string(), gt.clone());
+    }
+    if let Some(ms) = r.grading_duration_ms {
+        map.insert("grading_time_ms".to_string(), ms.to_string());
+    }
     map
 }
 
@@ -588,17 +604,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let run_dir = dir.path().join("pi-m1");
         std::fs::create_dir_all(&run_dir).unwrap();
-        for (exercise, duration, end) in [
-            ("ex-a", 10.0, "2026-01-01T00:00:00Z"),
-            ("ex-b", 5.0, "2026-01-02T00:00:00Z"),
-            ("ex-c", 30.0, "2026-01-03T00:00:00Z"),
+        for (exercise, duration, end, grading_ms) in [
+            ("ex-a", 10.0, "2026-01-01T00:00:00Z", Some(10_000)),
+            ("ex-b", 5.0, "2026-01-02T00:00:00Z", Some(50_000)),
+            ("ex-c", 30.0, "2026-01-03T00:00:00Z", None),
         ] {
+            let grading_field = match grading_ms {
+                Some(ms) => format!(r#", "grading_duration_ms": {ms}"#),
+                None => String::new(),
+            };
             std::fs::write(
                 run_dir.join(format!("result_pi_rust_{exercise}.json")),
                 format!(
                     r#"{{"exerciseName": "{exercise}", "language": "rust", "success": true,
                         "exitCode": 0, "duration": {duration}, "model": "m1",
-                        "startTime": "{end}", "endTime": "{end}"}}"#
+                        "startTime": "{end}", "endTime": "{end}"{grading_field}}}"#
                 ),
             )
             .unwrap();
@@ -648,6 +668,26 @@ mod tests {
 
         sort_individual_results(&mut results, "model", true);
         assert_eq!(results.len(), 3, "a uniform column keeps every row");
+
+        // Grading time sorts on the raw duration; results without one go last.
+        sort_individual_results(&mut results, "grading", true);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.exercise.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ex-a", "ex-b", "ex-c"],
+            "10s before 50s, and the unmeasured result last"
+        );
+        sort_individual_results(&mut results, "grading", false);
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.exercise.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ex-b", "ex-a", "ex-c"],
+            "descending flips the measured ones, None still last"
+        );
     }
 
     /// The results template contract: the route's context (sort links, pagination
@@ -692,6 +732,7 @@ mod tests {
                 "duration": "/results?sort=duration&order=desc",
                 "model_time": "/results?sort=model_time&order=asc",
                 "tool_time": "/results?sort=tool_time&order=asc",
+                "grading": "/results?sort=grading&order=asc",
                 "success": "/results?sort=success&order=desc",
                 "tokens": "/results?sort=tokens&order=desc",
                 "tps": "/results?sort=tps&order=desc"

@@ -231,6 +231,7 @@
                     {{ self::sort_th(key="duration", label="Wall Time") }}
                     {{ self::sort_th(key="model_time", label="Model Time") }}
                     {{ self::sort_th(key="tool_time", label="Tool Time") }}
+                    {{ self::sort_th(key="grading", label="Grading Time") }}
                     {{ self::sort_th(key="success", label="Success") }}
                     {{ self::sort_th(key="tokens", label="Input / Cached / Output") }}
                     {{ self::sort_th(key="tps", label="T/s") }}
@@ -280,6 +281,7 @@
                     <td>{{ indResult.duration | default(value="-") }}</td>
                     <td>{{ indResult.model_time | default(value="-") }}</td>
                     <td>{{ indResult.tool_time | default(value="-") }}</td>
+                    <td>{{ indResult.grading_time | default(value="-") }}</td>
                     <td>
                         {% if indResult.success %}
                             &#x2713;

@@ -42,7 +42,7 @@ Every route, in router order.
 | GET | `/run-sweb` | `run_sweb_form` | Form to schedule SWE-bench Lite runs |
 | GET | `/benchmark/{id}` | `view_benchmark` | Live view of one session, including its SSE stream |
 | GET | `/test` | `test_page` | Test/scratch page |
-| GET | `/results` | `results_page` | Results browser. Paginated (200 rows/page, `?page=`) and sorted server-side (`?sort=timestamp\|agent\|model\|category\|language\|exercise\|duration\|model_time\|tool_time\|success\|tokens\|tps&order=asc\|desc`); sort and pagination links preserve the active filters |
+| GET | `/results` | `results_page` | Results browser. Paginated (200 rows/page, `?page=`) and sorted server-side (`?sort=timestamp\|agent\|model\|category\|language\|exercise\|duration\|model_time\|tool_time\|grading\|success\|tokens\|tps&order=asc\|desc`); sort and pagination links preserve the active filters |
 | GET | `/scoring` | `scoring_dashboard` | Model scoring dashboard: flawless models ranked first, then composite score. `?category=exercism|aoc2015|sweb` selects the category (default `exercism`) |
 | GET | `/compare` | `compare_page` | Compare two agent–model combinations (`?a=&b=&metric=wall|model|tool|tokens|turns|toolcalls&category=exercism|aoc2015|sweb`). `speed` is accepted as the legacy wall-time alias. Categories never mix: the default Exercism view excludes AoC 2015 and SWE-bench Lite results, and the `aoc2015`/`sweb` views keep only their own category |
 | GET | `/exercise-detail` | `exercise_detail` | Exercise detail (legacy) |
