@@ -13,6 +13,7 @@ use benchmark_mmlu::MmluQuestion;
 use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::result_directory;
 use benchmark_types::Category;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -39,11 +40,14 @@ impl Default for QueueConfig {
 pub const MMLU_AGENT: &str = "direct";
 
 /// Generate a fresh MMLU sampling seed for a schedule that left the field
-/// blank: the clock's nanoseconds and the process id, run through the
-/// SplitMix64 finalizer so two schedules on one host diverge. The seed is
+/// blank: the clock's nanoseconds, the process id, and a per-process counter,
+/// run through the SplitMix64 finalizer. The counter is what guarantees two
+/// schedules — even within one clock tick — draw different seeds; the seed is
 /// recorded on every queue item (and every saved result), so the draw it
 /// produced stays reproducible.
 pub fn generate_mmlu_seed() -> u64 {
+    static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let nanos = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -51,7 +55,9 @@ pub fn generate_mmlu_seed() -> u64 {
             .unwrap_or(0),
     )
     .unwrap_or(0);
-    let mut z = nanos ^ ((std::process::id() as u64) << 32);
+    let counter = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z =
+        nanos ^ ((std::process::id() as u64) << 32) ^ counter.wrapping_mul(0x9E3779B97F4A7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^ (z >> 31)
