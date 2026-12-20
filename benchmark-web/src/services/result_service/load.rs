@@ -505,6 +505,7 @@ impl ResultService {
             error_message,
             grading_duration_ms,
             mmlu_graded: agent_result.mmlu_graded,
+            attempts: agent_result.attempts,
         }))
     }
 

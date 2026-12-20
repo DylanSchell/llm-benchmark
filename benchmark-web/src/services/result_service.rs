@@ -97,6 +97,17 @@ pub struct CachedResult {
     /// predating the field. The MMLU ranking excludes `Some(false)` only.
     #[serde(default)]
     pub mmlu_graded: Option<bool>,
+    /// The persister's save counter for this result file
+    /// (`AgentResult.attempts`): incremented on every overwrite. For MMLU it
+    /// is the deterministic recency tie-break when end timestamps tie. Old
+    /// serialized results without the field fall back to the default (1),
+    /// matching `AgentResult`'s own default.
+    #[serde(default = "default_attempts")]
+    pub attempts: u64,
+}
+
+fn default_attempts() -> u64 {
+    1
 }
 
 /// Read the grading verdict (the agent's final `output`) for one result file.
@@ -496,6 +507,35 @@ pub struct ModelScore {
 mod tests {
     use super::trace::parse_chars_from_trace;
     use super::*;
+
+    /// The cache `attempts` field is additive: a serialized result predating
+    /// the field still deserializes, falling back to the default of 1 (the
+    /// same default `AgentResult` applies) instead of failing.
+    #[test]
+    fn cached_result_without_attempts_deserializes_with_the_default() {
+        let json = r#"{
+            "filename": "result_direct_college_biology_college_biology-0001.json",
+            "directory": "direct-m",
+            "exercise": "college_biology-0001",
+            "path": "/results/direct-m/mmlu/result_direct_college_biology_college_biology-0001.json",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "agent": "direct",
+            "language": "college_biology",
+            "category": "mmlu",
+            "model": "m",
+            "total_exercises": 1,
+            "successful": 1,
+            "failed": 0,
+            "success_rate": "100.0%",
+            "results": [],
+            "trace_path": null,
+            "has_trace_file": false
+        }"#;
+        let cached: CachedResult =
+            serde_json::from_str(json).expect("a pre-attempts cache entry must deserialize");
+        assert_eq!(cached.attempts, 1);
+        assert_eq!(cached.mmlu_graded, None);
+    }
 
     fn write_trace(content: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir();
