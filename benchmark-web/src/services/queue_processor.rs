@@ -666,7 +666,9 @@ impl QueueProcessor {
                 3_600_000, // 1 hour timeout
             )
             .with_category_value(item.category)
-            .with_aoc_user(item.aoc_user.clone());
+            .with_aoc_user(item.aoc_user.clone())
+            .with_mmlu_seed(item.mmlu_seed)
+            .with_mmlu_shots(item.mmlu_shots);
 
         let mut session_clone = session.clone();
         let session_id = session.id.clone();
