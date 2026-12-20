@@ -156,7 +156,9 @@ impl SeededRng {
 ///
 /// - When `n >= subject_count`: at least one question per subject, then the
 ///   remainder allocated proportionally to subject size using the
-///   largest-remainder method.
+///   largest-remainder method. Subject sizes are hard caps: a subject whose
+///   quota is clipped by its size yields its share to the subjects with
+///   spare room, so the allocation always sums to exactly `n`.
 /// - When `n < subject_count`: pick `n` distinct subjects at random and take
 ///   one question from each.
 ///
@@ -204,16 +206,36 @@ pub fn stratified_sample(questions: &[MmluQuestion], n: usize, seed: u64) -> Vec
             assigned += take;
             remainders.push((s, numer % total as u128));
         }
-        // Distribute any leftovers by largest fractional remainder.
+        // Distribute any leftovers by largest fractional remainder,
+        // water-filling in remainder order: passes repeat until every unit
+        // is placed. One pass is not enough — a subject whose proportional
+        // quota was clipped by its size can leave more leftover than there
+        // are subjects with spare room, and the surplus belongs to whichever
+        // subjects still have capacity, highest remainder first. Because the
+        // pool holds at least `n` questions (`n` was clamped), spare capacity
+        // always covers the leftover, so this terminates with the allocation
+        // summing to exactly `n`.
         remainders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut leftover = remaining_target - assigned;
-        for (s, _) in remainders {
-            if leftover == 0 {
-                break;
+        while leftover > 0 {
+            let mut placed = false;
+            for &(s, _) in &remainders {
+                if leftover == 0 {
+                    break;
+                }
+                if allocation[s] < groups[s].len() {
+                    allocation[s] += 1;
+                    leftover -= 1;
+                    placed = true;
+                }
             }
-            if allocation[s] < groups[s].len() {
-                allocation[s] += 1;
-                leftover -= 1;
+            debug_assert!(
+                placed,
+                "pool holds >= n questions, so spare capacity must cover the leftover"
+            );
+            if !placed {
+                // Unreachable while n <= questions.len(); guards release builds.
+                break;
             }
         }
     } else {
@@ -383,6 +405,90 @@ mod tests {
             questions.len(),
             "full draw = whole pool, no duplicates"
         );
+    }
+
+    /// A synthetic pool with the given (subject, size) pairs, in order.
+    fn uneven_pool(sizes: &[(&str, usize)]) -> Vec<MmluQuestion> {
+        let mut questions = Vec::new();
+        for (subject, count) in sizes {
+            for i in 0..*count {
+                questions.push(q(&format!("{subject}-{i:04}"), subject, (i % 4) as u8));
+            }
+        }
+        questions
+    }
+
+    fn distinct_ids(questions: &[MmluQuestion]) -> std::collections::HashSet<String> {
+        questions.iter().map(|q| q.id.clone()).collect()
+    }
+
+    #[test]
+    fn stratified_sample_full_draw_of_the_embedded_pool_returns_every_question() {
+        let questions = test_questions();
+        let sample = stratified_sample(questions, questions.len(), 11);
+        assert_eq!(
+            sample.len(),
+            questions.len(),
+            "a full draw must return the whole pool"
+        );
+        assert_eq!(
+            distinct_ids(&sample).len(),
+            questions.len(),
+            "a full draw returns every question exactly once"
+        );
+    }
+
+    #[test]
+    fn stratified_sample_near_full_embedded_draws_return_exactly_n() {
+        // The allocation must stay exact all the way down from the full draw:
+        // subject caps bind near the top of the range, where a proportional
+        // quota can be clipped by a subject's size.
+        let questions = test_questions();
+        let total = questions.len();
+        for n in [
+            total,
+            total - 1,
+            total - 7,
+            total - 13,
+            total - 14,
+            total - 100,
+        ] {
+            let sample = stratified_sample(questions, n, 5);
+            assert_eq!(sample.len(), n, "n={n}");
+            assert_eq!(distinct_ids(&sample).len(), n, "n={n} distinct");
+        }
+    }
+
+    #[test]
+    fn stratified_sample_full_uneven_draw_returns_exactly_n() {
+        // Sizes [7,3,7,25]: the size-7 subjects clip their proportional
+        // quota at their size; the leftover must still be placed exactly.
+        let questions = uneven_pool(&[("a", 7), ("b", 3), ("c", 7), ("d", 25)]);
+        let sample = stratified_sample(&questions, 42, 3);
+        assert_eq!(
+            sample.len(),
+            42,
+            "n=42 over a 42-question pool must return all of them"
+        );
+        assert_eq!(distinct_ids(&sample).len(), 42);
+    }
+
+    #[test]
+    fn stratified_sample_partial_uneven_draws_return_exactly_n() {
+        let questions = uneven_pool(&[("a", 7), ("b", 3), ("c", 7), ("d", 25)]);
+        for n in [1usize, 3, 4, 20, 41] {
+            let sample = stratified_sample(&questions, n, 3);
+            assert_eq!(sample.len(), n, "n={n}");
+            assert_eq!(distinct_ids(&sample).len(), n, "n={n} distinct");
+        }
+        // Subjects sitting at their floor from the start: a partial draw
+        // must not lose units to a leftover pass that runs out of turns.
+        let questions = uneven_pool(&[("a", 1), ("b", 1), ("c", 20)]);
+        for n in [5usize, 15, 18, 21, 22] {
+            let sample = stratified_sample(&questions, n, 3);
+            assert_eq!(sample.len(), n, "n={n}");
+            assert_eq!(distinct_ids(&sample).len(), n, "n={n} distinct");
+        }
     }
 
     #[test]
