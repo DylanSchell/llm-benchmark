@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "dataset": "cais/mmlu",
+  "license": "MIT",
+  "note": "Frozen upstream dataset (unchanged since 2020). Regenerate with scripts/to_jsonl.py; the sha256 verification test in src/dataset.rs guards these files against accidental edits.",
+  "upstream": {
+    "repository": "https://huggingface.co/datasets/cais/mmlu",
+    "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+    "test": {
+      "path": "all/test-00000-of-00001.parquet",
+      "sha256": "74a41822ce7d3def56e1682f958469c04642a5336a5ce912fa375fdb90fb25d7"
+    },
+    "dev": {
+      "path": "all/dev-00000-of-00001.parquet",
+      "sha256": "2b19bde1ed8ca6b482fb283abc90e8e0d9d228947029c0b91795d64b28b3bc3f"
+    }
+  },
+  "id_scheme": "{subject}-{index:04}: the question's 0-based position within its subject, in upstream parquet row order. Unique within a split; test and dev count independently (dev questions are never queued).",
+  "committed": {
+    "test": {
+      "file": "test.jsonl",
+      "sha256": "3a079ebafd7385d7a47882db725eff8d578f08c4143d09670b1f68648bcd824d",
+      "questions": 14042,
+      "subjects": 57
+    },
+    "dev": {
+      "file": "dev.jsonl",
+      "sha256": "de1a3dfe44834f7ee5bbbf985e5b27484f2bf8e2ab1f1e8d3aa383a293defa8a",
+      "questions": 285,
+      "subjects": 57,
+      "exemplars_per_subject": 5
+    }
+  },
+  "converter": "scripts/to_jsonl.py"
+}

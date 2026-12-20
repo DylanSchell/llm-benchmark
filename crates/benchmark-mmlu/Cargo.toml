@@ -8,3 +8,7 @@ description = "MMLU (Hendrycks) question pool, sampling and grading, vendored as
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }

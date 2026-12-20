@@ -7,10 +7,15 @@
 //! load-bearing benchmark content — the hash verification test is the guard
 //! against accidental edits.
 //!
-//! This module currently exposes the frozen pure contract (question model,
-//! prompt builder, answer parser, seeded stratified sampler). The dataset
-//! loading (embedded JSONL + pool accessors) lives alongside it and is owned
-//! by the dataset workstream.
+//! The frozen pure contract (question model, prompt builder, answer parser,
+//! seeded stratified sampler) lives in this file; the dataset loading
+//! (embedded JSONL, pool accessors, few-shot exemplars) lives in [`dataset`]
+//! and is re-exported at the crate root: [`dataset()`], [`test_questions()`],
+//! [`dev_questions()`], [`exemplars_for()`].
+
+mod dataset;
+
+pub use dataset::{dataset, dev_questions, exemplars_for, test_questions, MmluDataset};
 
 use serde::{Deserialize, Serialize};
 
