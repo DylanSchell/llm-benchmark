@@ -13,8 +13,11 @@
 //! rank, because a 5-of-5 record over a trivial sample is not a ranking claim.
 //!
 //! Deduplication: a question a model ran more than once (a retry) counts once.
-//! The latest run wins — by end timestamp, ties broken towards success — so a
-//! re-run reflects the model's current state rather than being averaged away.
+//! The newest saved run wins — full-precision end timestamp first, then the
+//! persisted `attempts` counter, then the source path — so a re-run reflects
+//! the model's current state rather than being averaged away. Correctness and
+//! speed never decide: like ResultPersister's MMLU overwrite rule, the newest
+//! run wins even when it is wrong or slower.
 
 use super::ResultService;
 
@@ -95,19 +98,26 @@ pub struct MmluRanking {
 }
 
 /// A result candidate for one (model, question): the fields the aggregation
-/// needs, plus the timestamp used to pick the latest of repeated runs.
+/// needs, plus the recency signals used to pick the newest of repeated runs.
 struct QuestionRun {
     subject: String,
     success: bool,
-    /// End timestamp as parsed RFC3339 epoch seconds; `None` when unknown.
-    epoch: Option<f64>,
+    /// End timestamp as epoch **nanoseconds** (full precision); `None` when the
+    /// result records no end time.
+    epoch_ns: Option<i64>,
+    /// The persister's save counter (`attempts`): a higher counter means the
+    /// run was saved later. The tie-break when timestamps are equal or unknown.
+    attempts: u64,
+    /// Source file path — the final tie-break, so the winner is deterministic
+    /// and independent of HashMap iteration order when everything else ties.
+    path: String,
 }
 
 impl ResultService {
     /// Build the MMLU accuracy ranking from the cached results.
     ///
     /// Only `mmlu`-category results participate. Questions a model ran more
-    /// than once count once (latest run wins); accuracy is correct-over-distinct,
+    /// than once count once (newest run wins); accuracy is correct-over-distinct,
     /// and models below [`MIN_DISTINCT_QUESTIONS`] are listed but unranked.
     pub fn mmlu_ranking(&self) -> MmluRanking {
         // (model, question ID) -> winning run.
@@ -122,23 +132,27 @@ impl ResultService {
                 if c.exercise.is_empty() {
                     continue;
                 }
-                let epoch = c.timestamp.as_deref().and_then(|ts| {
-                    chrono::DateTime::parse_from_rfc3339(ts)
-                        .ok()
-                        .map(|dt| dt.timestamp() as f64)
-                });
+                // A result explicitly marked ungraded carries no verdict —
+                // there is nothing to rank. Results predating the field
+                // (`None`) are not retroactively ungraded.
+                if c.mmlu_graded == Some(false) {
+                    continue;
+                }
+                let epoch_ns = super::parse_epoch_ns(c.timestamp.as_deref());
                 let run = QuestionRun {
                     subject: c.language.clone(),
                     success: c.successful > 0,
-                    epoch,
+                    epoch_ns,
+                    attempts: c.attempts,
+                    path: c.path.clone(),
                 };
                 let key = (c.model.clone(), c.exercise.clone());
-                // Latest run wins; on equal (or missing) timestamps a success
-                // wins, so a re-run never silently downgrades a correct answer
-                // and the choice does not depend on HashMap iteration order.
+                // Newest run wins regardless of correctness or duration;
+                // the comparison is a total order, so the winner never
+                // depends on HashMap iteration order.
                 match runs.get_mut(&key) {
                     Some(existing) => {
-                        if beats(run.epoch, run.success, existing.epoch, existing.success) {
+                        if beats(&run, existing) {
                             *existing = run;
                         }
                     }
@@ -236,12 +250,27 @@ impl ResultService {
     }
 }
 
-/// Whether candidate `(epoch, success)` replaces the current winner.
-fn beats(epoch: Option<f64>, success: bool, cur_epoch: Option<f64>, cur_success: bool) -> bool {
-    match (epoch, cur_epoch) {
-        (Some(e), Some(c)) if e != c => e > c,
-        _ => success && !cur_success,
-    }
+/// Whether candidate replaces current as the winning run for one
+/// (model, question): the newest saved run wins, matching ResultPersister's
+/// MMLU overwrite rule — correctness and duration never decide.
+///
+/// Recency order (delegated to the shared [`super::recency_beats`] so the cache
+/// merge and the ranking cannot drift apart):
+/// 1. Full-precision end timestamp in epoch **nanoseconds**, when both runs have
+///    one and they differ.
+/// 2. The persisted `attempts` counter (higher = saved later) — the tie-break
+///    for equal or unknown timestamps.
+/// 3. Source path, so a full tie resolves deterministically instead of
+///    depending on HashMap iteration order.
+fn beats(candidate: &QuestionRun, current: &QuestionRun) -> bool {
+    super::recency_beats(
+        (
+            candidate.epoch_ns,
+            candidate.attempts,
+            candidate.path.as_str(),
+        ),
+        (current.epoch_ns, current.attempts, current.path.as_str()),
+    )
 }
 
 // =============================================================================
@@ -284,22 +313,65 @@ mod tests {
         assert!(hi_large < hi_small, "larger n must narrow the interval");
     }
 
-    /// Latest run wins; ties break towards success; missing timestamps never
-    /// displace a known-newer run.
+    /// Recency order: full-precision (nanosecond) timestamp first, the attempts
+    /// counter as the tie-break, the source path as the deterministic last resort.
+    /// Correctness and duration never decide.
     #[test]
-    fn latest_run_wins_with_success_breaking_ties() {
-        // Newer epoch replaces older.
-        assert!(beats(Some(2.0), false, Some(1.0), true));
-        assert!(!beats(Some(1.0), true, Some(2.0), false));
-        // Equal (or unknown) timestamps: success replaces failure, not vice versa.
-        assert!(beats(Some(1.0), true, Some(1.0), false));
-        assert!(!beats(Some(1.0), false, Some(1.0), true));
-        // Incomparable timestamps (one side unknown): the success tie-break
-        // still decides, so a missing end_time never downgrades a correct run.
-        assert!(beats(None, true, Some(1.0), false));
-        assert!(!beats(None, false, Some(1.0), true));
-        assert!(beats(Some(1.0), true, None, false));
-        assert!(!beats(Some(1.0), false, None, true));
+    fn recency_order_timestamp_then_attempts_then_path() {
+        let run = |epoch_ns: Option<i64>, success: bool, attempts: u64, path: &str| QuestionRun {
+            subject: "college_biology".to_string(),
+            success,
+            epoch_ns,
+            attempts,
+            path: path.to_string(),
+        };
+
+        // Newer timestamp wins regardless of correctness ...
+        assert!(beats(
+            &run(Some(2), false, 1, "a"),
+            &run(Some(1), true, 1, "b")
+        ));
+        assert!(!beats(
+            &run(Some(1), true, 1, "b"),
+            &run(Some(2), false, 1, "a")
+        ));
+        // ... and sub-second precision is kept: a larger nanosecond stamp beats a
+        // smaller one of the same second (second- or microsecond truncation used to
+        // call close reruns equal).
+        assert!(beats(
+            &run(Some(900), false, 1, "a"),
+            &run(Some(100), true, 1, "b")
+        ));
+
+        // Equal timestamps: the attempts counter decides, correctness does not.
+        assert!(beats(
+            &run(Some(1), false, 2, "a"),
+            &run(Some(1), true, 1, "b")
+        ));
+        assert!(!beats(
+            &run(Some(1), true, 1, "b"),
+            &run(Some(1), false, 2, "a")
+        ));
+        // Unknown timestamps: the attempts counter still decides.
+        assert!(beats(
+            &run(None, true, 2, "a"),
+            &run(Some(1), false, 1, "b")
+        ));
+        assert!(!beats(
+            &run(None, false, 1, "b"),
+            &run(Some(1), true, 2, "a")
+        ));
+
+        // Full tie: the source path decides — in both directions, so neither
+        // correctness nor iteration order can flip the winner.
+        assert!(beats(
+            &run(Some(1), false, 1, "b"),
+            &run(Some(1), true, 1, "a")
+        ));
+        assert!(!beats(
+            &run(Some(1), true, 1, "a"),
+            &run(Some(1), false, 1, "b")
+        ));
     }
 
     // =====================================================================
@@ -472,6 +544,190 @@ mod tests {
         assert_eq!(ranking2.models[0].correct, 0, "latest run decides");
     }
 
+    /// Write one run under `{dir}/{run_dir}/mmlu/` in the named run directory.
+    ///
+    /// Duplicate records for one (model, question) only reach the ranking from
+    /// *different* run directories: the loader keys its cache on
+    /// `{directory}/{language}/{exercise}`, so two files in the same directory
+    /// overwrite each other on disk (and in the cache) before the ranking ever
+    /// sees them.
+    fn write_run_under(dir: &Path, run_dir: &str, r: &AgentResult) {
+        let mmlu_dir = dir.join(run_dir).join(Category::Mmlu.to_string());
+        std::fs::create_dir_all(&mmlu_dir).unwrap();
+        std::fs::write(
+            mmlu_dir.join(format!(
+                "result_direct_{}_{}.json",
+                r.language, r.exercise_name
+            )),
+            serde_json::to_string(r).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Load a service over runs placed in explicit run directories.
+    fn fixture_in(runs: &[(&str, AgentResult)]) -> (ResultService, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (run_dir, r) in runs {
+            write_run_under(dir.path(), run_dir, r);
+        }
+        let service = ResultService::empty(dir.path().to_path_buf());
+        service.load_all_results();
+        (service, dir)
+    }
+
+    /// Regression (newest-result-wins): two runs of one question inside the
+    /// same second — the newest wins even though it is wrong AND slower.
+    ///
+    /// Second-precision timestamp truncation used to collapse `.100` and
+    /// `.900` of the same second onto one epoch, and the success tie-break
+    /// then kept the older correct answer — contradicting ResultPersister's
+    /// MMLU rule that the newest saved run always wins.
+    #[test]
+    fn newer_wrong_and_slower_rerun_wins_within_the_same_second() {
+        let older = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            true,
+            Some("2026-01-01T00:00:00.100+00:00"),
+        );
+        let mut newer = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            false,
+            Some("2026-01-01T00:00:00.900+00:00"),
+        );
+        newer.duration_ms = 60_000; // slower is irrelevant: newest wins
+
+        let (service, _dir) = fixture_in(&[("direct-m", older), ("pi-m", newer)]);
+        let ranking = service.mmlu_ranking();
+
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(ranking.models[0].questions, 1, "deduplicated to one run");
+        assert_eq!(
+            ranking.models[0].correct, 0,
+            "the newer (wrong, slower) run must win regardless of correctness or speed"
+        );
+    }
+
+    /// Exact timestamp tie: the persisted `attempts` counter decides — a
+    /// higher counter is the later save, even when it carries the wrong
+    /// answer. Mirrors ResultPersister, which increments attempts on every
+    /// MMLU overwrite.
+    #[test]
+    fn exact_timestamp_tie_breaks_towards_the_higher_attempts_counter() {
+        const T: &str = "2026-01-01T00:00:00.500+00:00";
+        let mut first_save = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            true,
+            Some(T),
+        );
+        first_save.attempts = 1;
+        let mut second_save = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            false,
+            Some(T),
+        );
+        second_save.attempts = 2;
+
+        let (service, _dir) = fixture_in(&[("direct-m", first_save), ("pi-m", second_save)]);
+        let ranking = service.mmlu_ranking();
+
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(ranking.models[0].questions, 1);
+        assert_eq!(
+            ranking.models[0].correct, 0,
+            "attempts=2 is the later save and must win the tie"
+        );
+    }
+
+    /// Full tie (identical end timestamp, identical attempts): the winner is
+    /// resolved deterministically by source path and is stable across
+    /// independent cache loads — never a coin flip from HashMap iteration
+    /// order, and never decided by correctness either way.
+    #[test]
+    fn full_tie_resolves_deterministically_by_source_path() {
+        const T: &str = "2026-01-01T00:00:00.500+00:00";
+        let correct = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            true,
+            Some(T),
+        );
+        let wrong = mmlu_run(
+            "m",
+            "college_biology",
+            "college_biology-0001",
+            false,
+            Some(T),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_run_under(dir.path(), "direct-m", &correct);
+        write_run_under(dir.path(), "pi-m", &wrong);
+
+        // "pi-m" sorts after "direct-m", so the pi-m run wins — wrong or not.
+        // Every independent load must reach the same verdict.
+        for attempt in 0..5 {
+            let service = ResultService::empty(dir.path().to_path_buf());
+            service.load_all_results();
+            let ranking = service.mmlu_ranking();
+            assert_eq!(ranking.models.len(), 1, "load {attempt}");
+            assert_eq!(ranking.models[0].questions, 1, "load {attempt}");
+            assert_eq!(
+                ranking.models[0].correct, 0,
+                "the path tie-break must be stable across loads (load {attempt})"
+            );
+        }
+    }
+
+    /// Backward compatibility: a result file written before `attempts`,
+    /// `mmlu_graded` and the seed fields existed still deserializes, loads,
+    /// and counts — every missing field falls back to its serde default.
+    #[test]
+    fn legacy_mmlu_result_without_attempts_or_graded_field_still_counts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mmlu_dir = dir.path().join("direct-m").join(Category::Mmlu.to_string());
+        std::fs::create_dir_all(&mmlu_dir).unwrap();
+        std::fs::write(
+            mmlu_dir.join("result_direct_college_biology_college_biology-9001.json"),
+            r#"{
+                "category": "mmlu",
+                "exerciseName": "college_biology-9001",
+                "language": "college_biology",
+                "success": true,
+                "duration": 1.5,
+                "model": "m",
+                "startTime": "2025-06-01T10:00:00+00:00",
+                "endTime": "2025-06-01T10:00:02+00:00"
+            }"#,
+        )
+        .unwrap();
+
+        let service = ResultService::empty(dir.path().to_path_buf());
+        service.load_all_results();
+        let ranking = service.mmlu_ranking();
+
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(ranking.models[0].questions, 1);
+        assert_eq!(ranking.models[0].correct, 1);
+
+        // The cached attempts fell back to the serde default, not 0.
+        let cached = recover_poisoned(service.cached_results.read());
+        let entry = cached
+            .values()
+            .find(|c| c.exercise == "college_biology-9001")
+            .expect("legacy result loaded");
+        assert_eq!(entry.attempts, 1);
+        assert_eq!(entry.mmlu_graded, None, "legacy verdict stays unknown");
+    }
+
     /// The per-subject breakdown aggregates the model's distinct questions by
     /// subject, with accuracy and count.
     #[test]
@@ -513,6 +769,29 @@ mod tests {
         assert_eq!(bio.questions, 4);
         assert_eq!(bio.correct, 3);
         assert!((bio.accuracy - 0.75).abs() < 1e-9);
+    }
+
+    /// A result explicitly marked ungraded (`mmlu_graded == Some(false)`) is
+    /// excluded from the ranking even when it says `success`, while graded
+    /// results and legacy results (field absent → `None`) are included.
+    #[test]
+    fn ungraded_results_are_excluded_from_the_ranking() {
+        let mut graded = mmlu_run("m", "college_biology", "college_biology-0001", true, None);
+        graded.mmlu_graded = Some(true);
+        let mut ungraded = mmlu_run("m", "college_biology", "college_biology-0002", true, None);
+        ungraded.mmlu_graded = Some(false);
+        // Legacy: no verdict field at all — not retroactively ungraded.
+        let legacy = mmlu_run("m", "college_biology", "college_biology-0003", true, None);
+        assert_eq!(legacy.mmlu_graded, None);
+
+        let (service, _dir) = fixture(&[graded, ungraded, legacy]);
+        let ranking = service.mmlu_ranking();
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(
+            ranking.models[0].questions, 2,
+            "the ungraded result is excluded; graded and legacy both count"
+        );
+        assert_eq!(ranking.models[0].correct, 2);
     }
 
     /// Non-MMLU results never enter the ranking, whatever their success.

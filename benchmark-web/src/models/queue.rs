@@ -72,20 +72,79 @@ impl BenchmarkQueue {
     pub fn poll_next(&self) -> Option<BenchmarkQueueItem> {
         let mut data = recover_poisoned(self.data.lock());
         if let Some(mut item) = data.inner.pop_front() {
-            item.status = QueueItemStatus::RUNNING;
-            // Update all_items so get_all_items() reflects RUNNING status
-            for existing in data.all_items.iter_mut() {
-                if existing.id == item.id {
-                    *existing = item.clone();
-                    break;
-                }
-            }
-            // Track the item by ID so multiple parallel workers can coexist
-            data.current_items.insert(item.id.clone(), item.clone());
+            Self::mark_running(&mut data, &mut item);
             Some(item)
         } else {
             None
         }
+    }
+
+    /// Poll the next item the global worker lane may run: every pending item
+    /// except the MMLU items carrying a per-run concurrency override (both
+    /// `mmlu_parallelism` and `mmlu_batch_id` set). Override items are
+    /// dispatched by the processor's MMLU lane under a batch-scoped semaphore,
+    /// so the global lane must not consume them; an override item missing its
+    /// batch id falls back to the global lane (it cannot key a batch
+    /// semaphore).
+    pub fn poll_next_global(&self) -> Option<BenchmarkQueueItem> {
+        let mut data = recover_poisoned(self.data.lock());
+        let pos = data
+            .inner
+            .iter()
+            .position(|item| !item.is_mmlu_override())?;
+        let mut item = data.inner.remove(pos).expect("position found above");
+        Self::mark_running(&mut data, &mut item);
+        Some(item)
+    }
+
+    /// Poll one specific pending item by id (removes it from the pending queue
+    /// and marks it RUNNING). Returns `None` when no pending item carries the
+    /// id — e.g. it was cancelled or already dispatched between a peek and
+    /// this call.
+    pub fn poll_by_id(&self, item_id: &str) -> Option<BenchmarkQueueItem> {
+        let mut data = recover_poisoned(self.data.lock());
+        let pos = data.inner.iter().position(|item| item.id == item_id)?;
+        let mut item = data.inner.remove(pos).expect("position found above");
+        Self::mark_running(&mut data, &mut item);
+        Some(item)
+    }
+
+    /// The pending MMLU items carrying a concurrency override, in queue order:
+    /// `(item id, batch id, permits)`. Exactly the items
+    /// [`Self::poll_next_global`] skips — the two lanes are complementary.
+    pub fn pending_mmlu_overrides(&self) -> Vec<(String, String, u8)> {
+        let data = recover_poisoned(self.data.lock());
+        data.inner
+            .iter()
+            .filter_map(|item| {
+                if !item.is_mmlu_override() {
+                    return None;
+                }
+                Some((
+                    item.id.clone(),
+                    item.mmlu_batch_id
+                        .clone()
+                        .expect("override implies batch id"),
+                    item.mmlu_parallelism.expect("override implies permits"),
+                ))
+            })
+            .collect()
+    }
+
+    /// Mark a just-polled item RUNNING in all three views (`all_items` and
+    /// `current_items` included). The caller holds the lock and has already
+    /// removed the item from `inner`.
+    fn mark_running(data: &mut InnerQueue, item: &mut BenchmarkQueueItem) {
+        item.status = QueueItemStatus::RUNNING;
+        // Update all_items so get_all_items() reflects RUNNING status
+        for existing in data.all_items.iter_mut() {
+            if existing.id == item.id {
+                *existing = item.clone();
+                break;
+            }
+        }
+        // Track the item by ID so multiple parallel workers can coexist
+        data.current_items.insert(item.id.clone(), item.clone());
     }
 
     /// Complete a specific item by ID (matches Java completeCurrent).
@@ -383,5 +442,116 @@ mod tests {
             .find(|i| i.id == first.id)
             .expect("first item");
         assert_eq!(finished.status, QueueItemStatus::COMPLETED);
+    }
+
+    /// An MMLU item with a concurrency override + batch id, built the way the
+    /// scheduler builds them.
+    fn mmlu_override_item(exercise: &str, batch: &str, permits: u8) -> BenchmarkQueueItem {
+        BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            exercise.to_string(),
+            false,
+            benchmark_types::Category::Mmlu,
+        )
+        .with_mmlu_batch_id(Some(batch.to_string()))
+        .with_mmlu_parallelism(Some(permits))
+    }
+
+    fn plain_item(exercise: &str) -> BenchmarkQueueItem {
+        BenchmarkQueueItem::new(
+            "pi".to_string(),
+            "m".to_string(),
+            None,
+            "python".to_string(),
+            exercise.to_string(),
+            false,
+        )
+    }
+
+    /// The global lane skips MMLU override items and keeps the relative order
+    /// of everything else; the override items stay pending for the MMLU lane.
+    #[test]
+    fn poll_next_global_skips_override_items_preserving_order() {
+        let queue = BenchmarkQueue::new();
+        queue.add(plain_item("global-1"));
+        queue.add(mmlu_override_item("mmlu-1", "batch-a", 4));
+        queue.add(plain_item("global-2"));
+        queue.add(mmlu_override_item("mmlu-2", "batch-a", 4));
+
+        let first = queue.poll_next_global().expect("global-1");
+        assert_eq!(first.exercise, "global-1");
+        let second = queue.poll_next_global().expect("global-2");
+        assert_eq!(second.exercise, "global-2", "FIFO order among global items");
+        assert!(
+            queue.poll_next_global().is_none(),
+            "only override items remain pending"
+        );
+
+        // Both override items are still pending (never marked RUNNING by the
+        // global lane) and visible to the MMLU lane's scan.
+        let pending = queue.get_pending_items();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|i| i.is_mmlu_override()));
+        let overrides = queue.pending_mmlu_overrides();
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0].1, "batch-a");
+        assert_eq!(overrides[0].2, 4);
+    }
+
+    /// An override item missing its batch id is not an override item: the
+    /// global lane runs it (it can never key a batch semaphore).
+    #[test]
+    fn override_item_without_batch_id_falls_back_to_global_lane() {
+        let queue = BenchmarkQueue::new();
+        let orphan = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "mmlu-orphan".to_string(),
+            false,
+            benchmark_types::Category::Mmlu,
+        )
+        .with_mmlu_parallelism(Some(4)); // no batch id
+        queue.add(orphan);
+
+        assert!(!queue
+            .get_all_items()
+            .into_iter()
+            .next()
+            .expect("item")
+            .is_mmlu_override());
+        let polled = queue.poll_next_global().expect("orphan dispatched");
+        assert_eq!(polled.exercise, "mmlu-orphan");
+        assert!(queue.pending_mmlu_overrides().is_empty());
+    }
+
+    /// poll_by_id dispatches exactly the named pending item and reports
+    /// false-y for ids that are unknown or already gone.
+    #[test]
+    fn poll_by_id_polls_exactly_the_named_item() {
+        let queue = BenchmarkQueue::new();
+        queue.add(plain_item("keep"));
+        queue.add(mmlu_override_item("mmlu-x", "batch-b", 2));
+        let target = queue
+            .get_pending_items()
+            .into_iter()
+            .find(|i| i.exercise == "mmlu-x")
+            .expect("target");
+
+        let polled = queue.poll_by_id(&target.id).expect("polled");
+        assert_eq!(polled.id, target.id);
+        assert_eq!(polled.status, QueueItemStatus::RUNNING);
+        // The other item is untouched and still pending.
+        let remaining = queue.get_pending_items();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].exercise, "keep");
+
+        // Second poll by the same id: gone.
+        assert!(queue.poll_by_id(&target.id).is_none());
+        assert!(queue.poll_by_id("no-such-id").is_none());
     }
 }

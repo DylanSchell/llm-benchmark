@@ -5,7 +5,10 @@ mod assets;
 pub mod cluster;
 mod config;
 mod metrics;
-mod models;
+/// Data models (sessions, queue items, statuses). Public so integration tests
+/// and downstream tooling can name them; nothing here owns behaviour beyond
+/// the plain data operations the dashboard needs.
+pub mod models;
 pub mod routes;
 pub mod services;
 

@@ -590,6 +590,7 @@ mod tests {
             (Category::Polyglot, None),
             (Category::Aoc2015, Some("category=aoc2015")),
             (Category::Sweb, Some("category=sweb")),
+            (Category::Mmlu, Some("category=mmlu")),
         ] {
             let item = BenchmarkQueueItem::with_category(
                 "pi".to_string(),
@@ -612,7 +613,11 @@ mod tests {
             match expected_link {
                 Some(link) => assert!(html.contains(link), "missing {link} link for {category}"),
                 None => {
-                    assert!(!html.contains("category=aoc2015") && !html.contains("category=sweb"))
+                    assert!(
+                        !html.contains("category=aoc2015")
+                            && !html.contains("category=sweb")
+                            && !html.contains("category=mmlu")
+                    )
                 }
             }
         }

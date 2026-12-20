@@ -21,6 +21,14 @@ pub struct BenchmarkSession {
     pub category: benchmark_types::Category,
     /// AoC seed user (drives input generation). Only used for `Aoc2015` runs.
     pub aoc_user: Option<String>,
+    /// MMLU sampling seed: the seed of the stratified draw that produced this
+    /// session's question. Only used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_seed: Option<u64>,
+    /// Number of few-shot exemplars the MMLU prompt carries (0 or 5). Only
+    /// used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_shots: Option<u8>,
     /// Pi thinking level: off, minimal, low, medium, high, xhigh (optional)
     pub thinking_level: Option<String>,
     pub exercise_name: Option<String>,
@@ -90,6 +98,8 @@ impl BenchmarkSession {
             model,
             category,
             aoc_user: None,
+            mmlu_seed: None,
+            mmlu_shots: None,
             thinking_level,
             exercise_name,
             retry,
@@ -119,6 +129,18 @@ impl BenchmarkSession {
         self.aoc_user = user;
         self
     }
+
+    /// Set the MMLU sampling seed (builder-style).
+    pub fn with_mmlu_seed(mut self, seed: Option<u64>) -> Self {
+        self.mmlu_seed = seed;
+        self
+    }
+
+    /// Set the MMLU few-shot count (builder-style).
+    pub fn with_mmlu_shots(mut self, shots: Option<u8>) -> Self {
+        self.mmlu_shots = shots;
+        self
+    }
 }
 
 impl Clone for BenchmarkSession {
@@ -130,6 +152,8 @@ impl Clone for BenchmarkSession {
             model: self.model.clone(),
             category: self.category,
             aoc_user: self.aoc_user.clone(),
+            mmlu_seed: self.mmlu_seed,
+            mmlu_shots: self.mmlu_shots,
             thinking_level: self.thinking_level.clone(),
             exercise_name: self.exercise_name.clone(),
             retry: self.retry,
@@ -248,5 +272,38 @@ impl BenchmarkSession {
             .lock()
             .map(|v| v.join(""))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MMLU params default to `None` on a fresh session and survive the
+    /// builders and `Clone` (the queue processor copies sessions through both).
+    #[test]
+    fn mmlu_params_default_set_and_clone() {
+        let session = BenchmarkSession::new(
+            "direct".to_string(),
+            vec!["college_biology".to_string()],
+            "m".to_string(),
+            None,
+            Some("college_biology-0001".to_string()),
+            false,
+            300_000,
+        );
+        assert_eq!(session.mmlu_seed, None);
+        assert_eq!(session.mmlu_shots, None);
+
+        let session = session
+            .with_category_value(benchmark_types::Category::Mmlu)
+            .with_mmlu_seed(Some(7))
+            .with_mmlu_shots(Some(5));
+        assert_eq!(session.mmlu_seed, Some(7));
+        assert_eq!(session.mmlu_shots, Some(5));
+
+        let cloned = session.clone();
+        assert_eq!(cloned.mmlu_seed, Some(7));
+        assert_eq!(cloned.mmlu_shots, Some(5));
     }
 }

@@ -23,6 +23,22 @@ pub struct BenchmarkService {
     exercise_runner: ExerciseRunner,
 }
 
+/// The outcome of scheduling one MMLU run.
+///
+/// The seed is the draw's seed — the one the form gave, or the fresh one the
+/// service generated when the form left it blank. It is reported even when
+/// every drawn question was skipped and `items` is empty, so a scheduled run
+/// is always reproducible from its reported seed alone (the previous response
+/// shape fell back to 0 whenever no item came back).
+#[derive(Debug)]
+pub struct MmluScheduleResult {
+    /// The seed the draw used (generated when the form left it blank).
+    pub seed: u64,
+    /// The queue items the schedule produced (empty when every question was
+    /// skipped — already completed, or already queued).
+    pub items: Vec<BenchmarkQueueItem>,
+}
+
 impl BenchmarkService {
     /// Create a new BenchmarkService.
     pub fn new(
@@ -129,6 +145,40 @@ impl BenchmarkService {
     ) -> Vec<BenchmarkQueueItem> {
         self.queue_processor
             .schedule_sweb(agent_name, instances, model, thinking_level, retry)
+    }
+
+    /// Schedule an MMLU run: draw `n` questions from the frozen test pool
+    /// with the seeded stratified sampler and queue one direct item per
+    /// question. A blank (`None`) seed generates a fresh one and records it
+    /// on every item — and therefore on every saved result — so the draw the
+    /// run made stays reproducible; the generated seed is reported even when
+    /// every question is skipped and no item is queued.
+    ///
+    /// `parallelism` is the per-run concurrency override: `Some(p)` gives the
+    /// batch its own batch-scoped semaphore with `p` permits (which may
+    /// exceed the global queue parallelism); `None` leaves the batch on the
+    /// global semaphore.
+    pub fn schedule_mmlu(
+        &self,
+        model: String,
+        n: usize,
+        shots: u8,
+        seed: Option<u64>,
+        retry: bool,
+        parallelism: Option<u8>,
+    ) -> MmluScheduleResult {
+        let seed = seed.unwrap_or_else(crate::services::queue_processor::generate_mmlu_seed);
+        let questions =
+            benchmark_mmlu::stratified_sample(benchmark_mmlu::test_questions(), n, seed);
+        let items = self.queue_processor.schedule_mmlu_with_parallelism(
+            questions,
+            model,
+            shots,
+            seed,
+            retry,
+            parallelism,
+        );
+        MmluScheduleResult { seed, items }
     }
 
     /// Cancel a queue item.
@@ -421,5 +471,132 @@ impl BenchmarkService {
     pub async fn cleanup_containers(&self) {
         info!("Cleaning up Docker containers...");
         self.exercise_runner.cleanup_all_containers().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::benchmark_executor::{BenchmarkExecutor, ExecutorConfig};
+    use crate::services::queue_processor::{QueueConfig, MMLU_AGENT};
+    use benchmark_types::config::Config;
+    use benchmark_types::util::result_directory;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// A BenchmarkService whose executor is hermetic: the config names an
+    /// explicit inference endpoint (no startup probing) and results are
+    /// redirected into a temp dir.
+    async fn test_service(results_dir: &Path) -> BenchmarkService {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.yaml");
+        fs::write(
+            &config_path,
+            "inference_endpoint: \"http://127.0.0.1:9/v1\"\n",
+        )
+        .unwrap();
+        let executor = BenchmarkExecutor::new(ExecutorConfig {
+            config_path: config_path.to_str().unwrap().to_string(),
+            results_dir_override: Some(results_dir.to_path_buf()),
+            web_port: 0,
+        })
+        .await
+        .expect("hermetic executor construction");
+        let result_service = ResultService::empty(results_dir.to_path_buf());
+        let queue_processor = QueueProcessor::new(
+            SessionManager::new(),
+            result_service.clone(),
+            Arc::new(executor),
+            ExerciseRunner::new(Arc::new(Config::default())),
+            QueueConfig { parallelism: 1 },
+        );
+        BenchmarkService::new(
+            SessionManager::new(),
+            queue_processor,
+            result_service,
+            ExerciseRunner::new(Arc::new(Config::default())),
+        )
+    }
+
+    /// A saved MMLU result under the `direct` agent namespace, the way the
+    /// executor writes it.
+    fn write_mmlu_result(results_dir: &Path, subject: &str, exercise: &str, success: bool) {
+        let dir = results_dir
+            .join(result_directory(MMLU_AGENT, "m"))
+            .join("mmlu");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("result_{MMLU_AGENT}_{subject}_{exercise}.json")),
+            format!(
+                r#"{{"success": {}, "category": "mmlu", "language": "{}", "exerciseName": "{}"}}"#,
+                success, subject, exercise
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Requirement (4): when every drawn question is skipped (all already
+    /// completed), the schedule produces no items — but the resolved seed must
+    /// still be reported. It must never fall back to 0.
+    #[tokio::test]
+    async fn schedule_mmlu_reports_seed_when_all_questions_skipped() {
+        let results = tempdir().expect("tempdir");
+        let service = test_service(results.path()).await;
+        let seed = 4242u64;
+        let n = 5usize;
+
+        // The sampler is deterministic per seed, so we can learn which
+        // questions the service will draw and pre-complete all of them.
+        let sampled = benchmark_mmlu::stratified_sample(benchmark_mmlu::test_questions(), n, seed);
+        assert!(!sampled.is_empty(), "the sampler should draw {n} questions");
+        for q in &sampled {
+            write_mmlu_result(results.path(), &q.subject, &q.id, true);
+        }
+
+        let result = service.schedule_mmlu("m".to_string(), n, 0, Some(seed), false, None);
+        assert!(
+            result.items.is_empty(),
+            "every drawn question is completed, so nothing is queued"
+        );
+        assert_eq!(
+            result.seed, seed,
+            "the resolved seed is reported even with no items — never 0"
+        );
+    }
+
+    /// A blank seed generates one; the returned seed is exactly the generated
+    /// seed recorded on the queued items (not 0, not a different value).
+    #[tokio::test]
+    async fn schedule_mmlu_generated_seed_matches_recorded_items() {
+        let results = tempdir().expect("tempdir");
+        let service = test_service(results.path()).await;
+
+        let result = service.schedule_mmlu("m".to_string(), 5, 0, None, false, None);
+        assert!(!result.items.is_empty());
+        let recorded = result.items[0].mmlu_seed.expect("seed recorded on items");
+        assert_eq!(
+            result.seed, recorded,
+            "the reported seed is the generated one on the items"
+        );
+    }
+
+    /// The per-run parallelism override and the batch id are threaded from the
+    /// service call onto every queued item.
+    #[tokio::test]
+    async fn schedule_mmlu_threads_parallelism_and_batch_id() {
+        let results = tempdir().expect("tempdir");
+        let service = test_service(results.path()).await;
+
+        let result = service.schedule_mmlu("m".to_string(), 3, 0, Some(7), false, Some(4));
+        assert_eq!(result.items.len(), 3);
+        let mut batch_ids = std::collections::HashSet::new();
+        for item in &result.items {
+            assert_eq!(item.mmlu_parallelism, Some(4));
+            let batch = item.mmlu_batch_id.as_deref().expect("batch id");
+            assert!(uuid::Uuid::parse_str(batch).is_ok(), "uuid batch id");
+            batch_ids.insert(batch.to_string());
+        }
+        assert_eq!(batch_ids.len(), 1, "one schedule = one batch id");
     }
 }

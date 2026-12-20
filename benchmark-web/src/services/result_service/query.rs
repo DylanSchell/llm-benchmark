@@ -128,6 +128,7 @@ impl ResultService {
             let label = match c.as_str() {
                 "aoc2015" => "AoC 2015".to_string(),
                 "sweb" => "SWE-bench Lite".to_string(),
+                "mmlu" => "MMLU".to_string(),
                 "polyglot" => "Exercism / Polyglot".to_string(),
                 other => other.to_string(),
             };
@@ -298,13 +299,20 @@ impl ResultService {
 
         // Extract duration from cached results and calculate tokens/sec
         for result in &mut results {
-            // Look up the cached result to get duration
-            // Cache key format: {directory}/{language}/{exercise}
-            // where directory = {agent}-{model} (internal implementation detail, NOT exposed in URLs).
-            // For category-namespaced results (e.g. {agent}-{model}/aoc2015/) the run
-            // directory must be derived, not the immediate parent (which is the category).
+            // Look up the cached result to get duration.
+            // Cache key: legacy `{directory}/{language}/{exercise}` for non-MMLU,
+            // category-qualified `{directory}/{language}/{exercise}/mmlu` for MMLU
+            // (see `cache_key_for`). `directory` = {agent}-{model} (internal
+            // implementation detail, NOT exposed in URLs). For category-namespaced
+            // results (e.g. {agent}-{model}/aoc2015/) the run directory must be
+            // derived, not the immediate parent (which is the category).
             let directory = Self::derive_run_directory(std::path::Path::new(&result.path));
-            let cache_key = format!("{}/{}/{}", directory, result.language, result.exercise);
+            let cache_key = super::cache_key_for(
+                &directory,
+                &result.language,
+                &result.exercise,
+                &result.category,
+            );
             if let Some(cached) = recover_poisoned(self.cached_results.read()).get(&cache_key) {
                 if let Some(single_result) = cached.results.first() {
                     if let Some(dur_str) = single_result.get("duration") {
@@ -331,10 +339,11 @@ impl ResultService {
         results
     }
 
-    /// Get a result by its cache key (directory/language/exercise).
+    /// Get a result by its cache key. The legacy directory/language/exercise
+    /// spelling remains accepted for MMLU as well as for older categories.
     pub fn get_result_by_key(&self, key: &str) -> Option<HashMap<String, String>> {
         let cached = recover_poisoned(self.cached_results.read());
-        cached.get(key).map(Self::to_metadata_map)
+        super::cached_result_by_key(&cached, key).map(Self::to_metadata_map)
     }
 
     /// Get trace content for a result identified by its public fields, rather than by
@@ -357,7 +366,7 @@ impl ResultService {
                         && c.language == language
                         && c.exercise == exercise
                 })
-                .map(|c| format!("{}/{}/{}", c.directory, c.language, c.exercise))
+                .map(|c| super::cache_key_for(&c.directory, &c.language, &c.exercise, &c.category))
         };
         match key {
             Some(key) => self.get_trace_content(&key),
@@ -376,7 +385,7 @@ impl ResultService {
     /// Otherwise, if a JSONL trace file exists, generates the HTML via 'pi --export'.
     pub fn get_trace_content(&self, key: &str) -> Result<Option<String>> {
         let cached = recover_poisoned(self.cached_results.read());
-        let cached_result = match cached.get(key) {
+        let cached_result = match super::cached_result_by_key(&cached, key) {
             Some(c) => c,
             None => {
                 info!("TRACE MISS: No cached result for key='{}'", key);
@@ -588,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn mmlu_category_has_a_human_readable_label() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp
+            .path()
+            .join(result_directory("direct", "m"))
+            .join("mmlu");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("result_direct_college_biology_college_biology-0001.json"),
+            r#"{"success": true, "category": "mmlu", "language": "college_biology",
+                "exerciseName": "college_biology-0001", "model": "m", "duration": 1.0}"#,
+        )
+        .unwrap();
+        let service = ResultService::empty(tmp.path().to_path_buf());
+        service.load_all_results();
+        assert_eq!(
+            service.get_categories().get("mmlu").map(String::as_str),
+            Some("MMLU")
+        );
+    }
+
+    #[test]
     fn result_url_percent_encodes_model_slashes() {
         assert_eq!(
             result_url(
@@ -743,5 +774,51 @@ mod tests {
             Category::Polyglot,
             dir
         ));
+    }
+
+    /// The duration lookup must find an MMLU result under its category-qualified
+    /// cache key - the same key `load_all_results` inserted it under - so the
+    /// list/detail projection still shows its duration after category-aware
+    /// identity landed.
+    #[test]
+    fn mmlu_result_duration_is_found_under_the_category_qualified_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let run_dir = dir.join(result_directory("direct", "m")).join("mmlu");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("result_direct_college_biology_college_biology-0001.json"),
+            r#"{"category": "mmlu", "exerciseName": "college_biology-0001",
+                "language": "college_biology", "success": true, "model": "m",
+                "duration": 2.5, "endTime": "2026-01-01T00:00:02.500000000+00:00"}"#,
+        )
+        .unwrap();
+
+        let service = ResultService::empty(dir.to_path_buf());
+        service.load_all_results();
+
+        let results = service.list_individual_results(
+            None,
+            None,
+            None,
+            Some("college_biology-0001"),
+            false,
+            None,
+        );
+        assert_eq!(results.len(), 1, "the MMLU result must be listed");
+        let r = &results[0];
+        assert_eq!(r.category, "mmlu");
+        assert!(
+            r.duration.is_some(),
+            "the duration lookup must find the MMLU result under its category-qualified key"
+        );
+        assert_eq!(r.sort_duration, Some(2.5));
+
+        // The old opaque-key API remains usable even though MMLU entries are
+        // stored under a category-qualified internal key.
+        let legacy = service
+            .get_result_by_key("direct-m/college_biology/college_biology-0001")
+            .expect("legacy MMLU cache-key lookup");
+        assert_eq!(legacy.get("agent").map(String::as_str), Some("direct"));
     }
 }

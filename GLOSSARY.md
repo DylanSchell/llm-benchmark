@@ -21,8 +21,10 @@ the MMLU category — one question, one run, one result.
 ## MMLU exemplar
 
 A solved MMLU question drawn from the dev split (5 per subject), used only to
-build few-shot prompts. Exemplars never appear in the question pool and are
-never run or scored.
+build few-shot prompts. Dev rows are used only as prompt exemplars: they are
+not added to or sampled from the test question pool, and are never run or
+scored. Upstream question text may duplicate across subjects, and split-local
+IDs must not be treated as globally unique.
 
 ## MMLU shots
 
