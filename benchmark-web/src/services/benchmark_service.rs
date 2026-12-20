@@ -310,6 +310,13 @@ impl BenchmarkService {
             .calculate_scores(language, agent, model, exercise, quick_only, category)
     }
 
+    /// Get the MMLU accuracy ranking: models ranked by correctness over
+    /// distinct completed MMLU questions, with the eligibility floor applied.
+    /// MMLU has no speed/token scoring; this is its only ranking view.
+    pub fn get_mmlu_ranking(&self) -> crate::services::result_service::mmlu::MmluRanking {
+        self.result_service.mmlu_ranking()
+    }
+
     /// Get aggregated model scores for one category.
     ///
     /// The success-rate denominator is the complete expected set of the
