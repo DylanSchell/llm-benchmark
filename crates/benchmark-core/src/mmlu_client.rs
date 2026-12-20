@@ -437,10 +437,7 @@ mod tests {
         }
         let mut content_length = 0usize;
         for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .map(|(a, b)| (a, b))
-                .unwrap_or(("", ""));
+            let (name, value) = line.split_once(':').unwrap_or(("", ""));
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse().unwrap_or(0),
                 "authorization" => {

@@ -650,7 +650,7 @@ impl BenchmarkExecutor {
                 // The token fired mid-request: the tail of `execute` moves the
                 // session to CANCELLED (the token is cancelled by definition).
                 session.emit_output("Benchmark cancelled\n");
-                return Ok(());
+                Ok(())
             }
             Err(e) => {
                 // Transport/protocol failure: not graded, nothing saved, the
@@ -660,7 +660,7 @@ impl BenchmarkExecutor {
                 session.set_error_message(&msg);
                 session.emit_output(&format!("MMLU run failed: {msg}\n"));
                 error!("{msg}");
-                return Ok(());
+                Ok(())
             }
             Ok(reply) => {
                 // Inline grading: success means correct; an unparseable reply
@@ -696,7 +696,7 @@ impl BenchmarkExecutor {
                 // A graded-wrong answer is a measurement, not a failure: the
                 // session completes either way.
                 session.status = RunStatus::COMPLETED;
-                return Ok(());
+                Ok(())
             }
         }
     }
