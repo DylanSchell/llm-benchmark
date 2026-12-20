@@ -44,6 +44,10 @@ pub struct Config {
     #[serde(default)]
     pub sweb: SwebConfig,
 
+    /// MMLU direct-endpoint runs (no sandbox container).
+    #[serde(default)]
+    pub mmlu: MmluConfig,
+
     #[serde(default)]
     pub output: OutputConfig,
 
@@ -200,6 +204,29 @@ fn default_sweb_image_tag() -> String {
     "latest".to_string()
 }
 
+/// Settings for MMLU runs. MMLU questions are answered by direct
+/// OpenAI-compatible chat-completions calls — seconds-scale, not
+/// container-scale — so they get their own timeout budget instead of
+/// `docker.timeout`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MmluConfig {
+    /// Seconds allowed for a single MMLU chat-completion request. Default 300.
+    #[serde(default = "default_mmlu_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+}
+
+impl Default for MmluConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_secs: default_mmlu_request_timeout_secs(),
+        }
+    }
+}
+
+fn default_mmlu_request_timeout_secs() -> u64 {
+    300
+}
+
 fn default_sweb_eval_timeout() -> u64 {
     1800
 }
@@ -289,6 +316,7 @@ impl Default for Config {
             parallelism: default_parallelism(),
             docker: DockerConfig::default(),
             sweb: SwebConfig::default(),
+            mmlu: MmluConfig::default(),
             output: OutputConfig::default(),
             model: None,
             inference_endpoint: None,

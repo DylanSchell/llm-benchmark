@@ -1,0 +1,409 @@
+//! MMLU (Measuring Massive Multitask Language Understanding) question pool,
+//! sampling and grading, vendored as a library.
+//!
+//! The dataset is the frozen `cais/mmlu` release (MIT license, unchanged since
+//! 2020). Unlike Exercism tracks, its content IS committed: see
+//! `docs/adr/0001-commit-mmlu-dataset.md`. The committed JSONL is
+//! load-bearing benchmark content — the hash verification test is the guard
+//! against accidental edits.
+//!
+//! This module currently exposes the frozen pure contract (question model,
+//! prompt builder, answer parser, seeded stratified sampler). The dataset
+//! loading (embedded JSONL + pool accessors) lives alongside it and is owned
+//! by the dataset workstream.
+
+use serde::{Deserialize, Serialize};
+
+/// A single MMLU question: the unit queued, run and scored in the `mmlu`
+/// category. One question → one queue item → one result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MmluQuestion {
+    /// Stable pool-wide identifier, `{subject}-{index}` (e.g.
+    /// `college_biology-0042`). Used as the queue item's exercise value and
+    /// in the result filename.
+    pub id: String,
+    /// Subject slug, e.g. `college_biology`. Carried in the queue item's
+    /// `language` field so the dashboard can group by subject.
+    pub subject: String,
+    /// The question text.
+    pub question: String,
+    /// The four answer choices, in order (A, B, C, D).
+    pub choices: [String; 4],
+    /// The correct choice index: 0 = A … 3 = D.
+    pub answer: u8,
+}
+
+impl MmluQuestion {
+    /// The correct letter: `A`…`D`.
+    pub fn answer_letter(&self) -> char {
+        (b'A' + self.answer) as char
+    }
+}
+
+/// Build the MMLU prompt for `question`.
+///
+/// Zero-shot when `exemplars` is empty; the paper-standard format otherwise:
+/// a subject header, then each exemplar as a solved Q/A pair, then the target
+/// question with lettered choices and a trailing `Answer:` the model completes.
+/// The format is frozen: answer extraction (and any future prompt tuning) is
+/// tuned against this exact shape.
+pub fn build_prompt(question: &MmluQuestion, exemplars: &[&MmluQuestion]) -> String {
+    let mut prompt = String::new();
+    if let Some(first) = exemplars.first() {
+        prompt.push_str(&format!(
+            "The following are multiple choice questions (with answers) about {}.\n\n",
+            first.subject
+        ));
+    }
+    for ex in exemplars {
+        prompt.push_str(&format!(
+            "{}\nAnswer: {}\n\n",
+            ex.question,
+            ex.answer_letter()
+        ));
+    }
+    prompt.push_str(&format!("{}\n", question.question));
+    for (i, choice) in question.choices.iter().enumerate() {
+        prompt.push_str(&format!("{}. {}\n", (b'A' + i as u8) as char, choice));
+    }
+    prompt.push_str("Answer:");
+    prompt
+}
+
+/// Extract the model's chosen letter from a chat-completion response.
+///
+/// Tolerant, in priority order:
+/// 1. the first standalone `A`–`D` token following the last occurrence of
+///    `answer` (any case); tokens are split on non-alphanumerics, so
+///    "The answer is (B) because…" and "Answer: C" both resolve, while a
+///    letter embedded in a word ("complex") does not;
+/// 2. a lone `A`–`D` (optionally parenthesised or followed by `)`) on the
+///    last non-empty line.
+///
+/// Returns `None` when no letter can be extracted — callers count that as a
+/// wrong answer (correctness is a gate, never a weight).
+pub fn parse_answer(response: &str) -> Option<u8> {
+    // 1. First standalone A–D token after the last "answer" marker.
+    if let Some(idx) = response.to_lowercase().rfind("answer") {
+        let tail = &response[idx + "answer".len()..];
+        for token in tail.split(|c: char| !c.is_alphanumeric()) {
+            let mut chars = token.chars();
+            if let (Some(first), None) = (chars.next(), chars.next()) {
+                let upper = first.to_ascii_uppercase() as u8;
+                if (b'A'..=b'D').contains(&upper) {
+                    return Some(upper - b'A');
+                }
+            }
+        }
+    }
+    // 2. A lone letter on the last non-empty line.
+    if let Some(line) = response.lines().rev().find(|l| !l.trim().is_empty()) {
+        let trimmed = line.trim();
+        let cleaned = trimmed
+            .trim_start_matches(['(', '['])
+            .trim_end_matches([')', ']']);
+        let mut chars = cleaned.chars();
+        if let (Some(first), None) = (chars.next(), chars.next()) {
+            let upper = first.to_ascii_uppercase() as u8;
+            if (b'A'..=b'D').contains(&upper) {
+                return Some(upper - b'A');
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic seeded RNG (SplitMix64). MMLU sampling must be reproducible
+/// from a recorded seed, and the workspace has no RNG dependency — a 24-bit
+/// state machine is all a stratified draw over ≤14k items needs.
+#[derive(Debug, Clone)]
+pub struct SeededRng(u64);
+
+impl SeededRng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform index in `0..bound` (bound must be > 0).
+    pub fn below(&mut self, bound: usize) -> usize {
+        (self.next_u64() % bound as u64) as usize
+    }
+
+    /// Fisher–Yates shuffle in place.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
+}
+
+/// Draw `n` questions from `questions` using a stratified sample seeded by
+/// `seed`.
+///
+/// - When `n >= subject_count`: at least one question per subject, then the
+///   remainder allocated proportionally to subject size using the
+///   largest-remainder method.
+/// - When `n < subject_count`: pick `n` distinct subjects at random and take
+///   one question from each.
+///
+/// Within each subject the draw is a seeded Fisher–Yates shuffle. The result
+/// is deterministic for a given (`questions` order, `n`, `seed`). `n` is
+/// clamped to `questions.len()`.
+pub fn stratified_sample(questions: &[MmluQuestion], n: usize, seed: u64) -> Vec<MmluQuestion> {
+    let n = n.min(questions.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut rng = SeededRng::new(seed);
+
+    // Group indices by subject, preserving first-seen subject order.
+    let mut subject_order: Vec<&str> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, q) in questions.iter().enumerate() {
+        match subject_order.iter().position(|s| *s == q.subject) {
+            Some(pos) => groups[pos].push(i),
+            None => {
+                subject_order.push(&q.subject);
+                groups.push(vec![i]);
+            }
+        }
+    }
+    let subject_count = subject_order.len();
+
+    let mut allocation = vec![0usize; subject_count];
+    if n >= subject_count {
+        // Floor of 1 per subject, remainder by largest-remainder proportion.
+        for slot in allocation.iter_mut() {
+            *slot = 1;
+        }
+        let remaining_target = n - subject_count;
+        let total: usize = groups.iter().map(|g| g.len()).sum();
+        let mut assigned = 0usize;
+        let mut remainders: Vec<(usize, u128)> = Vec::new();
+        for (s, group) in groups.iter().enumerate() {
+            // Quotas are computed against the ORIGINAL target; the per-group
+            // take is capped at the subject's size minus its guaranteed 1.
+            let numer = remaining_target as u128 * group.len() as u128;
+            let whole = (numer / total as u128) as usize;
+            let take = whole.min(group.len() - 1);
+            allocation[s] += take;
+            assigned += take;
+            remainders.push((s, numer % total as u128));
+        }
+        // Distribute any leftovers by largest fractional remainder.
+        remainders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut leftover = remaining_target - assigned;
+        for (s, _) in remainders {
+            if leftover == 0 {
+                break;
+            }
+            if allocation[s] < groups[s].len() {
+                allocation[s] += 1;
+                leftover -= 1;
+            }
+        }
+    } else {
+        // Fewer draws than subjects: pick n distinct subjects, one question each.
+        let mut subject_idx: Vec<usize> = (0..subject_count).collect();
+        rng.shuffle(&mut subject_idx);
+        for s in subject_idx.into_iter().take(n) {
+            allocation[s] = 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (s, group) in groups.iter().enumerate() {
+        let take = allocation[s];
+        if take == 0 {
+            continue;
+        }
+        let mut idx = group.clone();
+        rng.shuffle(&mut idx);
+        for i in idx.into_iter().take(take) {
+            out.push(questions[i].clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(id: &str, subject: &str, answer: u8) -> MmluQuestion {
+        MmluQuestion {
+            id: id.to_string(),
+            subject: subject.to_string(),
+            question: format!("Question {id}?"),
+            choices: ["a1".into(), "b2".into(), "c3".into(), "d4".into()],
+            answer,
+        }
+    }
+
+    #[test]
+    fn answer_letter_maps_index() {
+        assert_eq!(q("x-1", "s", 0).answer_letter(), 'A');
+        assert_eq!(q("x-2", "s", 3).answer_letter(), 'D');
+    }
+
+    #[test]
+    fn zero_shot_prompt_shape() {
+        let question = q("college_biology-0001", "college_biology", 2);
+        let prompt = build_prompt(&question, &[]);
+        assert!(prompt.starts_with("Question college_biology-0001?"));
+        assert!(prompt.contains("A. a1"));
+        assert!(prompt.contains("D. d4"));
+        assert!(prompt.ends_with("Answer:"));
+        assert!(!prompt.contains("with answers"));
+    }
+
+    #[test]
+    fn five_shot_prompt_includes_subject_header_and_exemplars() {
+        let question = q("college_biology-0001", "college_biology", 2);
+        let exemplars: Vec<MmluQuestion> = (0..5)
+            .map(|i| q(&format!("college_biology-000{i}",), "college_biology", 1))
+            .collect();
+        let refs: Vec<&MmluQuestion> = exemplars.iter().collect();
+        let prompt = build_prompt(&question, &refs);
+        assert!(prompt.contains("with answers) about college_biology"));
+        assert_eq!(prompt.matches("Answer: B").count(), 5);
+        assert!(prompt.ends_with("Answer:"));
+    }
+
+    #[test]
+    fn parse_answer_finds_letter_after_marker() {
+        assert_eq!(parse_answer("The correct option is B."), None); // no "answer" marker, multi-char line
+        assert_eq!(parse_answer("Answer: C"), Some(2));
+        assert_eq!(parse_answer("blah\nAnswer: D\n"), Some(3));
+        assert_eq!(parse_answer("The answer is (B) because..."), Some(1));
+        // Last marker wins.
+        assert_eq!(parse_answer("Answer: A ... wait, Answer: B"), Some(1));
+    }
+
+    #[test]
+    fn parse_answer_falls_back_to_lone_letter() {
+        assert_eq!(parse_answer("I think\n\nB\n"), Some(1));
+        assert_eq!(parse_answer("(D)"), Some(3));
+        assert_eq!(parse_answer("E"), None);
+        assert_eq!(parse_answer("A and B"), None);
+        assert_eq!(parse_answer(""), None);
+    }
+
+    #[test]
+    fn seeded_rng_is_deterministic() {
+        let mut a = SeededRng::new(42);
+        let mut b = SeededRng::new(42);
+        for _ in 0..100 {
+            assert_eq!(a.next_u64(), b.next_u64());
+        }
+        let mut c = SeededRng::new(43);
+        // Different seeds diverge (with overwhelming probability).
+        assert_ne!(SeededRng::new(1).next_u64(), SeededRng::new(2).next_u64());
+        let _ = c.next_u64();
+    }
+
+    fn pool() -> Vec<MmluQuestion> {
+        let mut v = Vec::new();
+        for s in 0..10 {
+            for i in 0..50 {
+                v.push(q(
+                    &format!("subj{s}-{i:04}"),
+                    &format!("subj{s}"),
+                    (i % 4) as u8,
+                ));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn stratified_sample_covers_all_subjects_with_floor() {
+        let questions = pool();
+        let sample = stratified_sample(&questions, 20, 7);
+        assert_eq!(sample.len(), 20);
+        let subjects: std::collections::HashSet<_> =
+            sample.iter().map(|q| q.subject.clone()).collect();
+        assert_eq!(
+            subjects.len(),
+            10,
+            "every subject represented when n >= subject_count"
+        );
+    }
+
+    #[test]
+    fn stratified_sample_is_deterministic_per_seed() {
+        let questions = pool();
+        let a = stratified_sample(&questions, 100, 123);
+        let b = stratified_sample(&questions, 100, 123);
+        assert_eq!(a, b);
+        let c = stratified_sample(&questions, 100, 124);
+        assert_ne!(a, c, "different seed draws different questions");
+    }
+
+    #[test]
+    fn stratified_sample_small_n_picks_distinct_subjects() {
+        let questions = pool();
+        let sample = stratified_sample(&questions, 5, 9);
+        assert_eq!(sample.len(), 5);
+        let subjects: std::collections::HashSet<_> =
+            sample.iter().map(|q| q.subject.clone()).collect();
+        assert_eq!(
+            subjects.len(),
+            5,
+            "one question per distinct subject when n < subject_count"
+        );
+    }
+
+    #[test]
+    fn stratified_sample_clamps_and_handles_zero() {
+        let questions = pool();
+        assert!(stratified_sample(&questions, 0, 1).is_empty());
+        assert_eq!(
+            stratified_sample(&questions, 10_000, 1).len(),
+            questions.len()
+        );
+        let sample = stratified_sample(&questions, questions.len(), 3);
+        let ids: std::collections::HashSet<_> = sample.iter().map(|q| q.id.clone()).collect();
+        assert_eq!(
+            ids.len(),
+            questions.len(),
+            "full draw = whole pool, no duplicates"
+        );
+    }
+
+    #[test]
+    fn stratified_sample_respects_uneven_subject_sizes() {
+        // One big subject (200) and two tiny ones (3 each).
+        let mut questions = Vec::new();
+        for i in 0..200 {
+            questions.push(q(&format!("big-{i:04}"), "big", 0));
+        }
+        for s in ["tiny1", "tiny2"] {
+            for i in 0..3 {
+                questions.push(q(&format!("{s}-{i}"), s, 0));
+            }
+        }
+        let sample = stratified_sample(&questions, 68, 5); // ~25% of 206
+        let big = sample.iter().filter(|q| q.subject == "big").count();
+        let t1 = sample.iter().filter(|q| q.subject == "tiny1").count();
+        let t2 = sample.iter().filter(|q| q.subject == "tiny2").count();
+        assert!(
+            t1 >= 1 && t2 >= 1,
+            "tiny subjects keep their floor: {t1}, {t2}"
+        );
+        assert!(
+            big > 50,
+            "big subject carries most of the allocation: {big}"
+        );
+        assert_eq!(sample.len(), 68);
+    }
+}
