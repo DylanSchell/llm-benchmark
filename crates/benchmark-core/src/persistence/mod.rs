@@ -653,7 +653,12 @@ mod tests {
     // MMLU overwrite rule: newest always wins, attempts always increment
     // ------------------------------------------------------------------
 
-    fn create_mmlu_result(exercise: &str, subject: &str, success: bool, duration_ms: u64) -> AgentResult {
+    fn create_mmlu_result(
+        exercise: &str,
+        subject: &str,
+        success: bool,
+        duration_ms: u64,
+    ) -> AgentResult {
         AgentResult::builder()
             .category(benchmark_types::Category::Mmlu)
             .exercise_name(exercise.to_string())
@@ -774,14 +779,26 @@ mod tests {
 
         // Polyglot: success stands against a later failure and a later slower success.
         let path = persister
-            .save_result(&create_test_result("two-fer", "rust", true), "pi", "m", &temp_dir)
+            .save_result(
+                &create_test_result("two-fer", "rust", true),
+                "pi",
+                "m",
+                &temp_dir,
+            )
             .unwrap();
         persister
-            .save_result(&create_test_result("two-fer", "rust", false), "pi", "m", &temp_dir)
+            .save_result(
+                &create_test_result("two-fer", "rust", false),
+                "pi",
+                "m",
+                &temp_dir,
+            )
             .unwrap();
         let mut slower = create_test_result("two-fer", "rust", true);
         slower.duration_ms = 99_000;
-        persister.save_result(&slower, "pi", "m", &temp_dir).unwrap();
+        persister
+            .save_result(&slower, "pi", "m", &temp_dir)
+            .unwrap();
 
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
