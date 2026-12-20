@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -92,21 +93,37 @@ pub struct CachedResult {
     pub grading_duration_ms: Option<u64>,
 }
 
-/// The grading verdict summary (`AgentResult.output`) for a cached result.
+/// Read the grading verdict (the agent's final `output`) for one result file.
 ///
-/// Read from the `results` map rather than stored as its own field: `output` is
-/// already kept there, and it is large — averaging ~63 KB across the 19.5k result
-/// files, with a ~19 MB maximum. Storing a second copy cost ~1.3 GB of resident
-/// memory at startup and OOMKilled the pod against its 4Gi limit.
+/// `output` is an **attachment**, not core result data: the startup migration
+/// ([`ResultService::load_all_results`]) externalises every non-empty output into a
+/// sidecar `output_{prefix}.txt` next to the result JSON and blanks the JSON field,
+/// so the in-memory cache never holds it. Averaging ~63 KB across the ~20k result
+/// files, keeping it resident cost the pod its 4Gi limit.
 ///
-/// Empty for result files that carry no verdict.
-pub fn cached_verdict(cached: &CachedResult) -> String {
-    cached
-        .results
-        .iter()
-        .find_map(|m| m.get("output"))
-        .cloned()
-        .unwrap_or_default()
+/// Ordering keeps every write path correct:
+///
+/// 1. **Inline output wins.** A result written (or overwritten by the runner's
+///    faster-success path) since the last migration carries its output inline; that
+///    is the freshest copy and beats a stale sidecar.
+/// 2. **Sidecar for migrated files.** Their JSON `output` is blank, so the sidecar
+///    written by the migration is the only copy.
+pub fn read_verdict(result_path: &std::path::Path) -> Option<String> {
+    // 1. Inline output (fresh or runner-overwritten file).
+    if let Ok(content) = std::fs::read_to_string(result_path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(output) = value.get("output").and_then(|v| v.as_str()) {
+                if !output.is_empty() {
+                    return Some(output.to_string());
+                }
+            }
+        }
+    }
+    // 2. Migrated file: the sidecar next to the result JSON.
+    let filename = result_path.file_name()?.to_string_lossy();
+    let prefix = ResultService::derive_trace_prefix(&filename);
+    let sidecar = result_path.parent()?.join(format!("output_{prefix}.txt"));
+    fs::read_to_string(sidecar).ok().filter(|s| !s.is_empty())
 }
 
 /// Result of listing individual results.
@@ -167,8 +184,6 @@ pub struct IndividualResult {
     pub tool_time: Option<String>,
     /// Tool time in seconds, for numeric sorting.
     pub sort_tool_time: Option<f64>,
-    /// Grading verdict summary (F2P/P2P counts), `None` when the result carries none.
-    pub verdict: Option<String>,
     /// Human-readable reason the run did not succeed.
     pub error_message: Option<String>,
     /// Grading phase duration, in milliseconds.

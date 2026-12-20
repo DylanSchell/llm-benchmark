@@ -1,4 +1,10 @@
 {% extends "layout.tera" %}
+{#- Sortable table header: link that toggles the column's direction, with the
+   current sort indicated by an arrow. Defined at template top level because
+   Tera does not allow macros inside blocks. -#}
+{% macro sort_th(key, label) %}
+<th><a href="{{ sort_links[key] }}">{{ label }} {% if sort_key == key %}{% if sort_order == "asc" %}&#x2191;{% else %}&#x2193;{% endif %}{% else %}&#x2195;{% endif %}</a></th>
+{% endmacro %}
 
 {% block title %}Results - LLM Benchmark{% endblock %}
 
@@ -201,35 +207,34 @@
         </p>
         <style>
             .timestamp-cell { white-space: nowrap; }
-            .sortable-table th { cursor: pointer; user-select: none; }
-            .sortable-table th:hover { background-color: #f0f0f0; }
+            .sortable-table th a { color: inherit; text-decoration: none; }
         </style>
         <table class="sortable-table">
             <thead>
                 <tr>
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Timestamp &#x2195;</th>
+                    {{ self::sort_th(key="timestamp", label="Timestamp") }}
                     {% if filter_agent == "" %}
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Agent &#x2195;</th>
+                    {{ self::sort_th(key="agent", label="Agent") }}
                     {% endif %}
                     {% if filter_model == "" %}
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Model &#x2195;</th>
+                    {{ self::sort_th(key="model", label="Model") }}
                     {% endif %}
                     {% if filter_category == "" %}
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Category &#x2195;</th>
+                    {{ self::sort_th(key="category", label="Category") }}
                     {% endif %}
                     {% if filter_language == "" %}
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Language &#x2195;</th>
+                    {{ self::sort_th(key="language", label="Language") }}
                     {% endif %}
                     {% if filter_exercise == "" %}
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Exercise &#x2195;</th>
+                    {{ self::sort_th(key="exercise", label="Exercise") }}
                     {% endif %}
-                    <th onclick="sortTable(this, true)" style="cursor: pointer;">Wall Time &#x2195;</th>
-                    <th onclick="sortTable(this, true)" style="cursor: pointer;">Model Time &#x2195;</th>
-                    <th onclick="sortTable(this, true)" style="cursor: pointer;">Tool Time &#x2195;</th>
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Success &#x2195;</th>
-                    <th onclick="sortTable(this, true)" style="cursor: pointer;">Input / Cached / Output &#x2195;</th>
-                    <th onclick="sortTable(this, true)" style="cursor: pointer;">T/s &#x2195;</th>
-                    <th onclick="sortTable(this, false)" style="cursor: pointer;">Actions</th>
+                    {{ self::sort_th(key="duration", label="Wall Time") }}
+                    {{ self::sort_th(key="model_time", label="Model Time") }}
+                    {{ self::sort_th(key="tool_time", label="Tool Time") }}
+                    {{ self::sort_th(key="success", label="Success") }}
+                    {{ self::sort_th(key="tokens", label="Input / Cached / Output") }}
+                    {{ self::sort_th(key="tps", label="T/s") }}
+                    <th>Actions</th>
                 </tr>
             </thead>
             <tbody id="individual-body">
@@ -272,9 +277,9 @@
                         <a href="{{ href }}" style="color: #3498db; text-decoration: underline;">{{ indResult.exercise }}</a>
                     </td>
                     {% endif %}
-                    <td data-sort="{{ indResult.sort_duration | default(value=0) }}">{{ indResult.duration | default(value="-") }}</td>
-                    <td data-sort="{{ indResult.sort_model_time | default(value=0) }}">{{ indResult.model_time | default(value="-") }}</td>
-                    <td data-sort="{{ indResult.sort_tool_time | default(value=0) }}">{{ indResult.tool_time | default(value="-") }}</td>
+                    <td>{{ indResult.duration | default(value="-") }}</td>
+                    <td>{{ indResult.model_time | default(value="-") }}</td>
+                    <td>{{ indResult.tool_time | default(value="-") }}</td>
                     <td>
                         {% if indResult.success %}
                             &#x2713;
@@ -282,12 +287,12 @@
                             &#x2717;
                         {% endif %}
                     </td>
-                    <td data-sort="{{ indResult.output_tokens | default(value=0) }}" title="Uncached / Cached / Output">
+                    <td title="Uncached / Cached / Output">
                         {{ indResult.uncached_input_tokens | default(value=0) | format_number }} /
                         {{ indResult.cached_input_tokens | default(value=0) | format_number }} /
                         {{ indResult.output_tokens | default(value=0) | format_number }}
                     </td>
-                    <td data-sort="{{ indResult.tokens_per_sec | default(value=0) }}">
+                    <td>
                         {% if indResult.tokens_per_sec %}
                             {% set tps = ((indResult.tokens_per_sec * 10) | round / 10) %}
                             {{ tps }} t/s
@@ -310,6 +315,25 @@
             {% endfor %}
             </tbody>
         </table>
+        <div style="display: flex; gap: 0.5rem; align-items: center; margin-top: 1rem; flex-wrap: wrap;">
+            <span style="color: #7f8c8d;">{{ total }} results</span>
+            {% if page_count > 1 %}
+            <span style="margin-left: auto;"></span>
+            {% if page > 1 %}
+            <a href="{{ prev_href }}" class="btn btn-secondary" style="font-size: 0.85rem;">&larr; Prev</a>
+            {% endif %}
+            {% for pl in page_links %}
+                {% if pl[0] == page %}
+                <span class="btn btn-primary" style="font-size: 0.85rem;">{{ pl[0] }}</span>
+                {% else %}
+                <a href="{{ pl[1] }}" class="btn btn-secondary" style="font-size: 0.85rem;">{{ pl[0] }}</a>
+                {% endif %}
+            {% endfor %}
+            {% if page < page_count %}
+            <a href="{{ next_href }}" class="btn btn-secondary" style="font-size: 0.85rem;">Next &rarr;</a>
+            {% endif %}
+            {% endif %}
+        </div>
     </div>
 
     <div class="card" {% if individual_results | length > 0 %}style="display: none;"{% endif %}>
@@ -373,64 +397,6 @@
             document.addEventListener('DOMContentLoaded', convertTimestampsToLocal);
         } else {
             convertTimestampsToLocal();
-        }
-
-        // Table sorting function for results page
-        let sortDirections = {};
-
-        function sortTable(thEl, isNumeric) {
-            // thEl is the clicked <th>; derive column index from its cellIndex
-            const columnIdx = thEl.cellIndex;
-            const table = thEl.closest('table');
-            if (!table) return;
-
-            const tbody = table.querySelector('tbody');
-            if (!tbody) return;
-
-            const rows = Array.from(tbody.querySelectorAll('tr'));
-            if (rows.length === 0) return;
-
-            const isTimestamp = thEl.textContent.trim().startsWith('Timestamp');
-            const key = columnIdx;
-
-            if (!sortDirections[key]) {
-                sortDirections[key] = false;
-            }
-            sortDirections[key] = !sortDirections[key];
-            const ascending = sortDirections[key];
-
-            rows.sort((a, b) => {
-                if (a.children.length === 0 || b.children.length === 0) return 0;
-
-                let aVal, bVal;
-
-                if (isTimestamp) {
-                    // Use data-timestamp-epoch for reliable numeric sort
-                    const aEpoch = parseFloat(a.children[columnIdx].getAttribute('data-timestamp-epoch') || '0');
-                    const bEpoch = parseFloat(b.children[columnIdx].getAttribute('data-timestamp-epoch') || '0');
-                    aVal = aEpoch;
-                    bVal = bEpoch;
-                } else if (isNumeric) {
-                    let aSort = a.children[columnIdx].getAttribute('data-sort');
-                    let bSort = b.children[columnIdx].getAttribute('data-sort');
-                    if (aSort !== null && bSort !== null) {
-                        aVal = parseFloat(aSort);
-                        bVal = parseFloat(bSort);
-                    } else {
-                        aVal = parseFloat(a.children[columnIdx].textContent.trim().replace(/[^0-9.]/g, '')) || 0;
-                        bVal = parseFloat(b.children[columnIdx].textContent.trim().replace(/[^0-9.]/g, '')) || 0;
-                    }
-                } else {
-                    aVal = a.children[columnIdx].textContent.trim().toLowerCase();
-                    bVal = b.children[columnIdx].textContent.trim().toLowerCase();
-                }
-
-                if (aVal < bVal) return ascending ? -1 : 1;
-                if (aVal > bVal) return ascending ? 1 : -1;
-                return 0;
-            });
-
-            rows.forEach(row => tbody.appendChild(row));
         }
     </script>
 </div>

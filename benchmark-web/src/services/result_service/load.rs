@@ -58,6 +58,17 @@ impl ResultService {
         let total_files = result_paths.len();
         info!("Found {} result files to process", total_files);
 
+        // Startup migration: externalise the large `output` attachment from result
+        // JSON into sidecar files before anything is cached, so the in-memory cache
+        // only ever holds core result data.
+        let migrated = Self::migrate_inline_outputs(&result_paths);
+        if migrated > 0 {
+            info!(
+                "Migrated output of {} result files to sidecar files",
+                migrated
+            );
+        }
+
         // Shared collections for errors and skipped files
         let error_count = AtomicUsize::new(0);
         let error_messages: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
@@ -183,6 +194,76 @@ impl ResultService {
         info!("Cached models: {:?}", models_cache);
     }
 
+    /// Startup migration: move the `output` attachment out of result JSON files.
+    ///
+    /// The result JSON is core run data (success, duration, tokens, timestamps);
+    /// the agent's final `output` is an attachment and gets the same treatment the
+    /// traces got when they moved out of the result JSON: it is externalised into a
+    /// sidecar `output_{prefix}.txt` next to the result file and the JSON field is
+    /// blanked. The in-memory cache then never holds the blob — averaging ~63 KB
+    /// across the ~20k result files it alone cost the pod its 4Gi limit.
+    ///
+    /// Idempotent: files whose `output` is empty or absent are skipped, so each
+    /// restart only migrates results written since the last one. The sidecar is
+    /// rewritten on every migration so it always mirrors the current result JSON;
+    /// a result the runner overwrote (faster success) carries fresh output inline
+    /// again and [`read_verdict`](super::read_verdict) prefers it over the stale
+    /// sidecar until the next migration.
+    ///
+    /// Returns the number of files migrated.
+    fn migrate_inline_outputs(result_paths: &[PathBuf]) -> usize {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let migrated = AtomicUsize::new(0);
+        result_paths.par_iter().for_each(|path| {
+            let Ok(content) = fs::read_to_string(path) else {
+                return;
+            };
+            // Parse as a generic value so the rewrite preserves every other field.
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&content) else {
+                return; // The loader logs deserialisation errors; not this pass's job.
+            };
+            let output = value.get("output").and_then(|v| v.as_str()).unwrap_or("");
+            if output.is_empty() {
+                return; // Already migrated, or never carried an output.
+            }
+
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            let filename = path.file_name().unwrap_or_default().to_string_lossy();
+            let prefix = Self::derive_trace_prefix(&filename);
+            let sidecar = parent.join(format!("output_{prefix}.txt"));
+
+            // Write the sidecar first: if the process dies between the two writes,
+            // the next run re-migrates the file (inline output still present).
+            if fs::write(&sidecar, output).is_err() {
+                warn!("Failed to write output sidecar {}", sidecar.display());
+                return;
+            }
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "output".to_string(),
+                    serde_json::Value::String(String::new()),
+                );
+            }
+            match serde_json::to_string_pretty(&value) {
+                Ok(pretty) => {
+                    let tmp = path.with_extension("json.tmp");
+                    match fs::write(&tmp, pretty).and_then(|()| fs::rename(&tmp, path)) {
+                        Ok(()) => {
+                            migrated.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => warn!("Failed to rewrite {}: {}", path.display(), e),
+                    }
+                }
+                Err(e) => warn!("Failed to serialise {}: {}", path.display(), e),
+            }
+        });
+        migrated.load(Ordering::SeqCst)
+    }
+
     /// Load a single result file into a CachedResult.
     pub(super) fn load_cached_result(file_path: &Path) -> Result<Option<CachedResult>> {
         let content = fs::read_to_string(file_path)?;
@@ -283,18 +364,19 @@ impl ResultService {
             0.0
         };
 
-        let output = agent_result.output.clone();
         let error_message = agent_result.error_message.clone();
         let grading_duration_ms = agent_result.grading_duration_ms;
 
         // Build results list for backward compatibility
-        // Store duration as numeric value for proper sorting, format later for display
+        // Store duration as numeric value for proper sorting, format later for display.
+        // `output` is deliberately NOT cached: it is an attachment migrated to a
+        // sidecar file (see `migrate_inline_outputs`); the detail page reads it via
+        // `read_verdict` instead of holding ~63 KB per result resident.
         let mut single_result = HashMap::new();
         single_result.insert("language".to_string(), language.clone());
         single_result.insert("exercise".to_string(), exercise.clone());
         single_result.insert("success".to_string(), success.to_string());
         single_result.insert("duration".to_string(), duration_seconds.to_string());
-        single_result.insert("output".to_string(), output.clone());
 
         let total_exercises = 1;
         let successful = if success { 1 } else { 0 };
@@ -588,25 +670,27 @@ impl ResultService {
 mod tests {
     use super::*;
 
-    /// Write a result file and load it back through the real loader.
-    fn load(json: &str, filename: &str) -> CachedResult {
+    /// Write a result file into a `{agent}-{model}` run dir and run the full
+    /// startup path (output migration + cache load) over it.
+    fn load_with_migration(json: &str, filename: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join(filename);
+        let run_dir = dir.path().join("pi-test-model");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let path = run_dir.join(filename);
         fs::write(&path, json).expect("write result");
-        let loaded = ResultService::load_cached_result(&path)
-            .expect("load must not error")
-            .expect("a well-formed result must load");
-        // Keep the tempdir alive for the duration of the assertions.
-        std::mem::forget(dir);
-        loaded
+        let service = ResultService::empty(dir.path().to_path_buf());
+        service.load_all_results();
+        (dir, path)
     }
 
     /// A phased SWE-bench result carries the grading verdict and the grading phase
-    /// duration. The loader must project both onto the cache; they were previously
-    /// dropped here, which is why the detail page could not show them.
+    /// duration. The verdict is an attachment: the startup migration must move it
+    /// out of the result JSON into a sidecar (the cache must not hold it), and
+    /// `read_verdict` must surface it. The grading duration and error message stay
+    /// projected onto the cache.
     #[test]
-    fn a_phased_result_carries_the_verdict_and_grading_duration() {
-        let cached = load(
+    fn a_phased_result_migrates_its_verdict_and_keeps_grading_fields() {
+        let (_dir, path) = load_with_migration(
             r##"{
               "exerciseName": "sympy__sympy-13773",
               "language": "python",
@@ -625,23 +709,85 @@ mod tests {
             "result_pi_python_sympy__sympy-13773.json",
         );
 
+        // The sidecar holds the exact output, verbatim.
+        let sidecar = path
+            .parent()
+            .unwrap()
+            .join("output_python_sympy__sympy-13773.txt");
         assert_eq!(
-            super::super::cached_verdict(&cached),
+            fs::read_to_string(&sidecar).expect("sidecar written"),
             "UNRESOLVED (F2P 0/1, P2P 69/69)"
         );
+
+        // The result JSON keeps its schema but no longer carries the blob.
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            cached.error_message.as_deref(),
-            Some("UNRESOLVED \u{2014} F2P failed: test_matmul")
+            rewritten.get("output").and_then(|v| v.as_str()),
+            Some(""),
+            "migrated result JSON must blank the output field"
         );
-        assert_eq!(cached.grading_duration_ms, Some(48213));
+        assert_eq!(
+            rewritten
+                .get("grading_duration_ms")
+                .and_then(|v| v.as_u64()),
+            Some(48213),
+            "migration must preserve every other field"
+        );
+
+        // The verdict is read from disk, not from the cache.
+        assert_eq!(
+            super::super::read_verdict(&path).as_deref(),
+            Some("UNRESOLVED (F2P 0/1, P2P 69/69)")
+        );
+    }
+
+    /// A result the runner overwrote since the last migration carries fresh output
+    /// inline; it must win over a stale sidecar left behind by the overwrite.
+    #[test]
+    fn inline_output_wins_over_a_stale_sidecar() {
+        let (_dir, path) = load_with_migration(
+            r##"{
+              "exerciseName": "two-fer",
+              "language": "rust",
+              "success": true,
+              "exitCode": 0,
+              "duration": 12000,
+              "output": "OLD VERDICT"
+            }"##,
+            "result_pi_rust_two_fer.json",
+        );
+        let sidecar = path.parent().unwrap().join("output_rust_two_fer.txt");
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), "OLD VERDICT");
+
+        // Simulate the runner overwriting the result with a faster success: fresh
+        // inline output, the sidecar still holds the previous run's verdict.
+        fs::write(
+            &path,
+            r##"{
+              "exerciseName": "two-fer",
+              "language": "rust",
+              "success": true,
+              "exitCode": 0,
+              "duration": 9000,
+              "output": "NEW VERDICT"
+            }"##,
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::super::read_verdict(&path).as_deref(),
+            Some("NEW VERDICT"),
+            "fresh inline output must beat the stale sidecar"
+        );
     }
 
     /// Every result file written before the grading fields existed — including the
     /// historical Exercism samples — must still load, with the new fields absent
-    /// rather than defaulted to a misleading zero.
+    /// rather than defaulted to a misleading zero, and no verdict to read.
     #[test]
     fn a_legacy_result_loads_without_the_grading_fields() {
-        let cached = load(
+        let (_dir, path) = load_with_migration(
             r##"{
               "exerciseName": "say",
               "language": "javascript",
@@ -659,9 +805,22 @@ mod tests {
         );
 
         assert!(
-            super::super::cached_verdict(&cached).is_empty(),
+            super::super::read_verdict(&path).is_none(),
             "no verdict on a legacy result"
         );
+        // Empty output means nothing to migrate: no sidecar, file untouched.
+        assert!(
+            !path
+                .parent()
+                .unwrap()
+                .join("output_javascript_say.txt")
+                .exists(),
+            "empty output must not produce a sidecar"
+        );
+
+        let cached = ResultService::load_cached_result(&path)
+            .expect("load must not error")
+            .expect("a legacy result must load");
         assert!(
             cached.error_message.is_none(),
             "no error message on a successful legacy result"
@@ -669,6 +828,10 @@ mod tests {
         assert_eq!(
             cached.grading_duration_ms, None,
             "grading duration must stay None, not become 0"
+        );
+        assert!(
+            !cached.results.iter().any(|m| m.contains_key("output")),
+            "the cache must never hold the output attachment"
         );
     }
 }

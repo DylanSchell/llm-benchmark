@@ -268,10 +268,6 @@ impl ResultService {
                         .then(|| Self::format_duration(cached_result.tool_time_ms as f64 / 1000.0)),
                     sort_tool_time: (cached_result.tool_time_ms > 0)
                         .then_some(cached_result.tool_time_ms as f64 / 1000.0),
-                    verdict: {
-                        let v = super::cached_verdict(cached_result);
-                        (!v.is_empty()).then_some(v)
-                    },
                     error_message: cached_result.error_message.clone(),
                     grading_duration_ms: cached_result.grading_duration_ms,
                     grading_time: cached_result
@@ -637,11 +633,13 @@ mod tests {
         ));
     }
 
-    /// The projection from `CachedResult` onto `IndividualResult` is the link that
-    /// decides what the detail page can show: the verdict and the grading phase
-    /// duration are persisted on the result file, and were dropped here.
+    /// The projection from `CachedResult` onto `IndividualResult` carries the
+    /// grading phase duration and the named failing tests. The verdict itself is
+    /// an attachment and is deliberately NOT projected: it is migrated to a
+    /// sidecar file and read on demand by the detail page (`read_verdict`) —
+    /// cloning it here once per result per request cost the pod its memory limit.
     #[test]
-    fn the_projection_carries_the_verdict_and_grading_time() {
+    fn the_projection_carries_the_grading_time_and_reads_the_verdict_from_disk() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
         let run_dir = dir.join(result_directory("pi", "m")).join("sweb");
@@ -668,11 +666,6 @@ mod tests {
         let r = &results[0];
 
         assert_eq!(
-            r.verdict.as_deref(),
-            Some("UNRESOLVED (F2P 0/1, P2P 69/69)"),
-            "the F2P/P2P verdict summary must reach the projection"
-        );
-        assert_eq!(
             r.error_message.as_deref(),
             Some("UNRESOLVED - F2P failed: test_matmul"),
             "the named failing test must reach the projection"
@@ -682,6 +675,13 @@ mod tests {
             r.grading_time.as_deref(),
             Some("48s"),
             "the grading phase duration must be formatted for display"
+        );
+
+        // The verdict reaches the page through the sidecar migration, not the list.
+        assert_eq!(
+            super::super::read_verdict(std::path::Path::new(&r.path)).as_deref(),
+            Some("UNRESOLVED (F2P 0/1, P2P 69/69)"),
+            "the F2P/P2P verdict summary must be readable from disk"
         );
     }
 
