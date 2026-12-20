@@ -121,7 +121,11 @@ def main() -> None:
     ap.add_argument("--test", required=True, type=pathlib.Path)
     ap.add_argument("--dev", required=True, type=pathlib.Path)
     ap.add_argument("--revision", default=DEFAULT_REVISION)
-    ap.add_argument("--out", default=pathlib.Path(__file__).resolve().parent.parent / "data")
+    ap.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent / "data",
+    )
     args = ap.parse_args()
 
     out: pathlib.Path = args.out
