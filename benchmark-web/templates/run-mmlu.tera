@@ -26,7 +26,7 @@
         <div class="form-group">
             <label for="n">Number of questions (N)</label>
             <input type="number" id="n" name="n" value="50" min="1" max="{{ question_pool_size }}" step="1" required>
-            <small style="color: #666;">Drawn from the frozen {{ question_pool_size }}-question test pool with a stratified sample (every subject represented).</small>
+            <small style="color: #666;">Drawn from the frozen {{ question_pool_size }}-question test pool with a stratified sample across subjects.</small>
         </div>
 
         <div class="form-group">

@@ -128,6 +128,7 @@ impl ResultService {
             let label = match c.as_str() {
                 "aoc2015" => "AoC 2015".to_string(),
                 "sweb" => "SWE-bench Lite".to_string(),
+                "mmlu" => "MMLU".to_string(),
                 "polyglot" => "Exercism / Polyglot".to_string(),
                 other => other.to_string(),
             };
@@ -593,6 +594,28 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn mmlu_category_has_a_human_readable_label() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_dir = tmp
+            .path()
+            .join(result_directory("direct", "m"))
+            .join("mmlu");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("result_direct_college_biology_college_biology-0001.json"),
+            r#"{"success": true, "category": "mmlu", "language": "college_biology",
+                "exerciseName": "college_biology-0001", "model": "m", "duration": 1.0}"#,
+        )
+        .unwrap();
+        let service = ResultService::empty(tmp.path().to_path_buf());
+        service.load_all_results();
+        assert_eq!(
+            service.get_categories().get("mmlu").map(String::as_str),
+            Some("MMLU")
+        );
     }
 
     #[test]
