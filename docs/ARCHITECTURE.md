@@ -578,12 +578,16 @@ ghcr.io/dylanschell/llm-benchmark-runner:<version>          sandbox + agent, loc
   exercises through `ParallelExecutor`.
 - **Memory** is capped per container by `docker.memory` (default `2g`). Result files are read from
   disk and cached by `ResultService` rather than held in one large structure, which is why a large
-  results directory is workable.
+  results directory is workable. The cache holds only core result data: the large `output`
+  attachment (the agent's final message, ~63 KB on average) is externalised into a sidecar
+  `output_{prefix}.txt` next to each result JSON by a startup migration and read on demand by the
+  result detail page — keeping it resident cost the web pod its 4Gi limit.
 - **Each run materializes a fresh temp directory**, so setup cost is paid per exercise; the
   exercise bytes themselves are in the binary.
 - **The image pull is once per machine**, not per exercise.
-- **The dashboard renders tables server-side.** With tens of thousands of results in one directory
-  that is legitimately large HTML; `/results` and `/scoring` are the heavy pages.
+- **The dashboard renders tables server-side.** `/results` paginates (200 rows per page) and sorts
+  server-side, so its response stays bounded even with tens of thousands of results; `/scoring`
+  remains the heavy page.
 
 ---
 

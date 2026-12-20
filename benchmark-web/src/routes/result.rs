@@ -284,9 +284,11 @@ pub async fn result_detail_page(
         ctx.insert("tool_time", &r.tool_time);
         ctx.insert("model_time_ms", &r.model_time_ms);
         ctx.insert("tool_time_ms", &r.tool_time_ms);
-        // Grading verdict + phase timing: both are already persisted on the result
-        // file; they were simply never projected onto IndividualResult.
-        ctx.insert("verdict", &r.verdict);
+        // Grading verdict + phase timing. The verdict is an attachment: the startup
+        // migration externalises it to a sidecar file and the cache never holds it,
+        // so read it from disk for this one result instead.
+        let verdict = crate::services::result_service::read_verdict(std::path::Path::new(&r.path));
+        ctx.insert("verdict", &verdict);
         ctx.insert("error_message", &r.error_message);
         ctx.insert("grading_time", &r.grading_time);
         ctx.insert("has_trace", &r.has_trace_file);

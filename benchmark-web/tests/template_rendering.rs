@@ -331,10 +331,37 @@ fn test_results_template_renders_with_category_context() {
     ctx.insert("categories", &json!({"aoc2015": "AoC 2015"}));
     ctx.insert("filter_language", &"");
     ctx.insert("filter_agent", &"");
-    ctx.insert("filter_model", &"");
-    ctx.insert("filter_exercise", &"");
-    ctx.insert("filter_category", &"");
+    ctx.insert("filter_model", "");
+    ctx.insert("filter_exercise", "");
+    ctx.insert("filter_category", "");
     ctx.insert("filter_quick", &false);
+    // Pagination + server-side sort state (the table is paginated; sorting is
+    // server-side, so the template renders sort links instead of JS DOM sorting).
+    ctx.insert("total", &1usize);
+    ctx.insert("page", &1usize);
+    ctx.insert("page_count", &1usize);
+    ctx.insert("sort_key", &"timestamp");
+    ctx.insert("sort_order", &"desc");
+    ctx.insert(
+        "sort_links",
+        &json!({
+            "timestamp": "/results?sort=timestamp&order=asc",
+            "agent": "/results?sort=agent&order=asc",
+            "model": "/results?sort=model&order=asc",
+            "category": "/results?sort=category&order=asc",
+            "language": "/results?sort=language&order=asc",
+            "exercise": "/results?sort=exercise&order=asc",
+            "duration": "/results?sort=duration&order=asc",
+            "model_time": "/results?sort=model_time&order=asc",
+            "tool_time": "/results?sort=tool_time&order=asc",
+            "success": "/results?sort=success&order=desc",
+            "tokens": "/results?sort=tokens&order=desc",
+            "tps": "/results?sort=tps&order=desc"
+        }),
+    );
+    ctx.insert("prev_href", &Option::<String>::None);
+    ctx.insert("next_href", &Option::<String>::None);
+    ctx.insert("page_links", &json!([[1, "/results?page=1"]]));
     let rendered = engine.tera.render("results.tera", &ctx);
     assert!(
         rendered.is_ok(),
