@@ -578,9 +578,14 @@ impl BenchmarkExecutor {
     ///
     /// - graded correct or wrong → a result is saved and the session ends
     ///   COMPLETED (a wrong answer is the measurement, not a failure);
+    /// - the result cannot be persisted → the session ends FAILED with the
+    ///   concrete error and completed is not incremented — a lost result must
+    ///   never look like a completed run;
     /// - transport/protocol failure → the session ends FAILED with the
     ///   concrete error and no result is saved (nothing was graded);
-    /// - cancellation → the session ends CANCELLED.
+    /// - cancellation — before the request, mid-request, or between a
+    ///   successful answer and the save — → the session ends CANCELLED and no
+    ///   result is saved.
     ///
     /// Prompts and raw model replies are never emitted: only a concise verdict
     /// reaches the session output.
@@ -663,6 +668,15 @@ impl BenchmarkExecutor {
                 Ok(())
             }
             Ok(reply) => {
+                // Cancellation can fire between the endpoint's successful
+                // answer and grading: a cancelled session must not save a
+                // result. The outer finalize in `execute` moves the session
+                // to CANCELLED (the token is cancelled by definition).
+                if cancellation.is_some_and(|t| t.is_cancelled()) {
+                    session.emit_output("Benchmark cancelled\n");
+                    return Ok(());
+                }
+
                 // Inline grading: success means correct; an unparseable reply
                 // is graded wrong. The raw reply never leaves this function.
                 let parsed = benchmark_mmlu::parse_answer(&reply);
@@ -689,7 +703,16 @@ impl BenchmarkExecutor {
                 if let Err(e) =
                     self.save_single_result(&result, &agent_name, &question.subject, &model)
                 {
-                    warn!("Failed to save MMLU result for {}: {e}", question.id);
+                    // A graded reply that cannot be persisted is a failure,
+                    // not a completed run: the result would be lost while
+                    // the session claimed success. End FAILED with the
+                    // concrete (content-free) error; completed stays put.
+                    session.status = RunStatus::FAILED;
+                    let msg = format!("MMLU result could not be saved for {}: {e:#}", question.id);
+                    session.set_error_message(&msg);
+                    session.emit_output(&format!("MMLU run failed: {msg}\n"));
+                    error!("{msg}");
+                    return Ok(());
                 }
 
                 session.increment_completed();

@@ -10,7 +10,11 @@
 //! - a protocol failure (non-retryable HTTP status) sets FAILED with the
 //!   concrete error and saves nothing;
 //! - a transient 429 is retried and the run still completes;
+//! - a graded answer whose result cannot be persisted ends FAILED — a lost
+//!   result is never a completed run;
 //! - a cancelled session ends CANCELLED without touching the endpoint;
+//! - a cancellation racing the reply — mid-body, or right as the answer is
+//!   delivered — ends CANCELLED and saves nothing;
 //! - prompts carry the frozen few-shot shape, and neither prompts nor raw
 //!   replies ever reach the session output or the saved result.
 
@@ -29,7 +33,9 @@ use benchmark_web::models::status::RunStatus;
 use benchmark_web::services::benchmark_executor::{BenchmarkExecutor, ExecutorConfig};
 use benchmark_web::services::session_manager::SessionManager;
 use benchmark_web::services::{QueueConfig, QueueProcessor, ResultService};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::Write;
+use std::net::{Shutdown, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,9 +79,10 @@ impl MockReply {
 }
 
 /// Shared mock state: the reply script (last entry repeats), the call count,
-/// every prompt the endpoint received (for prompt-shape assertions), and the
+/// every prompt the endpoint received (for prompt-shape assertions), the
 /// request-concurrency counters the queue tests read (`max_in_flight` is the
-/// high-water mark of requests being handled at once).
+/// high-water mark of requests being handled at once), and the optional real
+/// cancellation path the cancellation-race test fires before it answers.
 #[derive(Clone)]
 struct MockState {
     script: Arc<Mutex<Vec<MockReply>>>,
@@ -83,6 +90,13 @@ struct MockState {
     prompts: Arc<Mutex<Vec<String>>>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
+    /// `(SessionManager, session id)`: the handler fires `cancel_session` on
+    /// it right before answering, so the token is set by the time the reply
+    /// reaches the executor. `None` for every other test.
+    cancel: Option<(SessionManager, String)>,
+    /// Set once the handler's `cancel_session` actually fired, so the test
+    /// can assert its premise.
+    cancellation_fired: Arc<AtomicBool>,
 }
 
 async fn chat_handler(
@@ -102,6 +116,15 @@ async fn chat_handler(
         .unwrap_or_default()
         .to_string();
     state.prompts.lock().unwrap().push(prompt);
+
+    // Cancellation-race test: fire the real cancellation before the answer
+    // goes out. Whether the client aborts on its way or hands the complete
+    // reply to the executor, a fired token must end with no result saved.
+    if let Some((sm, id)) = &state.cancel {
+        if sm.cancel_session(id) {
+            state.cancellation_fired.store(true, Ordering::SeqCst);
+        }
+    }
 
     let n = state.calls.fetch_add(1, Ordering::SeqCst);
     let reply = {
@@ -139,12 +162,24 @@ async fn chat_handler(
 /// handle to the shared state (call count, received prompts, concurrency
 /// high-water mark).
 async fn spawn_mock(script: Vec<MockReply>) -> (String, MockState) {
+    spawn_mock_with_cancellation(script, None).await
+}
+
+/// [`spawn_mock`] whose handler additionally fires
+/// `SessionManager::cancel_session` for `cancel` right before it answers —
+/// the cancellation that races a delivered answer.
+async fn spawn_mock_with_cancellation(
+    script: Vec<MockReply>,
+    cancel: Option<(SessionManager, String)>,
+) -> (String, MockState) {
     let state = MockState {
         script: Arc::new(Mutex::new(script)),
         calls: Arc::new(AtomicUsize::new(0)),
         prompts: Arc::new(Mutex::new(Vec::new())),
         in_flight: Arc::new(AtomicUsize::new(0)),
         max_in_flight: Arc::new(AtomicUsize::new(0)),
+        cancel,
+        cancellation_fired: Arc::new(AtomicBool::new(false)),
     };
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_handler))
@@ -161,6 +196,38 @@ async fn spawn_mock(script: Vec<MockReply>) -> (String, MockState) {
     (format!("http://{addr}/v1"), state)
 }
 
+/// Spawn a raw delayed-body endpoint: it answers the first connection with a
+/// 200 whose head goes out immediately but whose valid chat-completion body
+/// is withheld for `body_delay`. The request is never parsed — a small prompt
+/// fits the socket buffer without the server reading it — this mock exists
+/// only to stall a body read, which the axum handler above cannot do (it
+/// answers head and body as one response).
+fn spawn_delayed_body_mock(body_delay: Duration, content: &str) -> String {
+    let body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}]
+    })
+    .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("delayed-body mock binds");
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Some(mut stream) = listener.incoming().flatten().next() else {
+            return;
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        // The head is out; only the body stalls.
+        std::thread::sleep(body_delay);
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    });
+    format!("http://{addr}/v1")
+}
+
 // =============================================================================
 // Harness
 // =============================================================================
@@ -169,15 +236,25 @@ const MODEL: &str = "test-model";
 
 /// The executor under test plus the directories backing it. The config is
 /// hermetic: an explicit endpoint (no startup probing), httpbin disabled (no
-/// DNS), results redirected into a temp dir.
+/// DNS), results redirected into the results override.
 struct Harness {
     executor: BenchmarkExecutor,
-    results_dir: tempfile::TempDir,
+    /// The results override the executor persists into: a fresh temp dir for
+    /// [`harness`], a caller-provided path for [`harness_with_results`].
+    results_dir: std::path::PathBuf,
+    /// Keeps [`harness`]'s results temp dir alive; `None` when the caller
+    /// owns whatever backs [`Harness::results_dir`].
+    _results_keepalive: Option<tempfile::TempDir>,
     _config_dir: tempfile::TempDir,
 }
 
-async fn harness(endpoint: &str) -> Harness {
-    let config_dir = tempfile::tempdir().expect("tempdir");
+/// The hermetic executor config: an explicit endpoint (no startup probing),
+/// httpbin disabled (no DNS), results redirected into `results_override`.
+async fn hermetic_executor(
+    config_dir: &tempfile::TempDir,
+    endpoint: &str,
+    results_override: &std::path::Path,
+) -> BenchmarkExecutor {
     let config_path = config_dir.path().join("config.yaml");
     std::fs::write(
         &config_path,
@@ -186,17 +263,39 @@ async fn harness(endpoint: &str) -> Harness {
         ),
     )
     .expect("write test config");
-    let results_dir = tempfile::tempdir().expect("tempdir");
-    let executor = BenchmarkExecutor::new(ExecutorConfig {
+    BenchmarkExecutor::new(ExecutorConfig {
         config_path: config_path.to_str().unwrap().to_string(),
-        results_dir_override: Some(results_dir.path().to_path_buf()),
+        results_dir_override: Some(results_override.to_path_buf()),
         web_port: 0,
     })
     .await
-    .expect("hermetic executor construction");
+    .expect("hermetic executor construction")
+}
+
+async fn harness(endpoint: &str) -> Harness {
+    let config_dir = tempfile::tempdir().expect("tempdir");
+    let results = tempfile::tempdir().expect("tempdir");
+    let results_dir = results.path().to_path_buf();
+    let executor = hermetic_executor(&config_dir, endpoint, &results_dir).await;
     Harness {
         executor,
         results_dir,
+        _results_keepalive: Some(results),
+        _config_dir: config_dir,
+    }
+}
+
+/// [`harness`] with the results override pointing at `results_override` —
+/// the persistence-failure test uses a regular file, so the persister's
+/// `create_dir_all` under it fails reliably. The caller keeps whatever backs
+/// `results_override` alive.
+async fn harness_with_results(endpoint: &str, results_override: std::path::PathBuf) -> Harness {
+    let config_dir = tempfile::tempdir().expect("tempdir");
+    let executor = hermetic_executor(&config_dir, endpoint, &results_override).await;
+    Harness {
+        executor,
+        results_dir: results_override,
+        _results_keepalive: None,
         _config_dir: config_dir,
     }
 }
@@ -285,7 +384,7 @@ async fn correct_answer_completes_and_saves_a_graded_result() {
     assert_eq!(final_session.completed_exercises, 1);
 
     // The result file: real persister output, deserializable as AgentResult.
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     assert!(
         path.exists(),
         "result file must be saved at {}",
@@ -353,7 +452,7 @@ async fn graded_wrong_answer_completes_the_session() {
         "a wrong answer is a measurement, not a failure"
     );
 
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     let saved: AgentResult =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("parses");
     assert!(!saved.success);
@@ -390,7 +489,7 @@ async fn unparseable_reply_is_graded_wrong() {
     let final_session = run(&harness, &sm, session).await;
 
     assert_eq!(final_session.status, RunStatus::COMPLETED);
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     let saved: AgentResult =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("parses");
     assert!(!saved.success);
@@ -415,8 +514,59 @@ async fn protocol_failure_sets_failed_and_saves_nothing() {
     assert!(error.contains("MMLU request failed"), "got: {error}");
     assert!(error.contains("400"), "the status is named: {error}");
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1, "400 is not retried");
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     assert!(!path.exists(), "an ungraded run saves nothing");
+}
+
+/// A graded answer whose result cannot be persisted is a failure, not a
+/// completed run: the session ends FAILED with the concrete error, and
+/// completed stays 0 — a lost result must never look like a completed run.
+/// The results override is a regular file, so the persister's
+/// `create_dir_all` under it fails (ENOTDIR): the persistence failure is
+/// structural, not a race.
+#[tokio::test]
+async fn result_that_cannot_be_persisted_ends_failed() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let (endpoint, mock) = spawn_mock(vec![MockReply::ok(&format!(
+        "Answer: {}",
+        question.answer_letter()
+    ))])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let results_override = dir.path().join("not_a_dir");
+    std::fs::write(&results_override, b"block persistence").expect("write blocker file");
+    let harness = harness_with_results(&endpoint, results_override.clone()).await;
+    let sm = SessionManager::new();
+    let session = mmlu_session(&sm, &question.id, &question.subject, 23, 0);
+
+    let final_session = run(&harness, &sm, session).await;
+
+    assert_eq!(final_session.status, RunStatus::FAILED);
+    assert_eq!(
+        final_session.completed_exercises, 0,
+        "a lost result must not count as completed"
+    );
+    let error = final_session
+        .error_message
+        .clone()
+        .expect("concrete error set");
+    assert!(error.contains("could not be saved"), "got: {error}");
+    assert!(
+        error.contains(&question.id),
+        "the question is named: {error}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        1,
+        "the answer was still fetched and graded"
+    );
+    let output = final_session.get_accumulated_output();
+    assert!(output.contains("MMLU run failed"), "got: {output}");
+    // The blocker is untouched: nothing was persisted anywhere.
+    assert_eq!(
+        std::fs::read(&results_override).unwrap(),
+        b"block persistence"
+    );
 }
 
 /// A transient 429 is retried; the second attempt's correct answer completes
@@ -437,7 +587,7 @@ async fn retry_recovers_from_transient_429() {
 
     assert_eq!(final_session.status, RunStatus::COMPLETED);
     assert_eq!(mock.calls.load(Ordering::SeqCst), 2, "429 retried once");
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     let saved: AgentResult =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("parses");
     assert!(saved.success);
@@ -461,8 +611,104 @@ async fn cancelled_session_ends_cancelled_without_calling_the_endpoint() {
 
     assert_eq!(final_session.status, RunStatus::CANCELLED);
     assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
-    let path = result_path(harness.results_dir.path(), &question.subject, &question.id);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
     assert!(!path.exists(), "a cancelled run saves nothing");
+}
+
+/// A cancellation while the 200 response body is still in flight must not
+/// save a result: the client drops the body read, the session ends CANCELLED
+/// with completed at 0. The endpoint's head arrives immediately — only the
+/// body stalls — so this is a mid-body cancellation, not one caught while
+/// waiting for the response head.
+#[tokio::test]
+async fn cancellation_while_body_is_in_flight_saves_nothing() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let endpoint = spawn_delayed_body_mock(
+        Duration::from_millis(1_500),
+        &format!("Answer: {}", question.answer_letter()),
+    );
+    let harness = harness(&endpoint).await;
+    let sm = SessionManager::new();
+    let mut session = mmlu_session(&sm, &question.id, &question.subject, 19, 0);
+    let session_id = session.id.clone();
+
+    // Fire the session's cancellation token mid-body: the head has arrived,
+    // the body is withheld for 1.5s.
+    let token = sm
+        .get_cancellation_token(&session_id)
+        .expect("session token");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        token.cancel();
+    });
+
+    let started = tokio::time::Instant::now();
+    harness
+        .executor
+        .execute(&mut session, Some(&sm), None)
+        .await
+        .expect("MMLU execution completes");
+    let elapsed = started.elapsed();
+    let final_session = sm.get_session(&session_id).expect("session present");
+
+    assert_eq!(final_session.status, RunStatus::CANCELLED);
+    assert_eq!(
+        final_session.completed_exercises, 0,
+        "a cancelled run must not count as completed"
+    );
+    let output = final_session.get_accumulated_output();
+    assert!(output.contains("Benchmark cancelled"), "got: {output}");
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
+    assert!(!path.exists(), "a cancelled run saves nothing");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the body read must be dropped, not awaited out (took {elapsed:?})"
+    );
+}
+
+/// A cancellation that races a delivered answer — the session is cancelled
+/// through the real manager path while the 200 reply is being sent — must
+/// not save a result: the session ends CANCELLED with completed at 0.
+///
+/// The endpoint fires the cancellation right before answering, so the token
+/// is guaranteed to be set by the time the reply reaches the executor. The
+/// exact interleaving inside the client — aborting the request/body read vs.
+/// handing the complete reply to the executor — is a race the client
+/// resolves either way, and both outcomes must end with nothing saved: the
+/// client aborts, or the executor's post-answer cancellation check catches
+/// the fired token before grading and saving. The assertions below hold
+/// deterministically in both.
+#[tokio::test]
+async fn cancellation_racing_a_delivered_answer_saves_nothing() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let sm = SessionManager::new();
+    let session = mmlu_session(&sm, &question.id, &question.subject, 17, 0);
+    let (endpoint, mock) = spawn_mock_with_cancellation(
+        vec![MockReply::ok(&format!(
+            "Answer: {}",
+            question.answer_letter()
+        ))],
+        Some((sm.clone(), session.id.clone())),
+    )
+    .await;
+    let harness = harness(&endpoint).await;
+
+    let final_session = run(&harness, &sm, session).await;
+
+    assert!(
+        mock.cancellation_fired.load(Ordering::SeqCst),
+        "the mock must have fired the cancellation mid-reply"
+    );
+    assert_eq!(final_session.status, RunStatus::CANCELLED);
+    assert_eq!(
+        final_session.completed_exercises, 0,
+        "a cancelled run must not count as completed"
+    );
+    let output = final_session.get_accumulated_output();
+    assert!(output.contains("Benchmark cancelled"), "got: {output}");
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
+    assert!(!path.exists(), "a cancelled run saves nothing");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
 }
 
 /// The zero-shot prompt carries no exemplar header — the 0/5 choice reaches
