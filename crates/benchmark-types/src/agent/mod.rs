@@ -522,6 +522,25 @@ pub struct AgentResult {
     /// invariants: old files deserialize via the serde `default`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grading_duration_ms: Option<u64>,
+
+    // ── MMLU fields (present only on `mmlu`-category results — use #[serde(default)]) ──
+    /// The seed the stratified draw that produced this question was recorded
+    /// under, so a run is reproducible from the result alone. `None` on every
+    /// result written before this field existed and on non-MMLU results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmlu_seed: Option<u64>,
+    /// Number of few-shot exemplars the prompt carried (0 zero-shot, 5
+    /// five-shot). `None` on results written before this field existed and on
+    /// non-MMLU results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmlu_shots: Option<u8>,
+    /// Whether this result carries a grading verdict: `Some(true)` for a
+    /// graded answer (correct or graded wrong), `Some(false)` for a result
+    /// explicitly marked ungraded, `None` for results written before this
+    /// field existed. The ranking treats `Some(false)` as "no verdict" and
+    /// excludes it; `None` (legacy) is not retroactively ungraded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmlu_graded: Option<bool>,
 }
 
 fn default_attempts() -> u64 {
@@ -574,6 +593,9 @@ pub struct AgentResultBuilder {
     model_time_ms: u64,
     tool_time_ms: u64,
     grading_duration_ms: Option<u64>,
+    mmlu_seed: Option<u64>,
+    mmlu_shots: Option<u8>,
+    mmlu_graded: Option<bool>,
 }
 
 impl AgentResultBuilder {
@@ -688,6 +710,27 @@ impl AgentResultBuilder {
         self
     }
 
+    /// The seed the stratified draw that produced this MMLU question was
+    /// recorded under. MMLU results only.
+    pub fn mmlu_seed(mut self, mmlu_seed: Option<u64>) -> Self {
+        self.mmlu_seed = mmlu_seed;
+        self
+    }
+
+    /// Number of few-shot exemplars the MMLU prompt carried (0 or 5).
+    pub fn mmlu_shots(mut self, mmlu_shots: Option<u8>) -> Self {
+        self.mmlu_shots = mmlu_shots;
+        self
+    }
+
+    /// Whether the MMLU result carries a grading verdict. `Some(true)` for a
+    /// graded answer, `Some(false)` for an explicitly ungraded result; leave
+    /// `None` unset for non-MMLU results.
+    pub fn mmlu_graded(mut self, mmlu_graded: Option<bool>) -> Self {
+        self.mmlu_graded = mmlu_graded;
+        self
+    }
+
     pub fn build(self) -> AgentResult {
         let now = chrono::Utc::now();
         AgentResult {
@@ -712,6 +755,9 @@ impl AgentResultBuilder {
             model_time_ms: self.model_time_ms,
             tool_time_ms: self.tool_time_ms,
             grading_duration_ms: self.grading_duration_ms,
+            mmlu_seed: self.mmlu_seed,
+            mmlu_shots: self.mmlu_shots,
+            mmlu_graded: self.mmlu_graded,
         }
     }
 }
@@ -838,6 +884,9 @@ mod tests {
             result.grading_duration_ms.is_none(),
             "pre-feature files must not carry grading_duration_ms"
         );
+        assert_eq!(result.mmlu_seed, None, "real files predate the MMLU fields");
+        assert_eq!(result.mmlu_shots, None);
+        assert_eq!(result.mmlu_graded, None);
         assert_eq!(result.exercise_name, "say");
         assert_eq!(result.language, "javascript");
         assert!(result.success);
@@ -846,6 +895,74 @@ mod tests {
         assert_eq!(result.duration_ms, 19625);
         assert!(result.start_ms().is_some());
         assert!(result.end_ms().is_some());
+    }
+
+    /// The MMLU fields are additive: result files (and real historical files)
+    /// written before them deserialize with all three as `None`, and a builder
+    /// that does not set them produces JSON without the keys.
+    #[test]
+    fn mmlu_fields_default_to_none_on_old_and_non_mmlu_results() {
+        // A pre-MMLU result file: none of the three keys present.
+        let json = r#"{"exerciseName": "two-fer", "language": "rust", "success": true, "exitCode": 0, "output": "", "duration": 1.0, "startTime": "", "endTime": ""}"#;
+        let result: AgentResult = serde_json::from_str(json).expect("old file must deserialize");
+        assert_eq!(result.mmlu_seed, None);
+        assert_eq!(result.mmlu_shots, None);
+        assert_eq!(result.mmlu_graded, None);
+
+        // An explicit null is the same as absent.
+        let json = r#"{"exerciseName": "two-fer", "language": "rust", "success": true, "exitCode": 0, "output": "", "duration": 1.0, "startTime": "", "endTime": "", "mmlu_seed": null, "mmlu_shots": null, "mmlu_graded": null}"#;
+        let result: AgentResult = serde_json::from_str(json).expect("null fields must deserialize");
+        assert_eq!(result.mmlu_seed, None);
+        assert_eq!(result.mmlu_shots, None);
+        assert_eq!(result.mmlu_graded, None);
+
+        // A builder that sets nothing emits none of the keys.
+        let built = AgentResult::builder()
+            .exercise_name("two-fer".to_string())
+            .language("rust".to_string())
+            .success(true)
+            .build();
+        let json = serde_json::to_string(&built).unwrap();
+        assert!(!json.contains("mmlu_seed"));
+        assert!(!json.contains("mmlu_shots"));
+        assert!(!json.contains("mmlu_graded"));
+    }
+
+    /// A real MMLU result round-trips all three fields through the builder and
+    /// serde, with the values the direct executor stamps on it.
+    #[test]
+    fn mmlu_fields_round_trip() {
+        let result = AgentResult::builder()
+            .category(crate::Category::Mmlu)
+            .exercise_name("college_biology-0042".to_string())
+            .language("college_biology".to_string())
+            .success(true)
+            .mmlu_seed(Some(123456789))
+            .mmlu_shots(Some(5))
+            .mmlu_graded(Some(true))
+            .build();
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("\"mmlu_seed\":123456789"));
+        assert!(json.contains("\"mmlu_shots\":5"));
+        assert!(json.contains("\"mmlu_graded\":true"));
+
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mmlu_seed, Some(123456789));
+        assert_eq!(back.mmlu_shots, Some(5));
+        assert_eq!(back.mmlu_graded, Some(true));
+
+        // The explicitly-ungraded shape survives too.
+        let ungraded = AgentResult::builder()
+            .category(crate::Category::Mmlu)
+            .exercise_name("astronomy-0001".to_string())
+            .language("astronomy".to_string())
+            .success(false)
+            .mmlu_graded(Some(false))
+            .build();
+        let json = serde_json::to_string(&ungraded).unwrap();
+        assert!(json.contains("\"mmlu_graded\":false"));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mmlu_graded, Some(false));
     }
 
     /// New results carry the field and round-trip; `None` stays out of the
