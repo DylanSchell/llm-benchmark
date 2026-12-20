@@ -25,8 +25,8 @@
 
         <div class="form-group">
             <label for="n">Number of questions (N)</label>
-            <input type="number" id="n" name="n" value="50" min="1" max="14042" step="1" required>
-            <small style="color: #666;">Drawn from the frozen 14,042-question test pool with a stratified sample (every subject represented).</small>
+            <input type="number" id="n" name="n" value="50" min="1" max="{{ question_pool_size }}" step="1" required>
+            <small style="color: #666;">Drawn from the frozen {{ question_pool_size }}-question test pool with a stratified sample (every subject represented).</small>
         </div>
 
         <div class="form-group">
@@ -35,7 +35,7 @@
                 <option value="5" selected>5-shot — paper standard</option>
                 <option value="0">0-shot — zero-shot</option>
             </select>
-            <small style="color: #666;">Exemplars come from the dev split and never enter the question pool.</small>
+            <small style="color: #666;">Exemplars come from the dev split and are used only as prompt exemplars &mdash; dev rows are not added to or sampled from the test pool. Upstream question text may duplicate across subjects, and split-local IDs are not globally unique.</small>
         </div>
 
         <div class="form-group">

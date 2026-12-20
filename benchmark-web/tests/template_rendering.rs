@@ -479,6 +479,7 @@ fn test_run_mmlu_renders_the_direct_run_form() {
     let mut ctx = tera::Context::new();
     ctx.insert("title", &"Run MMLU Benchmark");
     ctx.insert("models", &vec!["model1".to_string(), "model2".to_string()]);
+    ctx.insert("question_pool_size", &12_345usize);
 
     let result = engine.tera.render("run-mmlu.tera", &ctx);
     assert!(
@@ -495,6 +496,20 @@ fn test_run_mmlu_renders_the_direct_run_form() {
         "the model list"
     );
     assert!(html.contains(r#"name="n""#), "the N field");
+    // The N field's max and description come from the supplied
+    // question_pool_size, not a count hardcoded in the template.
+    assert!(
+        html.contains(r#"max="12345""#),
+        "the N field max is the supplied question pool size"
+    );
+    assert!(
+        html.contains("frozen 12345-question test pool"),
+        "the pool description uses the supplied question pool size"
+    );
+    assert!(
+        !html.contains("14042"),
+        "no hardcoded pool count in the template"
+    );
     assert!(
         html.contains(r#"<option value="5""#) && html.contains(r#"<option value="0""#),
         "the shots choices are 5 and 0"

@@ -162,6 +162,10 @@ pub async fn run_mmlu_form(
     let mut ctx = tera::Context::new();
     ctx.insert("title", &"Run MMLU Benchmark");
     ctx.insert("models", &models);
+    ctx.insert(
+        "question_pool_size",
+        &benchmark_mmlu::test_questions().len(),
+    );
     axum::response::Html(templates.render("run-mmlu.tera", &ctx))
 }
 
