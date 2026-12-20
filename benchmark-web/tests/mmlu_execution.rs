@@ -19,12 +19,16 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
+use benchmark_core::exercise_runner::ExerciseRunner;
 use benchmark_types::agent::AgentResult;
+use benchmark_types::config::Config;
 use benchmark_types::Category;
+use benchmark_web::models::queue_item::QueueItemStatus;
 use benchmark_web::models::session::BenchmarkSession;
 use benchmark_web::models::status::RunStatus;
 use benchmark_web::services::benchmark_executor::{BenchmarkExecutor, ExecutorConfig};
 use benchmark_web::services::session_manager::SessionManager;
+use benchmark_web::services::{QueueConfig, QueueProcessor, ResultService};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,6 +54,15 @@ impl MockReply {
             delay: Duration::ZERO,
         }
     }
+    /// A 200 reply that holds the connection for `delay` — the concurrency
+    /// tests need overlapping requests to observe effective parallelism.
+    fn ok_delayed(content: &str, delay: Duration) -> Self {
+        Self {
+            status: 200,
+            content: content.to_string(),
+            delay,
+        }
+    }
     fn status(status: u16) -> Self {
         Self {
             status,
@@ -60,18 +73,30 @@ impl MockReply {
 }
 
 /// Shared mock state: the reply script (last entry repeats), the call count,
-/// and every prompt the endpoint received (for prompt-shape assertions).
+/// every prompt the endpoint received (for prompt-shape assertions), and the
+/// request-concurrency counters the queue tests read (`max_in_flight` is the
+/// high-water mark of requests being handled at once).
 #[derive(Clone)]
 struct MockState {
     script: Arc<Mutex<Vec<MockReply>>>,
     calls: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<String>>>,
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
 }
 
 async fn chat_handler(
     State(state): State<MockState>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // Concurrency accounting: the counter rises when a request arrives and
+    // falls when the reply is ready to go out, so the delay below is held
+    // while the request counts as in flight.
+    let now_in_flight = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    state
+        .max_in_flight
+        .fetch_max(now_in_flight, Ordering::SeqCst);
+
     let prompt = body["messages"][0]["content"]
         .as_str()
         .unwrap_or_default()
@@ -86,7 +111,7 @@ async fn chat_handler(
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
     }
-    match reply.status {
+    let response = match reply.status {
         200 => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -105,16 +130,21 @@ async fn chat_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "boom"})),
         ),
-    }
+    };
+    state.in_flight.fetch_sub(1, Ordering::SeqCst);
+    response
 }
 
 /// Spawn the mock endpoint on a loopback port. Returns its base URL and a
-/// handle to the shared state (call count, received prompts).
+/// handle to the shared state (call count, received prompts, concurrency
+/// high-water mark).
 async fn spawn_mock(script: Vec<MockReply>) -> (String, MockState) {
     let state = MockState {
         script: Arc::new(Mutex::new(script)),
         calls: Arc::new(AtomicUsize::new(0)),
         prompts: Arc::new(Mutex::new(Vec::new())),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_in_flight: Arc::new(AtomicUsize::new(0)),
     };
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_handler))
@@ -459,4 +489,168 @@ async fn zero_shot_prompt_carries_no_exemplars() {
         "zero-shot prompts carry no exemplar header"
     );
     assert!(prompts[0].contains(&question.question));
+}
+
+// =============================================================================
+// Queue-level concurrency: per-run parallelism overrides
+// =============================================================================
+
+/// A QueueProcessor whose executor answers at `endpoint`, with the given
+/// global parallelism. Hermetic like `harness`: explicit endpoint (no startup
+/// probing), httpbin disabled, results redirected into `results_dir`.
+async fn queue_processor(
+    endpoint: &str,
+    results_dir: &std::path::Path,
+    parallelism: usize,
+) -> QueueProcessor {
+    let config_dir = tempfile::tempdir().expect("tempdir");
+    let config_path = config_dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "inference_endpoint: \"{endpoint}\"\ndocker:\n  httpbin:\n    enabled: false\nmmlu:\n  request_timeout_secs: 10\n"
+        ),
+    )
+    .expect("write test config");
+    // The executor parses the config at construction; the file is not needed
+    // afterwards, so the temp dir may go out of scope here.
+    let executor = BenchmarkExecutor::new(ExecutorConfig {
+        config_path: config_path.to_str().unwrap().to_string(),
+        results_dir_override: Some(results_dir.to_path_buf()),
+        web_port: 0,
+    })
+    .await
+    .expect("hermetic executor construction");
+    QueueProcessor::new(
+        SessionManager::new(),
+        ResultService::empty(results_dir.to_path_buf()),
+        Arc::new(executor),
+        ExerciseRunner::new(Arc::new(Config::default())),
+        QueueConfig { parallelism },
+    )
+}
+
+/// The first `n` questions of the frozen pool — six distinct, known ids.
+fn first_questions(n: usize) -> Vec<benchmark_mmlu::MmluQuestion> {
+    benchmark_mmlu::test_questions()[..n].to_vec()
+}
+
+/// Wait until every scheduled item reaches a terminal status (or panic after
+/// `timeout`): the liveness half of the concurrency tests — a batch must
+/// drain, never wedge at capacity.
+async fn wait_for_terminal(processor: &QueueProcessor, expected: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let items = processor.get_queue_items();
+        let done = items.iter().filter(|i| i.status.is_terminal()).count();
+        if items.len() >= expected && done >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queue items never reached a terminal status: {}/{} done",
+            done,
+            expected
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The per-run parallelism override moves the batch onto its own lane: with a
+/// global limit of 2 and an override of 4, more than 2 questions must be in
+/// flight at once — and never more than the override allows — while the whole
+/// batch still drains.
+#[tokio::test]
+async fn mmlu_parallelism_override_exceeds_the_global_limit() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let (endpoint, mock) = spawn_mock(vec![MockReply::ok_delayed(
+        &format!("Answer: {}", question.answer_letter()),
+        Duration::from_millis(250),
+    )])
+    .await;
+    let results = tempfile::tempdir().expect("tempdir");
+    let processor = queue_processor(&endpoint, results.path(), 2).await;
+
+    let items = processor.schedule_mmlu_with_parallelism(
+        first_questions(6),
+        MODEL.to_string(),
+        0,
+        999,
+        false,
+        Some(4),
+    );
+    assert_eq!(items.len(), 6);
+    assert!(processor.start_queue_worker().await);
+
+    wait_for_terminal(&processor, 6, Duration::from_secs(60)).await;
+
+    let max_in_flight = mock.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        max_in_flight > 2,
+        "the override must run beyond the global limit of 2 (max in flight: {max_in_flight})"
+    );
+    assert!(
+        max_in_flight <= 4,
+        "the batch semaphore caps the batch at its override of 4 (max in flight: {max_in_flight})"
+    );
+    let statuses: Vec<QueueItemStatus> = processor
+        .get_queue_items()
+        .iter()
+        .map(|i| i.status)
+        .collect();
+    assert!(
+        statuses.iter().all(|s| *s == QueueItemStatus::COMPLETED),
+        "every question completes: {statuses:?}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        6,
+        "one call per question"
+    );
+}
+
+/// Without an override the batch stays on the global lane — the path every
+/// non-MMLU category still uses — so the global parallelism keeps capping it:
+/// the batch must never exceed the global limit, and it must still drain.
+#[tokio::test]
+async fn mmlu_batch_without_override_respects_the_global_limit() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let (endpoint, mock) = spawn_mock(vec![MockReply::ok_delayed(
+        &format!("Answer: {}", question.answer_letter()),
+        Duration::from_millis(250),
+    )])
+    .await;
+    let results = tempfile::tempdir().expect("tempdir");
+    let processor = queue_processor(&endpoint, results.path(), 2).await;
+
+    let items = processor.schedule_mmlu(first_questions(6), MODEL.to_string(), 0, 999, false);
+    assert_eq!(items.len(), 6);
+    assert!(items.iter().all(|i| !i.is_mmlu_override()));
+    assert!(processor.start_queue_worker().await);
+
+    wait_for_terminal(&processor, 6, Duration::from_secs(60)).await;
+
+    let max_in_flight = mock.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        max_in_flight <= 2,
+        "the global limit of 2 must cap the batch (max in flight: {max_in_flight})"
+    );
+    assert!(
+        max_in_flight >= 1,
+        "the endpoint must actually have been called (max in flight: {max_in_flight})"
+    );
+    let statuses: Vec<QueueItemStatus> = processor
+        .get_queue_items()
+        .iter()
+        .map(|i| i.status)
+        .collect();
+    assert!(
+        statuses.iter().all(|s| *s == QueueItemStatus::COMPLETED),
+        "every question completes: {statuses:?}"
+    );
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        6,
+        "one call per question"
+    );
 }

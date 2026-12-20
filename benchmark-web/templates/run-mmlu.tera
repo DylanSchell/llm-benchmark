@@ -44,6 +44,12 @@
             <small style="color: #666;">The same seed always draws the same questions. The seed used is recorded on every result.</small>
         </div>
 
+        <div class="form-group">
+            <label for="parallelism">Parallelism (optional)</label>
+            <input type="number" id="parallelism" name="parallelism" value="" min="1" max="64" step="1" placeholder="blank = global queue limit">
+            <small style="color: #666;">Concurrent questions for this run only (1&ndash;64). May exceed the global queue parallelism; blank inherits it.</small>
+        </div>
+
         <div class="form-group" style="margin-top: 1rem;">
             <div style="display: flex; align-items: baseline; line-height: 1.4; white-space: nowrap;">
                 <span style="width: 1.5rem; text-align: center; flex-shrink: 0;"><input type="checkbox" id="retry" name="retry"></span>
@@ -64,16 +70,22 @@
         const n = parseInt(document.getElementById('n').value, 10);
         const shots = document.getElementById('shots').value;
         const seed = document.getElementById('seed').value.trim();
+        const parallelism = document.getElementById('parallelism').value.trim();
         const retry = document.getElementById('retry').checked;
 
         if (!model) { alert('Please select a model'); return; }
         if (!Number.isInteger(n) || n < 1) { alert('N must be at least 1'); return; }
+        if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
+            alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
+            return;
+        }
 
         const params = new URLSearchParams();
         params.append('model', model);
         params.append('n', n.toString());
         params.append('shots', shots);
         if (seed) params.append('seed', seed);
+        if (parallelism) params.append('parallelism', parallelism);
         params.append('retry', retry.toString());
 
         const resp = await fetch('/api/mmlu/queue/schedule', { method: 'POST', body: params });

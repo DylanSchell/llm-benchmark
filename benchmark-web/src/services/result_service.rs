@@ -397,8 +397,10 @@ impl ResultService {
     /// task, for callers that load a directory synchronously — tests scoring a
     /// fixture, mostly, where the spawned task would race their own
     /// `load_all_results` call and hold the Tokio runtime's blocking pool open at
-    /// shutdown, which hangs the process instead of failing the test.
-    pub(crate) fn empty(results_dir: PathBuf) -> Self {
+    /// shutdown, which hangs the process instead of failing the test. Public so
+    /// hermetic integration tests (which build a [`crate::services::QueueProcessor`]
+    /// directly) can construct one without the background load.
+    pub fn empty(results_dir: PathBuf) -> Self {
         let loaded = Arc::new(AtomicBool::new(false));
         let result_count = Arc::new(AtomicUsize::new(0));
 

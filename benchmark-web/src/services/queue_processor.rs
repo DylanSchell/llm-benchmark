@@ -13,12 +13,14 @@ use benchmark_mmlu::MmluQuestion;
 use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::result_directory;
 use benchmark_types::Category;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 /// Configuration for the queue processor.
 #[derive(Debug)]
@@ -38,6 +40,11 @@ impl Default for QueueConfig {
 /// chat-completions calls — so "direct" is the only identity they have. It
 /// also names the results directory (`{agent}-{model}/mmlu/`).
 pub const MMLU_AGENT: &str = "direct";
+
+/// Upper bound for a per-run MMLU parallelism override, enforced at the
+/// scheduling endpoint. The value only sizes a batch-scoped semaphore, so the
+/// bound is a sanity cap on the form, not a system limit.
+pub const MMLU_MAX_PARALLELISM: u8 = 64;
 
 /// Generate a fresh MMLU sampling seed for a schedule that left the field
 /// blank: the clock's nanoseconds, the process id, and a per-process counter,
@@ -76,6 +83,12 @@ pub struct QueueProcessor {
     active_workers: Arc<Mutex<usize>>,
     shutdown_requested: Arc<Mutex<bool>>,
     queue_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Batch-scoped semaphores for MMLU runs that requested a per-run
+    /// parallelism override, keyed by `mmlu_batch_id`. Created lazily on
+    /// first dispatch with the permit count recorded on the batch's items;
+    /// they let one MMLU batch run wider than the global worker semaphore
+    /// (or narrower) without touching the global lane.
+    mmlu_batch_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
 }
 
 impl QueueProcessor {
@@ -103,6 +116,7 @@ impl QueueProcessor {
             active_workers,
             shutdown_requested,
             queue_task,
+            mmlu_batch_semaphores: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -481,7 +495,9 @@ impl QueueProcessor {
     /// question.id`. MMLU runs bypass agents entirely, so every item carries
     /// `agent_name = "direct"`. The draw's `seed` and the few-shot `shots`
     /// are recorded on every item, so the run is reproducible from the queue
-    /// (and from each saved result) alone.
+    /// (and from each saved result) alone. The batch runs under the global
+    /// worker semaphore — see [`Self::schedule_mmlu_with_parallelism`] for a
+    /// per-run concurrency override.
     pub fn schedule_mmlu(
         &self,
         questions: Vec<MmluQuestion>,
@@ -490,6 +506,27 @@ impl QueueProcessor {
         seed: u64,
         retry: bool,
     ) -> Vec<BenchmarkQueueItem> {
+        self.schedule_mmlu_with_parallelism(questions, model, shots, seed, retry, None)
+    }
+
+    /// Schedule an MMLU run with an optional per-run concurrency override.
+    ///
+    /// Every schedule call mints a fresh UUID batch id and records it (with
+    /// `parallelism`, when given) on every item. `parallelism = Some(p)` moves
+    /// the batch onto the processor's MMLU override lane: the batch runs under
+    /// its own batch-scoped semaphore with `p` permits — which may exceed the
+    /// global queue parallelism. `parallelism = None` leaves the batch on the
+    /// global worker semaphore (the batch id is still recorded, for tracing).
+    pub fn schedule_mmlu_with_parallelism(
+        &self,
+        questions: Vec<MmluQuestion>,
+        model: String,
+        shots: u8,
+        seed: u64,
+        retry: bool,
+        parallelism: Option<u8>,
+    ) -> Vec<BenchmarkQueueItem> {
+        let batch_id = Uuid::new_v4().to_string();
         let mut items = Vec::new();
         let existing = self.queue.get_pending_items();
         let existing_keys: std::collections::HashSet<(String, String, String)> = existing
@@ -532,12 +569,21 @@ impl QueueProcessor {
                 benchmark_types::Category::Mmlu,
             )
             .with_mmlu_seed(Some(seed))
-            .with_mmlu_shots(Some(shots));
+            .with_mmlu_shots(Some(shots))
+            .with_mmlu_batch_id(Some(batch_id.clone()))
+            .with_mmlu_parallelism(parallelism);
             items.push(item);
         }
 
         self.queue.add_all(items.clone());
-        info!("Scheduled {} MMLU queue items", items.len());
+        info!(
+            "Scheduled {} MMLU queue items (batch {}, parallelism override: {})",
+            items.len(),
+            batch_id,
+            parallelism
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "global".to_string())
+        );
         items
     }
 
@@ -628,12 +674,13 @@ impl QueueProcessor {
         let worker_semaphore = Arc::clone(&self.worker_semaphore);
         let active_workers = Arc::clone(&self.active_workers);
         let shutdown_requested = Arc::clone(&self.shutdown_requested);
+        let mmlu_batch_semaphores = Arc::clone(&self.mmlu_batch_semaphores);
         let parallelism = self.config.parallelism;
 
         info!("Queue worker started (parallelism={})", parallelism);
 
         let handle = tokio::spawn(async move {
-            loop {
+            'worker: loop {
                 // Check shutdown
                 {
                     let requested = shutdown_requested.lock().await;
@@ -643,7 +690,23 @@ impl QueueProcessor {
                     }
                 }
 
-                // Check capacity
+                // MMLU override lane: an item carrying a per-run concurrency
+                // override runs under its batch-scoped semaphore and bypasses
+                // the global capacity gate and the global semaphore entirely
+                // (the override may exceed the global parallelism). Dispatch
+                // one such item per pass when its batch has a free permit.
+                if Self::dispatch_mmlu_override_item(
+                    &queue,
+                    &session_manager,
+                    &benchmark_executor,
+                    &mmlu_batch_semaphores,
+                )
+                .await
+                {
+                    continue;
+                }
+
+                // Check capacity (global lane)
                 {
                     let workers = active_workers.lock().await;
                     if *workers >= parallelism {
@@ -667,7 +730,9 @@ impl QueueProcessor {
                     }
                 };
 
-                // Get next item — block until something is available
+                // Get next item — block until something is available. The
+                // global lane skips MMLU override items: they have their own
+                // lane above and must never consume a global permit.
                 let item = loop {
                     // Check shutdown again while waiting
                     {
@@ -678,10 +743,28 @@ impl QueueProcessor {
                         }
                     }
 
-                    if let Some(item) = queue.poll_next() {
+                    if let Some(item) = queue.poll_next_global() {
                         break item;
                     }
-                    // Nothing in queue — wait for a notification
+
+                    // Nothing for the global lane. Before sleeping, give the
+                    // MMLU override lane another chance — a batch permit may
+                    // have freed since the last check. If it dispatches, this
+                    // pass's global permit goes back (the override lane never
+                    // consumes one) and the loop restarts.
+                    if Self::dispatch_mmlu_override_item(
+                        &queue,
+                        &session_manager,
+                        &benchmark_executor,
+                        &mmlu_batch_semaphores,
+                    )
+                    .await
+                    {
+                        worker_semaphore.add_permits(1);
+                        continue 'worker;
+                    }
+
+                    // Nothing to run — wait for a notification
                     queue.wait_for_item().await;
                 };
                 let item_id = item.id.clone();
@@ -743,6 +826,85 @@ impl QueueProcessor {
             *task = Some(handle);
         }
         true
+    }
+
+    /// Try to dispatch one MMLU override item: scan the pending queue for an
+    /// item whose batch semaphore has a free permit, take the permit, poll
+    /// that exact item and spawn its worker.
+    ///
+    /// This is the MMLU lane of the worker loop. Override items bypass the
+    /// global capacity gate and the global semaphore entirely, so a batch can
+    /// run wider (or narrower) than the global parallelism without starving
+    /// or deadlocking the global lane. A batch whose permits are all in use
+    /// is skipped, not waited on: its remaining items stay PENDING (never
+    /// marked RUNNING while they wait for a permit) until a permit frees up,
+    /// which wakes the loop via `notify_capacity`. Returns `true` when an
+    /// item was dispatched.
+    async fn dispatch_mmlu_override_item(
+        queue: &BenchmarkQueue,
+        session_manager: &SessionManager,
+        benchmark_executor: &BenchmarkExecutor,
+        batch_semaphores: &Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    ) -> bool {
+        for (item_id, batch_id, permits) in queue.pending_mmlu_overrides() {
+            // One semaphore per batch id, created on first sight with the
+            // permit count recorded on the batch's items. Items of one
+            // schedule always agree on the count; if hand-edited queue JSON
+            // disagrees, the first registration wins.
+            let semaphore = {
+                let mut map = batch_semaphores.lock().await;
+                map.entry(batch_id.clone())
+                    .or_insert_with(|| Arc::new(Semaphore::new(usize::from(permits))))
+                    .clone()
+            };
+
+            let permit = match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                // Batch at capacity: leave the item PENDING, try the next.
+                Err(_) => continue,
+            };
+
+            // Permit in hand: poll the exact item. If it vanished between the
+            // scan and the poll (cancelled in the meantime), hand the permit
+            // back and move on.
+            let Some(item) = queue.poll_by_id(&item_id) else {
+                semaphore.add_permits(1);
+                continue;
+            };
+            // Forget the owned permit so it is not released here; the worker
+            // task returns it to the batch semaphore on completion.
+            permit.forget();
+
+            info!(
+                "Starting MMLU queue item: {} - {}/{} (batch {}, parallelism {})",
+                item_id, item.language, item.exercise, batch_id, permits
+            );
+
+            // Process the item
+            let queue = queue.clone();
+            let session_manager = session_manager.clone();
+            let benchmark_executor = benchmark_executor.clone();
+
+            tokio::spawn(async move {
+                if let Err(e) =
+                    Self::process_queue_item(&queue, &session_manager, &benchmark_executor, item)
+                        .await
+                {
+                    error!("Queue item processing failed: {}", e);
+                }
+
+                // Return the batch permit and wake the loop: the next item of
+                // this batch (or of another batch) may now fit. Override items
+                // do not occupy a global worker slot, so the global lane's
+                // accounting is untouched.
+                semaphore.add_permits(1);
+                queue.notify_capacity();
+
+                debug!("Completed MMLU queue item: {}", item_id);
+            });
+            return true;
+        }
+        false
     }
 
     /// Process a single queue item.
@@ -1126,6 +1288,7 @@ mod tests {
 
     /// Every MMLU item carries the direct identity, the question as exercise,
     /// the subject as language, the Mmlu category, and the recorded seed/shots.
+    /// Scheduling without an override records a batch id but no parallelism.
     #[tokio::test]
     async fn schedule_mmlu_records_direct_identity_and_run_params() {
         let results = tempdir().expect("tempdir");
@@ -1137,6 +1300,7 @@ mod tests {
 
         let items = processor.schedule_mmlu(questions, "m".to_string(), 5, 4242, false);
         assert_eq!(items.len(), 2);
+        let mut batch_ids = std::collections::HashSet::new();
         for item in &items {
             assert_eq!(item.agent_name, MMLU_AGENT);
             assert_eq!(item.category, benchmark_types::Category::Mmlu);
@@ -1144,11 +1308,65 @@ mod tests {
             assert_eq!(item.mmlu_shots, Some(5));
             assert_eq!(item.model, "m");
             assert!(!item.retry);
+            // No override: the batch runs on the global semaphore, but the
+            // schedule still mints a batch id for tracing.
+            assert_eq!(item.mmlu_parallelism, None);
+            let batch_id = item.mmlu_batch_id.as_deref().expect("batch id");
+            assert!(uuid::Uuid::parse_str(batch_id).is_ok(), "uuid batch id");
+            batch_ids.insert(batch_id.to_string());
         }
+        assert_eq!(batch_ids.len(), 1, "one schedule = one batch id");
         assert_eq!(items[0].exercise, "college_biology-0001");
         assert_eq!(items[0].language, "college_biology");
         assert_eq!(items[1].exercise, "astronomy-0002");
         assert_eq!(items[1].language, "astronomy");
+    }
+
+    /// The parallelism override records itself (and the shared batch id) on
+    /// every item; two schedules never share a batch id.
+    #[tokio::test]
+    async fn schedule_mmlu_with_parallelism_records_batch_and_override() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+        let questions = vec![
+            mmlu_question("college_biology-0001", "college_biology"),
+            mmlu_question("astronomy-0002", "astronomy"),
+        ];
+
+        let items = processor.schedule_mmlu_with_parallelism(
+            questions,
+            "m".to_string(),
+            0,
+            99,
+            false,
+            Some(8),
+        );
+        assert_eq!(items.len(), 2);
+        let mut batch_ids = std::collections::HashSet::new();
+        for item in &items {
+            assert!(item.is_mmlu_override(), "override items take the MMLU lane");
+            assert_eq!(item.mmlu_parallelism, Some(8));
+            let batch_id = item.mmlu_batch_id.as_deref().expect("batch id");
+            assert!(uuid::Uuid::parse_str(batch_id).is_ok());
+            batch_ids.insert(batch_id.to_string());
+        }
+        assert_eq!(batch_ids.len(), 1);
+
+        // A second schedule is a different batch even for the same questions.
+        let items2 = processor.schedule_mmlu_with_parallelism(
+            vec![mmlu_question("college_biology-0003", "college_biology")],
+            "m".to_string(),
+            0,
+            99,
+            true,
+            Some(1),
+        );
+        assert_eq!(items2.len(), 1, "retry=true bypasses the queue dedupe");
+        assert_eq!(items2[0].mmlu_parallelism, Some(1));
+        assert_ne!(
+            items2[0].mmlu_batch_id, items[0].mmlu_batch_id,
+            "every schedule gets a fresh batch id"
+        );
     }
 
     /// A question with a successful saved result is skipped without retry —

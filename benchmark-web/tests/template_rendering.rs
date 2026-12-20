@@ -500,6 +500,10 @@ fn test_run_mmlu_renders_the_direct_run_form() {
         "the shots choices are 5 and 0"
     );
     assert!(html.contains(r#"name="seed""#), "the optional seed field");
+    assert!(
+        html.contains(r#"name="parallelism""#),
+        "the optional per-run parallelism field"
+    );
     assert!(html.contains(r#"name="retry""#), "the retry checkbox");
     assert!(
         html.contains("/api/mmlu/queue/schedule"),
