@@ -245,6 +245,17 @@ SWE-bench Lite runs one instance per run in its own per-instance task image
 `[<registry>/]<image_prefix><instance_id>:<image_tag>` instead of the shared runner image. The
 agent (`pi`) is injected at runtime from `sandbox.agent_image` in both local and cluster mode.
 
+### `mmlu`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `request_timeout_secs` | int | `300` | Seconds allowed for a single MMLU chat-completions request |
+
+MMLU questions are answered by direct OpenAI-compatible chat-completions calls on the host — no
+container, no agent — so they are seconds-scale and get their own per-request timeout budget instead
+of `docker.timeout`. The endpoint itself is `inference_endpoint` (+ `api_key`); a remote endpoint must
+be its HTTPS address (e.g. `https://llama-swap.schell.io/v1`) — plain HTTP must not be substituted.
+
 ### `output`
 
 | Key | Type | Default | Meaning |

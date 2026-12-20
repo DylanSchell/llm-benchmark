@@ -60,6 +60,7 @@ The runner image is built and versioned independently of the binaries; see
 | `crates/benchmark-exercises-build` | Build-time exercise assembler | fetch, prune, lock, verify |
 | `crates/benchmark-sweb` | Embedded SWE-bench Lite bundle | `EmbeddedSource` (`rust-embed`), `build.rs` |
 | `crates/benchmark-sweb-build` | Build-time SWE-bench Lite assembler | fetch from `TASKS_REF`, lock, verify |
+| `crates/benchmark-mmlu` | Embedded MMLU question pool | frozen `cais/mmlu` test/dev splits (committed JSONL), prompt builder, answer parser, seeded stratified sampler |
 | `benchmark-reporter` | Markdown report generator | `ReportArgs` |
 | `benchmark-token-report` | Token statistics report | `TokenReportArgs` |
 
@@ -81,7 +82,7 @@ AppState (routes/mod.rs)
 └── metrics: Metrics                Prometheus counters (metrics.rs)
 
 models/     session.rs, queue.rs, queue_item.rs, status.rs
-routes/     benchmark.rs, compare.rs, exercise.rs, queue.rs, result.rs, results.rs, scoring.rs, sweb.rs
+routes/     benchmark.rs, compare.rs, exercise.rs, mmlu.rs, queue.rs, result.rs, results.rs, scoring.rs, sweb.rs
 services/   session_manager.rs, benchmark_executor.rs, queue_processor.rs,
             result_service.rs, benchmark_service.rs
 assets.rs   templates + static files embedded with rust-embed
@@ -119,7 +120,7 @@ benchmark-web/src/
   routes/                  # one module per feature area
   services/                # session_manager, benchmark_executor, queue_processor,
                            # result_service/, benchmark_service
-    result_service/        # mod.rs (types + cache), load.rs, query.rs,
+    result_service/        # mod.rs (types + cache), load.rs, query.rs, mmlu.rs,
                            # statistics.rs, scoring.rs, trace.rs
   cluster/                 # mod.rs (PodSandbox/Factory), job.rs (Job manifest),
                            # exec.rs (kube exec), tar.rs (workspace sync)
@@ -146,6 +147,7 @@ crates/benchmark-core/src/
   sweb_runner.rs          # SWE-bench Lite: materialize, run_eval_and_grade, SwebRunner
   sweb_grade.rs           # Rust port of grade.py (sympy/pytest/django, strict F2P)
   model_load.rs            # pre-exercise "is the model resident?" gate
+  mmlu_client.rs           # direct OpenAI-compatible chat-completions client for MMLU (cancel-aware, bounded retries)
   parallel/mod.rs          # ParallelExecutor (semaphore)
   persistence/mod.rs       # ResultPersister, ResultSummary
 
@@ -153,6 +155,10 @@ crates/benchmark-exercises/       # rust-embed over the staged bundle
 crates/benchmark-exercises-build/ # fetch + prune + lock + verify
 crates/benchmark-sweb/            # rust-embed over the staged SWE-bench Lite bundle
 crates/benchmark-sweb-build/      # fetch from TASKS_REF + lock + verify
+crates/benchmark-mmlu/            # frozen MMLU test/dev splits — committed JSONL, embedded with include_str!
+  lib.rs                         # question model, prompt builder, answer parser, seeded stratified sampler
+  dataset.rs                     # embedded JSONL loading, pool accessors, few-shot exemplars
+  data/                          # test.jsonl / dev.jsonl + manifest.json (sha256 provenance)
 ```
 
 Everything under `target/exercises-bundle/` is generated; third-party exercise content is never
@@ -239,6 +245,29 @@ session container pull `/opt/pi` + `/opt/agent-ext` out of the agent image and i
 the task image (the session container is persistent, so edits survive to `eval.sh`); in cluster
 mode the Job's initContainer copies them into `/agent` and `/agent-ext`.
 
+### MMLU
+
+MMLU is a correctness-only category (`Category::Mmlu`, serde `"mmlu"`; the lenient parser also accepts the
+legacy alias `"hendrycks"`). It has no execution path through `ExerciseRunner`, Docker or the sandbox: queue
+items carry `category = mmlu` and `agent_name = direct`, and `BenchmarkExecutor::execute_mmlu` answers each
+question with a direct, host-side `POST {inference_endpoint}/chat/completions`
+(`benchmark-core/src/mmlu_client.rs` — bounded retries on 429/5xx/connection errors, cancellation raced
+against the send *and* the body read) and grades the reply inline with `benchmark_mmlu::parse_answer` (an
+unparseable reply counts as wrong). The result is saved under `results/direct-{model}/mmlu/`, newest run
+overwrites, `attempts` increments. Because there is no agent phase, MMLU never enters the detached-grading
+(GRADING) handoff — the item completes or fails inline.
+
+Scheduling (`/api/mmlu/queue/schedule`) draws `n` questions with the seeded stratified sampler
+(`benchmark-mmlu`) and queues one item per question. The batch runs on the global worker semaphore by
+default; an optional per-run parallelism override (1..=64) moves it onto its own **batch-scoped concurrency
+lane** — a per-batch semaphore in `QueueProcessor`, keyed by the batch id recorded on every item, that may
+exceed the global queue parallelism.
+
+MMLU stays out of the other measurement views: `/scoring` excludes `mmlu` results (there is no MMLU scoring
+category at all), `/compare` never offers them as rows or models, and the ranking that does exist (`/mmlu`,
+`result_service/mmlu.rs`) is accuracy over distinct questions — newest result wins — with Wilson 95% CIs and
+a 100-question eligibility floor.
+
 **httpbin mapping.** Six `psf/requests` instances call `httpbin.org`; live httpbin.org has drifted
 and produces false positives, so runs must reach the pinned stand-in. `benchmark-core/src/httpbin.rs`
 resolves its address once at startup by a host-side DNS lookup of `docker.httpbin.resolve_from`
@@ -305,12 +334,12 @@ Exercism's exercise set, the 25 AoC days, or the 323 SWE-bench Lite instances mi
 `total_model_time`/`total_tool_time` are reported separately; the ranking table prints the split,
 where seeing both is the point: the
 percentage says how fast a model was on what it passed, the time says what the run cost.
-Results from another category are excluded from the view (AoC days and SWE-bench instances never
-count against an Exercism denominator). The reference agent's baselines are excluded for a sharper
+Results from another category are excluded from the view (AoC days, SWE-bench instances and MMLU
+questions never count against an Exercism denominator). The reference agent's baselines are excluded for a sharper
 reason: it copies the track's solution (or applies `gold.patch` for SWE-bench) and calls no model,
 so it is always correct and always fast — left in, it would sit on top of the perfect tier *and* set
 the duration every scored model is measured against. Both rules are predicates on `IndividualResult`
-(`is_aoc2015`, `is_sweb`, `is_reference_agent`) so the compare view can share them. The constants and
+(`is_aoc2015`, `is_sweb`, `is_mmlu`, `is_reference_agent`) so the compare view can share them. The constants and
 the reasoning for each weight are in `result_service/scoring.rs`.
 
 ---

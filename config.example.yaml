@@ -139,6 +139,16 @@ sweb:
   # matching GOLDEN_EVAL_TIMEOUT in swe-bench-images.
   eval_timeout_secs: 1800
 
+# MMLU (category `mmlu`).
+#
+# MMLU questions are answered by direct OpenAI-compatible chat-completions calls on the host —
+# no container, no agent — so they are seconds-scale and get their own per-request timeout
+# budget instead of docker.timeout. The endpoint itself is `inference_endpoint` (+ `api_key`);
+# a remote endpoint must be its HTTPS address (e.g. https://llama-swap.schell.io/v1).
+mmlu:
+  # Seconds allowed for a single MMLU chat-completion request. Default 300.
+  request_timeout_secs: 300
+
 # Exercise configuration
 # There is none: exercises are embedded in the binary, and the language and exercise to run are
 # chosen with the `--language` / `--exercise` flags (or the dashboard).

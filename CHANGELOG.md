@@ -1,3 +1,38 @@
+# Changelog — Unreleased: MMLU accuracy benchmark
+
+New benchmark category: **MMLU** (Hendrycks). The frozen `cais/mmlu` test (14,042 questions over 57
+subjects) and dev (285 exemplars) splits are committed as JSONL and embedded in the binary, with sha256
+provenance in `data/manifest.json` and a hash-verification test guarding accidental edits
+(`docs/adr/0001-commit-mmlu-dataset.md`). Runs are direct, host-side OpenAI-compatible chat-completions
+calls — no Docker, no agent, no sandbox — scheduled from the `/run/mmlu` form
+(`/api/mmlu/queue/schedule`): one queue item and one result per question, 0- or 5-shot (dev-split
+exemplars only), seeded stratified draws (blank seed generates and records one; the seed lands on every
+item and result), an optional per-run parallelism override (1–64) on a batch-scoped concurrency lane that
+may exceed the global queue limit, and inline grading against the frozen answer key (an unparseable reply
+counts as wrong). Results land under `results/direct-{model}/mmlu/` (`category = "mmlu"`, agent
+`direct`, additive `mmlu_seed`/`mmlu_shots`/`mmlu_graded` fields; newest run overwrites regardless of
+correctness or duration, `attempts` increments). The `/mmlu` ranking page (`/api/mmlu-ranking`) ranks models
+by accuracy over distinct questions — newest result wins — with Wilson 95% CIs and a 100-question
+eligibility floor; explicitly ungraded results are excluded. MMLU stays out of `/scoring` and `/compare`.
+New config key `mmlu.request_timeout_secs` (default 300) bounds a single chat request.
+
+Correctness fixes landed alongside the feature:
+
+- **Exact stratified sampler** — a draw now returns exactly `n` distinct questions even when subject-size
+caps clip proportional quotas near the top of the range: leftover allocation water-fills by largest
+fractional remainder until every unit is placed (previously a clipped quota could leave the sample short).
+- **Newest-result-wins cache and ranking** — MMLU records are cache-keyed category-qualified
+(`{directory}/{language}/{exercise}/mmlu`) so they cannot collide with legacy same-name results, duplicate
+MMLU records merge newest-first (full-precision end timestamp, then `attempts`, then source path), and the
+`/mmlu` ranking obeys the same recency order as the persister's MMLU overwrite rule — correctness and
+duration never decide. Legacy `{directory}/{language}/{exercise}` cache lookups are preserved for
+non-MMLU categories.
+- **Delayed-body cancellation** — the MMLU client races the cancellation token against the response *body*
+read, not just the headers: a 200 whose body is delayed is dropped promptly on cancel instead of being
+awaited out to the timeout.
+- **Save-failure status** — a graded reply whose result could not be persisted now ends the session FAILED
+with the concrete (content-free) error, instead of logging a warning and marking the session COMPLETED.
+
 # Changelog — v1.7.1: scheduling skips completed results
 
 - **Scheduling: `retry=false` now skips completed results in every category** — the SWE-bench
