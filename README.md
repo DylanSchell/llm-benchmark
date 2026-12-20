@@ -383,7 +383,7 @@ See [docs/specs/swe-bench-lite.md](docs/specs/swe-bench-lite.md) for the full de
 A **MMLU** (Hendrycks) accuracy benchmark: four-way multiple-choice questions over 57 subjects. The frozen
 `cais/mmlu` test and dev splits are committed and embedded in the binary — the test split (14,042 questions) is
 the pool every run draws from; the dev split (5 exemplars per subject) is used only as few-shot prompt material
-and is never queued or scored — so a run needs no network access and no files on disk.
+and is never queued or scored — so loading and sampling the questions needs no network access or dataset files on disk.
 
 - **Run it:** `llm-benchmark web` → **Run MMLU** form (or `GET /run/mmlu`). Pick a model, a question count `n`
   (1 up to the embedded pool), and shots — exactly `0` (zero-shot) or `5` (five-shot, the paper standard). One
@@ -400,7 +400,7 @@ and is never queued or scored — so a run needs no network access and no files 
   own concurrency lane and may exceed the global queue parallelism; blank inherits the global limit.
 - **Results are isolated:** MMLU results live under `results/direct-{model}/mmlu/` and carry
   `category = "mmlu"`, with `language = <subject>` (e.g. `college_biology`) and `exerciseName = <question_id>`
-  (e.g. `college_biology-0042`). The agent recorded on every item and result is `direct`.
+  (e.g. `college_biology-0042`). The agent recorded on every item and result is `direct`; the model component of the run directory is sanitized (for example, a slash becomes `-`).
 - **Ranking:** the MMLU ranking page (`/mmlu`, JSON at `/api/mmlu-ranking`) ranks models by accuracy over
   **distinct** completed questions — a question a model ran more than once counts once and the newest saved run
   wins — with a Wilson 95% confidence interval and a 100-question eligibility floor (below it a model is listed

@@ -47,7 +47,10 @@ select one category at a time, and the default Exercism view excludes AoC 2015 a
 The MMLU category (`category = "mmlu"`) stores one result per question under its own namespace:
 
 ```
-results/direct-{model}/mmlu/result_direct_{subject}_{question_id}.json
+results/direct-{sanitized-model}/mmlu/result_direct_{subject}_{question_id}.json
+
+For example, question `college_biology-0042` in subject `college_biology` is stored as
+`result_direct_college_biology_college_biology-0042.json`.
 ```
 
 MMLU runs bypass agents entirely, so the agent recorded on every item and result is `direct` (the directory is
