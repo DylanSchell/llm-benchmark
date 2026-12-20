@@ -40,6 +40,8 @@ Every route, in router order.
 | GET | `/run` | `run_form` | Form to schedule benchmark runs |
 | GET | `/run-aoc` | `run_aoc_form` | Form to schedule Advent of Code 2015 runs |
 | GET | `/run-sweb` | `run_sweb_form` | Form to schedule SWE-bench Lite runs |
+| GET | `/mmlu` | `mmlu_dashboard` | MMLU accuracy ranking: models ranked by accuracy over distinct completed questions, Wilson 95% CI, 100-question eligibility floor |
+| GET | `/run/mmlu` | `run_mmlu_form` | Form to schedule MMLU runs |
 | GET | `/benchmark/{id}` | `view_benchmark` | Live view of one session, including its SSE stream |
 | GET | `/test` | `test_page` | Test/scratch page |
 | GET | `/results` | `results_page` | Results browser. Paginated (200 rows/page, `?page=`) and sorted server-side (`?sort=timestamp\|agent\|model\|category\|language\|exercise\|duration\|model_time\|tool_time\|grading\|success\|tokens\|tps&order=asc\|desc`); sort and pagination links preserve the active filters |
@@ -125,6 +127,45 @@ own per-instance task image (`registry.schell.io/sweb.eval.arm64.<iid>:latest` i
 cluster; a bare image name locally), lets the agent edit `/testbed`, runs the official
 `eval.sh` and grades its output. Results land under
 `results/{agent}-{model}/sweb/result_{agent}_python_{instance}.json`.
+
+### MMLU
+
+| Method | Path | Handler | Returns |
+|---|---|---|---|
+| GET | `/mmlu` | `mmlu_dashboard` | MMLU accuracy ranking page |
+| GET | `/api/mmlu-ranking` | `get_mmlu_ranking` | `MmluRankingResponse` (below) |
+| GET | `/run/mmlu` | `run_mmlu_form` | MMLU run form (page) |
+| POST | `/api/mmlu/queue/schedule` | `schedule_mmlu` | `{status, count, seed, parallelism, items}` |
+
+MMLU questions are answered by direct host-side chat-completions calls against the model under test — no agent,
+no Docker/sandbox — and graded inline against the frozen answer key. Scheduling draws `n` questions from the
+embedded test pool with a seeded stratified sample and queues one item per question (`agent = direct`,
+`category = mmlu`, `language = <subject>`, `exercise = <question_id>`).
+
+`/api/mmlu/queue/schedule` accepts a form **or** JSON body:
+
+| Field | Type | Notes |
+|---|---|---|
+| `model` | string | Required. The model under test — the only selector; there is no agent or thinking-level choice |
+| `n` | int, optional | Default `50`. Must be `1`..= the embedded test-pool size (14,042); above the pool a hand-crafted payload cannot smuggle in duplicates |
+| `shots` | int, optional | Default `0`. Exactly `0` (zero-shot) or `5` (five-shot, dev-split exemplars) — no other value is accepted or clamped |
+| `seed` | string, optional | Blank generates and records a fresh one; anything else must parse as a number |
+| `parallelism` | string, optional | Blank (or absent) inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped semaphore, which may exceed the global limit |
+| `retry` | bool, optional | `false` (default) skips questions that already have a successful result or a pending queue item; `true` re-runs them |
+
+The success response is `{"status": "scheduled", "count": N, "seed": …, "parallelism": …, "items": […]}`. It
+always reports the `seed` the draw used — generated when the form left it blank — even when every question was
+skipped and `items` is empty, so a scheduled run can be reproduced or audited from it alone. Validation errors
+return `{"status": "error", "error": "…"}` with an HTTP 200, naming the field and the accepted values.
+
+`/api/mmlu-ranking` returns `{models, min_questions, ranked_count, insufficient_count}`; each model row carries
+`questions` (distinct completed questions — the ranking denominator), `correct`, `accuracy`, the Wilson 95%
+`ci_lower`/`ci_upper`, `eligible`, `rank`, and a per-subject `subjects` breakdown. Ranking semantics: only
+`mmlu`-category results participate; a question a model ran more than once counts once and the **newest saved
+run wins** (correctness and duration never decide); results explicitly marked ungraded (`mmlu_graded = false`)
+are excluded; a model needs `min_questions` (100) distinct completed questions to be ranked at all — below the
+floor it is listed with `eligible: false` and `rank: null` ("insufficient data"). Rank order is accuracy
+descending, then question count descending, then model name. MMLU stays out of `/scoring` and `/compare`.
 
 ### Results
 

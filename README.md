@@ -378,6 +378,36 @@ runs and its output is graded against `tests.json` (`FAIL_TO_PASS` / `PASS_TO_PA
 
 See [docs/specs/swe-bench-lite.md](docs/specs/swe-bench-lite.md) for the full design.
 
+### MMLU
+
+A **MMLU** (Hendrycks) accuracy benchmark: four-way multiple-choice questions over 57 subjects. The frozen
+`cais/mmlu` test and dev splits are committed and embedded in the binary — the test split (14,042 questions) is
+the pool every run draws from; the dev split (5 exemplars per subject) is used only as few-shot prompt material
+and is never queued or scored — so a run needs no network access and no files on disk.
+
+- **Run it:** `llm-benchmark web` → **Run MMLU** form (or `GET /run/mmlu`). Pick a model, a question count `n`
+  (1 up to the embedded pool), and shots — exactly `0` (zero-shot) or `5` (five-shot, the paper standard). One
+  queue item, and one result, is created per question. There is no agent selector and no Docker: each question is
+  a direct, host-side `POST {inference_endpoint}/chat/completions` call — no agent, no sandbox — and the reply is
+  graded inline against the frozen answer key (an unparseable reply counts as wrong).
+- **Endpoint:** MMLU needs `inference_endpoint` (plus `api_key` when the server checks it) and calls it from the
+  host. A remote endpoint must be the HTTPS address, e.g. `https://llama-swap.schell.io/v1` — plain HTTP must not
+  be substituted for it.
+- **Reproducible draws:** questions come from a seeded stratified sample across subjects. Leave the seed blank and
+  one is generated and recorded; the same seed always draws the same questions, and the seed is stored on every
+  result. With `retry=false` (default) questions that already have a successful result — or are already queued —
+  are skipped; `retry=true` re-runs them. An optional per-run parallelism override (`1`–`64`) gives the batch its
+  own concurrency lane and may exceed the global queue parallelism; blank inherits the global limit.
+- **Results are isolated:** MMLU results live under `results/direct-{model}/mmlu/` and carry
+  `category = "mmlu"`, with `language = <subject>` (e.g. `college_biology`) and `exerciseName = <question_id>`
+  (e.g. `college_biology-0042`). The agent recorded on every item and result is `direct`.
+- **Ranking:** the MMLU ranking page (`/mmlu`, JSON at `/api/mmlu-ranking`) ranks models by accuracy over
+  **distinct** completed questions — a question a model ran more than once counts once and the newest saved run
+  wins — with a Wilson 95% confidence interval and a 100-question eligibility floor (below it a model is listed
+  but unranked).
+- **Out of the other views:** MMLU is correctness-only and stays out of `/scoring` and `/compare`, which keep
+  their speed/token and side-by-side measurements.
+
 ---
 
 ## Configuration Reference
@@ -391,6 +421,7 @@ See [docs/specs/swe-bench-lite.md](docs/specs/swe-bench-lite.md) for the full de
 | `inference_endpoint` | string | auto-detected | Host-side OpenAI-compatible base URL, used for `GET /models`. Omit it and the local ports `8000`, `8080`, `9931` are probed at startup |
 | `api_key` | string | — | Bearer token sent to `inference_endpoint` |
 | `model_load_timeout_secs` | int | `600` | How long to wait for the model under test to be loaded before an exercise starts (minimum 120). See [Keeping the model loaded](#keeping-the-model-loaded) |
+| `mmlu.request_timeout_secs` | int | `300` | Timeout in seconds for a single MMLU chat-completions request. MMLU runs are host-side, seconds-scale calls, so they get their own budget instead of `docker.timeout` |
 | `docker.image` | string | `ghcr.io/dylanschell/llm-benchmark-runner:latest` | Runner image |
 | `docker.work_dir` | string | `/workspace` | Working directory inside the container |
 | `docker.timeout` | int | `300` | Per-exercise container timeout in seconds (minimum 10). Does **not** include pulling the image |
