@@ -77,16 +77,21 @@ pub fn build_prompt(question: &MmluQuestion, exemplars: &[&MmluQuestion]) -> Str
 
 /// Extract the model's chosen letter from a chat-completion response.
 ///
-/// Tolerant, in priority order:
+/// Tolerant, in priority order (first match wins):
 /// 1. the first standalone `A`–`D` token following the last occurrence of
 ///    `answer` (any case); tokens are split on non-alphanumerics, so
 ///    "The answer is (B) because…" and "Answer: C" both resolve, while a
 ///    letter embedded in a word ("complex") does not;
-/// 2. a lone `A`–`D` (optionally parenthesised or followed by `)`) on the
-///    last non-empty line.
+/// 2. a lone `A`–`D` on the last non-empty line, optionally wrapped in
+///    parentheses, brackets or markdown emphasis (`(D)`, `**D**`, `_D_`);
+/// 3. a letter-led choice: an `A`–`D` at the very start of the reply
+///    immediately followed by `.`, `)` or `:` — the "D. Descends from
+///    heaven" / "D)" / "D:" shape a model uses when it echoes the option.
 ///
-/// Returns `None` when no letter can be extracted — callers count that as a
-/// wrong answer (correctness is a gate, never a weight).
+/// Branches 2 and 3 stay deliberately narrow: a bare letter followed by a
+/// space ("A and B") or prose that does not begin with a letter remains
+/// unparseable. Returns `None` when no letter can be extracted — callers
+/// count that as a wrong answer (correctness is a gate, never a weight).
 pub fn parse_answer(response: &str) -> Option<u8> {
     // 1. First standalone A–D token after the last "answer" marker.
     if let Some(idx) = response.to_lowercase().rfind("answer") {
@@ -101,18 +106,27 @@ pub fn parse_answer(response: &str) -> Option<u8> {
             }
         }
     }
-    // 2. A lone letter on the last non-empty line.
+    // 2. A lone letter on the last non-empty line, allowing wrapping
+    //    parentheses/brackets/markdown emphasis.
     if let Some(line) = response.lines().rev().find(|l| !l.trim().is_empty()) {
-        let trimmed = line.trim();
-        let cleaned = trimmed
-            .trim_start_matches(['(', '['])
-            .trim_end_matches([')', ']']);
+        let cleaned = line
+            .trim()
+            .trim_start_matches(['(', '[', '*', '_'])
+            .trim_end_matches([')', ']', '*', '_']);
         let mut chars = cleaned.chars();
         if let (Some(first), None) = (chars.next(), chars.next()) {
             let upper = first.to_ascii_uppercase() as u8;
             if (b'A'..=b'D').contains(&upper) {
                 return Some(upper - b'A');
             }
+        }
+    }
+    // 3. Letter-led choice: "D.", "D) ...", "D: ...", "D. Descends from heaven".
+    let mut chars = response.trim().chars();
+    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+        let upper = first.to_ascii_uppercase() as u8;
+        if (b'A'..=b'D').contains(&upper) && matches!(second, '.' | ')' | ':') {
+            return Some(upper - b'A');
         }
     }
     None
@@ -323,6 +337,47 @@ mod tests {
         assert_eq!(parse_answer("E"), None);
         assert_eq!(parse_answer("A and B"), None);
         assert_eq!(parse_answer(""), None);
+    }
+
+    /// Regression: the first MMLU run (world_religions-0126, expected D) had
+    /// the model echo "D. Descends from heaven" and it was graded
+    /// "unparseable reply, graded wrong". A letter-led choice must resolve.
+    #[test]
+    fn parse_answer_resolves_letter_led_choice() {
+        // The exact raw reply from the run.
+        assert_eq!(parse_answer("D. Descends from heaven"), Some(3));
+        // Bare letter + delimiter, and the other delimiters models use.
+        assert_eq!(parse_answer("D."), Some(3));
+        assert_eq!(parse_answer("D) Descends from heaven"), Some(3));
+        assert_eq!(parse_answer("D: Descends from heaven"), Some(3));
+        // Case-insensitive.
+        assert_eq!(parse_answer("d. descends from heaven"), Some(3));
+        // Letter-led answer followed by an explanation still resolves.
+        assert_eq!(
+            parse_answer("B. The mitochondria\nBecause it is..."),
+            Some(1)
+        );
+    }
+
+    /// A lone letter wrapped in markdown emphasis (bold/italic) resolves.
+    #[test]
+    fn parse_answer_resolves_markdown_emphasis() {
+        assert_eq!(parse_answer("**D**"), Some(3));
+        assert_eq!(parse_answer("_B_"), Some(1));
+        assert_eq!(parse_answer("*A*"), Some(0));
+        assert_eq!(parse_answer("(**C**)"), Some(2));
+    }
+
+    /// The new branches must not swallow genuinely ambiguous replies: prose,
+    /// multi-letter answers and a letter followed by a space stay unparseable.
+    #[test]
+    fn parse_answer_stays_strict_on_ambiguous_replies() {
+        assert_eq!(parse_answer("A and B"), None);
+        assert_eq!(parse_answer("The correct option is B."), None);
+        assert_eq!(parse_answer("I do not know."), None);
+        assert_eq!(parse_answer(""), None);
+        // Letter-led requires a '.'/')'/':' delimiter; a bare letter + space is prose.
+        assert_eq!(parse_answer("D is the right choice here"), None);
     }
 
     #[test]
