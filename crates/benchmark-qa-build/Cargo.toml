@@ -1,0 +1,21 @@
+[package]
+name = "benchmark-qa-build"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Dataset sourcing machinery for the QA benchmark bundle: pin lock model, verified curl downloads, GPQA conversion and the deterministic repin tool"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+csv = { workspace = true }
+zip = { workspace = true }
+benchmark-qa = { path = "../benchmark-qa" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

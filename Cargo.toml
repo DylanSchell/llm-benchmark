@@ -10,6 +10,7 @@ members = [
     "crates/benchmark-aoc2015",
     "crates/benchmark-mmlu",
     "crates/benchmark-qa",
+    "crates/benchmark-qa-build",
     "benchmark-web",
     "benchmark-token-report",
     "benchmark-reporter",
@@ -113,6 +114,12 @@ tempfile = "3"
 globset = "0.4"
 sha2 = "0.10"
 md-5 = "0.10"
+
+# QA dataset sourcing (build-time). `zip` is pinned exactly because the hermetic tests synthesize
+# ZipCrypto fixtures through its `unstable::write` API, which the crate itself requires an exact
+# specifier for.
+zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
+csv = "1.4"
 
 # Embedded exercise bundle
 rust-embed = "8"
