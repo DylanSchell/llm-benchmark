@@ -83,7 +83,7 @@ pub struct ConverterLock {
     /// Converter schema version; bumped when conversion semantics change.
     pub version: u32,
     /// Constant seed for the frozen choice shuffle
-    /// ([`benchmark_qa::SeededRng`], Fisher–Yates). Pinned so the emitted
+    /// (`crate::rng::SeededRng`, Fisher–Yates). Pinned so the emitted
     /// answer indices are reproducible.
     pub shuffle_seed: u64,
 }

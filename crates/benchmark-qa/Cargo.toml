@@ -6,3 +6,18 @@ authors.workspace = true
 license.workspace = true
 description = "Generic QA machinery: seeded RNG, stratified sampling, answer-letter extraction and the QaItem dispatch surface, shared by MMLU and the QA categories."
 publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust-embed = { workspace = true, features = [
+    "compression",
+    "debug-embed",
+    "deterministic-timestamps",
+] }
+
+[build-dependencies]
+benchmark-qa-build = { path = "../benchmark-qa-build" }
+
+[dev-dependencies]
+benchmark-qa-build = { path = "../benchmark-qa-build" }

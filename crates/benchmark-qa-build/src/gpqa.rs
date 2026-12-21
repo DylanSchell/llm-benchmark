@@ -30,11 +30,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use benchmark_qa::SeededRng;
 use serde::Serialize;
 use zip::ZipArchive;
 
 use crate::lock::{ArtifactLock, DatasetLock, SourceLock};
+use crate::rng::SeededRng;
 
 /// Dataset name as keyed in the lock.
 pub const DATASET: &str = "gpqa";
@@ -187,8 +187,9 @@ pub fn slugify(value: &str) -> String {
 /// 4. Shuffle each question's four choices with one [`SeededRng`] stream
 ///    seeded by `shuffle_seed`, Fisher–Yates, questions processed in sorted-id
 ///    order; record the POST-SHUFFLE index of the correct choice. (The raw
-///    CSV always lists the correct answer first; freezing that order would be
-///    a deterministic A-bias.)
+///    CSV always lists the correct answer first — in the FINAL block's
+///    `Correct Answer` column, the first of the four answer fields; freezing
+///    that order would be a deterministic A-bias.)
 ///
 /// Returns the tallies for the lock's `counts`/`groups`.
 pub fn convert_gpqa_csv(

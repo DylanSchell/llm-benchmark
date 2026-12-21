@@ -20,6 +20,8 @@
 //! category-parameterized surface the executor, scheduler and ranking speak
 //! is [`QaItem`] + [`qa_build_prompt`] + [`grade`].
 
+pub mod gpqa;
+
 /// A question-like item that can enter a QA pool. The stratified sampler only
 /// needs a stable per-item identifier and the key it stratifies over
 /// (MMLU: subject; GPQA: domain; MMLU-Pro: category; AIME: year).

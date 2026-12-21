@@ -310,13 +310,18 @@ dependencies = [
 [[package]]
 name = "benchmark-qa"
 version = "1.7.1"
+dependencies = [
+ "benchmark-qa-build",
+ "rust-embed",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "benchmark-qa-build"
 version = "1.7.1"
 dependencies = [
  "anyhow",
- "benchmark-qa",
  "csv",
  "serde",
  "serde_json",

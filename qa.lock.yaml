@@ -1,0 +1,53 @@
+# qa.lock.yaml
+#
+# Pin lock for the QA benchmark datasets. Generated and maintained by
+# `cargo run -p benchmark-qa-build --bin repin`; do not hand-edit hashes.
+#
+# Every build verifies downloads and staged artifacts against these pins and fails
+# with a re-pin instruction on drift. The lock is never rewritten automatically.
+version: 1
+datasets:
+  gpqa:
+    source:
+      repo: https://github.com/idavidrein/gpqa
+      revision: 56686c06f5e19865c153de0fdb11be3890014df7
+    artifact:
+      path: dataset.zip
+      sha256: 461ae7329f15a3e35f8184d2dac24b990f34fdf12f366ca4062d8e6638cd08dc
+      bytes: 2348038
+    staged:
+      csv:
+        path: gpqa_diamond.csv
+        sha256: 41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305
+      jsonl:
+        path: gpqa.jsonl
+        sha256: 0e7524ca41141d60ab18caf7fb62611d65d3d39617820ca2e6b87c70bf91aeef
+    counts:
+      questions: 198
+    groups:
+      domains:
+        Biology: 19
+        Chemistry: 93
+        Physics: 86
+      subdomains:
+        Astrophysics: 13
+        Chemistry (general): 20
+        Condensed Matter Physics: 1
+        Electromagnetism and Photonics: 6
+        Genetics: 4
+        High-energy particle physics: 14
+        Inorganic Chemistry: 1
+        Molecular Biology: 15
+        Optics and Acoustics: 1
+        Organic Chemistry: 72
+        Physics (general): 19
+        Quantum Mechanics: 25
+        Relativistic Mechanics: 7
+    license:
+      code: MIT
+      data: CC-BY-4.0
+      attribution: GPQA (c) by Irving David Rein
+    id_scheme: '{subdomain-slug}-{nnn}'
+    converter:
+      version: 1
+      shuffle_seed: 20261221

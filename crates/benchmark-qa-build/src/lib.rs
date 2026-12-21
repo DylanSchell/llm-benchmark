@@ -25,6 +25,7 @@ pub mod download;
 pub mod gpqa;
 pub mod lock;
 pub mod repin;
+mod rng;
 pub mod verify;
 
 pub use lock::{

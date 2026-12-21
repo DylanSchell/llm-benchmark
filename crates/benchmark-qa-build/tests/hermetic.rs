@@ -502,6 +502,82 @@ fn gpqa_converter_is_deterministic_and_seed_sensitive() {
     );
 }
 
+/// Frozen-shuffle determinism at the seed `qa.lock.yaml` pins for gpqa
+/// (`shuffle_seed: 20261221`), Task 7's pin gate: re-running the converter
+/// reproduces byte-identical JSONL, and the shuffle BREAKS the raw CSV's
+/// fixed position — the correct answer is the first FINAL answer field
+/// pre-shuffle (198/198 upstream), so post-shuffle the recorded answer
+/// indices must vary; an all-zero column would be the deterministic A-bias
+/// the shuffle exists to prevent. The recorded index must also always point
+/// at the question's correct choice (the shuffle never loses it).
+#[test]
+fn frozen_shuffle_at_the_pinned_seed_is_byte_stable_and_breaks_position_zero() {
+    const PINNED_SEED: u64 = 20261221; // the seed qa.lock.yaml pins for gpqa
+    let tmp = tempfile::tempdir().unwrap();
+    let csv_path = tmp.path().join("gpqa_diamond.csv");
+    fs::write(&csv_path, fixture_csv()).unwrap();
+
+    let run = |name: &str| {
+        let out = tmp.path().join(name);
+        convert_gpqa_csv(&csv_path, &out, PINNED_SEED).unwrap();
+        fs::read(&out).unwrap()
+    };
+    let first = run("run-1.jsonl");
+    let second = run("run-2.jsonl");
+    let third = run("run-3.jsonl");
+    assert_eq!(
+        first, second,
+        "re-running the converter with the pinned seed must reproduce identical JSONL bytes"
+    );
+    assert_eq!(second, third, "three runs, one byte-stable output");
+
+    let records = jsonl_records(&tmp.path().join("run-1.jsonl"));
+    let answers: Vec<u64> = records
+        .iter()
+        .map(|r| r["answer"].as_u64().unwrap())
+        .collect();
+    assert!(
+        answers.iter().any(|&a| a != 0),
+        "the shuffle must break the pre-shuffle fixed position: no answer may \
+         sit at index 0 in every question, got {answers:?}"
+    );
+
+    // The recorded index must always point at the fixture's correct answer
+    // for that question (question -> correct, from `fixture_csv`).
+    let correct_by_question: std::collections::HashMap<&str, &str> = [
+        (
+            "Which of the following\nspans two lines in the source export?",
+            "Diethyl ether",
+        ),
+        (
+            r"The Arrhenius expression $k = A\,e^{-E_a/RT}$ implies which behaviour?",
+            "Rate rises with temperature",
+        ),
+        ("What is the gas constant R, in J/(mol·K)?", "8.314"),
+        (
+            "Heisenberg's principle limits simultaneous knowledge of which pair?",
+            "Position and momentum",
+        ),
+        (
+            "Which enzyme, in vitro, unwinds the double helix using ATP?",
+            "Helicase",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    for record in &records {
+        let question = record["question"].as_str().unwrap();
+        let correct = correct_by_question[question];
+        let choices = record["choices"].as_array().unwrap();
+        let answer = record["answer"].as_u64().unwrap() as usize;
+        assert_eq!(
+            choices[answer].as_str().unwrap(),
+            correct,
+            "the recorded answer index must point at the correct choice"
+        );
+    }
+}
+
 #[test]
 fn gpqa_rejects_empty_answer_field() {
     let tmp = tempfile::tempdir().unwrap();
