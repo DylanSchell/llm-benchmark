@@ -7,14 +7,21 @@
 //! load-bearing benchmark content — the hash verification test is the guard
 //! against accidental edits.
 //!
-//! The frozen pure contract (question model, prompt builder, answer parser,
-//! seeded stratified sampler) lives in this file; the dataset loading
-//! (embedded JSONL, pool accessors, few-shot exemplars) lives in [`dataset`]
-//! and is re-exported at the crate root: [`dataset()`], [`test_questions()`],
-//! [`dev_questions()`], [`exemplars_for()`].
+//! The question model ([`MmluQuestion`]) and the dataset loading (embedded
+//! JSONL, pool accessors, few-shot exemplars) live in this crate:
+//! [`dataset()`], [`test_questions()`], [`dev_questions()`],
+//! [`exemplars_for()`]. The generic machinery — seeded RNG, stratified
+//! sampler, answer-letter parser and the letter-format prompt builder — now
+//! lives in `benchmark-qa` and is re-exported here unchanged, so every
+//! existing path ([`SeededRng`], [`stratified_sample`], [`parse_answer`],
+//! [`build_prompt`]) and every frozen behavior is preserved.
 
 mod dataset;
 
+pub use benchmark_qa::{
+    build_prompt, parse_answer, parse_letter, stratified_sample, QaPoolItem, QaPromptItem,
+    SeededRng,
+};
 pub use dataset::{dataset, dev_questions, exemplars_for, test_questions, MmluDataset};
 
 use serde::{Deserialize, Serialize};
@@ -45,275 +52,49 @@ impl MmluQuestion {
     }
 }
 
-/// Build the MMLU prompt for `question`.
-///
-/// Zero-shot when `exemplars` is empty; the paper-standard format otherwise:
-/// a subject header, then each exemplar as a solved Q/A pair, then the target
-/// question with lettered choices and a trailing `Answer:` the model completes.
-/// The format is frozen: answer extraction (and any future prompt tuning) is
-/// tuned against this exact shape.
-pub fn build_prompt(question: &MmluQuestion, exemplars: &[&MmluQuestion]) -> String {
-    let mut prompt = String::new();
-    if let Some(first) = exemplars.first() {
-        prompt.push_str(&format!(
-            "The following are multiple choice questions (with answers) about {}.\n\n",
-            first.subject
-        ));
+/// The stratified sampler's view of an MMLU question: the pool identifier and
+/// the subject it stratifies over.
+impl QaPoolItem for MmluQuestion {
+    fn id(&self) -> &str {
+        &self.id
     }
-    for ex in exemplars {
-        prompt.push_str(&format!(
-            "{}\nAnswer: {}\n\n",
-            ex.question,
-            ex.answer_letter()
-        ));
-    }
-    prompt.push_str(&format!("{}\n", question.question));
-    for (i, choice) in question.choices.iter().enumerate() {
-        prompt.push_str(&format!("{}. {}\n", (b'A' + i as u8) as char, choice));
-    }
-    prompt.push_str("Answer:");
-    prompt
-}
-
-/// Extract the model's chosen letter from a chat-completion response.
-///
-/// Tolerant, in priority order (first match wins):
-/// 1. the first standalone `A`–`D` token following the last `answer` marker
-///    that has one (any case); tokens are split on non-alphanumerics, so
-///    "The answer is (B) because…" and "Answer: C" both resolve, while a
-///    letter embedded in a word ("complex") does not. The English article
-///    "a" never counts, and every marker is scanned (not just the last), so
-///    a stray "answer" inside a choice or explanation cannot steal the
-///    letter that follows an earlier "Answer:";
-/// 2. a lone `A`–`D` on the last non-empty line, optionally wrapped in
-///    parentheses, brackets or markdown emphasis (`(D)`, `**D**`, `_D_`);
-/// 3. a letter-led choice: an `A`–`D` opening the reply (optionally preceded
-///    by emphasis/brackets), either as a standalone emphasized letter
-///    (`**D**`, `**A** — recover …`) or immediately/after a space followed by
-///    `.`, `)`, `:`, an em/en dash (`D.`, `D)`, `**B. abelian group**`).
-///
-/// Branches 2 and 3 stay deliberately narrow: a bare letter followed by a
-/// space ("A and B") or prose that does not begin with a letter remains
-/// unparseable. Returns `None` when no letter can be extracted — callers
-/// count that as a wrong answer (correctness is a gate, never a weight).
-pub fn parse_answer(response: &str) -> Option<u8> {
-    // 1. The last "answer" marker whose tail holds a standalone A–D token.
-    //    The English article "a" never counts (prose, not an answer). Every
-    //    marker is scanned, not just the last: a later choice or explanation
-    //    often contains the word "answer" (e.g. "insufficient information to
-    //    answer this question") while the real answer follows an earlier
-    //    "Answer:" — so the last *valid* marker wins.
-    let mut found: Option<u8> = None;
-    let lower = response.to_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find("answer") {
-        let idx = from + rel;
-        let tail = &response[idx + "answer".len()..];
-        for token in tail.split(|c: char| !c.is_alphanumeric()) {
-            let mut chars = token.chars();
-            if let (Some(first), None) = (chars.next(), chars.next()) {
-                if first == 'a' {
-                    continue; // standalone article, not an answer letter
-                }
-                let upper = first.to_ascii_uppercase() as u8;
-                if (b'A'..=b'D').contains(&upper) {
-                    found = Some(upper - b'A');
-                    break; // first valid token after this marker
-                }
-            }
-        }
-        from = idx + 1;
-    }
-    if let Some(v) = found {
-        return Some(v);
-    }
-    // 2. A lone letter on the last non-empty line, allowing wrapping
-    //    parentheses/brackets/markdown emphasis.
-    if let Some(line) = response.lines().rev().find(|l| !l.trim().is_empty()) {
-        let cleaned = line
-            .trim()
-            .trim_start_matches(['(', '[', '*', '_'])
-            .trim_end_matches([')', ']', '*', '_']);
-        let mut chars = cleaned.chars();
-        if let (Some(first), None) = (chars.next(), chars.next()) {
-            let upper = first.to_ascii_uppercase() as u8;
-            if (b'A'..=b'D').contains(&upper) {
-                return Some(upper - b'A');
-            }
-        }
-    }
-    // 3. Letter-led choice: the reply opens with an A–D (optionally preceded by
-    //    emphasis/brackets), either as a standalone emphasized letter ("**D**",
-    //    "**A** — recover") or followed by a delimiter ("D.", "D)", "D:",
-    //    "**B. abelian group**").
-    let head = response.trim().trim_start_matches(['(', '[', '*', '_']);
-    if let Some(first) = head.chars().next() {
-        let upper = first.to_ascii_uppercase() as u8;
-        if (b'A'..=b'D').contains(&upper) {
-            let rest = &head[first.len_utf8()..];
-            // (a) Standalone emphasized letter: the letter is closed by emphasis
-            //     and what follows is not a word continuation ("**A** —", "**D**",
-            //     "**D**\n" qualify; a bolded "**A**ward" does not).
-            let standalone_emphasized = rest.starts_with(['*', '_'])
-                && rest
-                    .trim_start_matches(['*', '_'])
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric());
-            // (b) Letter-led choice: a delimiter, optionally after a space.
-            let letter_led = rest
-                .trim_start_matches([' ', '\t'])
-                .starts_with(['.', ')', ':', '—', '–']);
-            if standalone_emphasized || letter_led {
-                return Some(upper - b'A');
-            }
-        }
-    }
-    None
-}
-
-/// Deterministic seeded RNG (SplitMix64). MMLU sampling must be reproducible
-/// from a recorded seed, and the workspace has no RNG dependency — a 24-bit
-/// state machine is all a stratified draw over ≤14k items needs.
-#[derive(Debug, Clone)]
-pub struct SeededRng(u64);
-
-impl SeededRng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform index in `0..bound` (bound must be > 0).
-    pub fn below(&mut self, bound: usize) -> usize {
-        (self.next_u64() % bound as u64) as usize
-    }
-
-    /// Fisher–Yates shuffle in place.
-    pub fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            let j = self.below(i + 1);
-            items.swap(i, j);
-        }
+    fn group(&self) -> &str {
+        &self.subject
     }
 }
 
-/// Draw `n` questions from `questions` using a stratified sample seeded by
-/// `seed`.
-///
-/// - When `n >= subject_count`: at least one question per subject, then the
-///   remainder allocated proportionally to subject size using the
-///   largest-remainder method. Subject sizes are hard caps: a subject whose
-///   quota is clipped by its size yields its share to the subjects with
-///   spare room, so the allocation always sums to exactly `n`.
-/// - When `n < subject_count`: pick `n` distinct subjects at random and take
-///   one question from each.
-///
-/// Within each subject the draw is a seeded Fisher–Yates shuffle. The result
-/// is deterministic for a given (`questions` order, `n`, `seed`). `n` is
-/// clamped to `questions.len()`.
-pub fn stratified_sample(questions: &[MmluQuestion], n: usize, seed: u64) -> Vec<MmluQuestion> {
-    let n = n.min(questions.len());
-    if n == 0 {
-        return Vec::new();
+/// The prompt builder's accessor surface for MMLU: the frozen letter format
+/// itself lives in `benchmark_qa::build_prompt`.
+impl QaPromptItem for MmluQuestion {
+    fn question_text(&self) -> &str {
+        &self.question
     }
-    let mut rng = SeededRng::new(seed);
+    fn choices(&self) -> &[String] {
+        &self.choices
+    }
+    fn answer_letter(&self) -> char {
+        MmluQuestion::answer_letter(self)
+    }
+    fn subject_header(&self) -> &str {
+        &self.subject
+    }
+}
 
-    // Group indices by subject, preserving first-seen subject order.
-    let mut subject_order: Vec<&str> = Vec::new();
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (i, q) in questions.iter().enumerate() {
-        match subject_order.iter().position(|s| *s == q.subject) {
-            Some(pos) => groups[pos].push(i),
-            None => {
-                subject_order.push(&q.subject);
-                groups.push(vec![i]);
-            }
+/// The dispatch surface's MMLU item: this crate owns the mapping from its
+/// dataset type onto `benchmark-qa`'s [`QaItem`] payload — `MmluItem` is
+/// foreign here but `MmluQuestion` local, so the orphan rule puts the impl
+/// in this crate (the same pattern as the `QaPoolItem`/`QaPromptItem` impls
+/// above). The executor and the scheduler convert at the boundary.
+impl From<&MmluQuestion> for benchmark_qa::MmluItem {
+    fn from(q: &MmluQuestion) -> Self {
+        benchmark_qa::MmluItem {
+            id: q.id.clone(),
+            subject: q.subject.clone(),
+            question: q.question.clone(),
+            choices: q.choices.to_vec(),
+            answer: q.answer,
         }
     }
-    let subject_count = subject_order.len();
-
-    let mut allocation = vec![0usize; subject_count];
-    if n >= subject_count {
-        // Floor of 1 per subject, remainder by largest-remainder proportion.
-        for slot in allocation.iter_mut() {
-            *slot = 1;
-        }
-        let remaining_target = n - subject_count;
-        let total: usize = groups.iter().map(|g| g.len()).sum();
-        let mut assigned = 0usize;
-        let mut remainders: Vec<(usize, u128)> = Vec::new();
-        for (s, group) in groups.iter().enumerate() {
-            // Quotas are computed against the ORIGINAL target; the per-group
-            // take is capped at the subject's size minus its guaranteed 1.
-            let numer = remaining_target as u128 * group.len() as u128;
-            let whole = (numer / total as u128) as usize;
-            let take = whole.min(group.len() - 1);
-            allocation[s] += take;
-            assigned += take;
-            remainders.push((s, numer % total as u128));
-        }
-        // Distribute any leftovers by largest fractional remainder,
-        // water-filling in remainder order: passes repeat until every unit
-        // is placed. One pass is not enough — a subject whose proportional
-        // quota was clipped by its size can leave more leftover than there
-        // are subjects with spare room, and the surplus belongs to whichever
-        // subjects still have capacity, highest remainder first. Because the
-        // pool holds at least `n` questions (`n` was clamped), spare capacity
-        // always covers the leftover, so this terminates with the allocation
-        // summing to exactly `n`.
-        remainders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut leftover = remaining_target - assigned;
-        while leftover > 0 {
-            let mut placed = false;
-            for &(s, _) in &remainders {
-                if leftover == 0 {
-                    break;
-                }
-                if allocation[s] < groups[s].len() {
-                    allocation[s] += 1;
-                    leftover -= 1;
-                    placed = true;
-                }
-            }
-            debug_assert!(
-                placed,
-                "pool holds >= n questions, so spare capacity must cover the leftover"
-            );
-            if !placed {
-                // Unreachable while n <= questions.len(); guards release builds.
-                break;
-            }
-        }
-    } else {
-        // Fewer draws than subjects: pick n distinct subjects, one question each.
-        let mut subject_idx: Vec<usize> = (0..subject_count).collect();
-        rng.shuffle(&mut subject_idx);
-        for s in subject_idx.into_iter().take(n) {
-            allocation[s] = 1;
-        }
-    }
-
-    let mut out = Vec::with_capacity(n);
-    for (s, group) in groups.iter().enumerate() {
-        let take = allocation[s];
-        if take == 0 {
-            continue;
-        }
-        let mut idx = group.clone();
-        rng.shuffle(&mut idx);
-        for i in idx.into_iter().take(take) {
-            out.push(questions[i].clone());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -334,6 +115,25 @@ mod tests {
     fn answer_letter_maps_index() {
         assert_eq!(q("x-1", "s", 0).answer_letter(), 'A');
         assert_eq!(q("x-2", "s", 3).answer_letter(), 'D');
+    }
+
+    /// The dispatch-surface conversion mirrors every field (the executor and
+    /// the scheduler build `QaItem`s through it).
+    #[test]
+    fn from_ref_converts_to_qa_mmlu_item() {
+        let question = q("college_biology-0001", "college_biology", 2);
+        let item: benchmark_qa::MmluItem = (&question).into();
+        assert_eq!(item.id, question.id);
+        assert_eq!(item.subject, question.subject);
+        assert_eq!(item.question, question.question);
+        assert_eq!(item.choices, question.choices.to_vec());
+        assert_eq!(item.answer, question.answer);
+        assert_eq!(item.answer_letter(), 'C');
+        // The converted item carries the same prompt bytes.
+        assert_eq!(
+            benchmark_qa::build_prompt(&item, &[]),
+            benchmark_qa::build_prompt(&question, &[])
+        );
     }
 
     #[test]

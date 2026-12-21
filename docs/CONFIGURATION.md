@@ -256,6 +256,17 @@ container, no agent — so they are seconds-scale and get their own per-request 
 of `docker.timeout`. The endpoint itself is `inference_endpoint` (+ `api_key`); a remote endpoint must
 be its HTTPS address (e.g. `https://llama-swap.schell.io/v1`) — plain HTTP must not be substituted.
 
+### `qa`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `request_timeout_secs` | int | `300` | Seconds allowed for a single chat-completions request for the QA categories other than mmlu (gpqa, mmlupro, aime) |
+
+The three QA categories beyond MMLU run through the same direct chat-completions path, but with their
+own timeout budget: AIME CoT replies on reasoning models can run long, so the knob exists per the
+"never hardcode a configured value" rule. `mmlu.request_timeout_secs` stays MMLU-only; the endpoint is
+`inference_endpoint` (+ `api_key`) as for MMLU.
+
 ### `output`
 
 | Key | Type | Default | Meaning |

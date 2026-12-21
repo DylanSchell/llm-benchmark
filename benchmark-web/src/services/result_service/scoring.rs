@@ -89,13 +89,14 @@ fn scoring_time(result: &IndividualResult) -> Option<f64> {
 }
 
 /// Which results a scoring view includes. `None` is the Exercism family — AoC days,
-/// SWE-bench instances and MMLU questions never pollute it; `Some("aoc2015")` and
-/// `Some("sweb")` score only their own category. SWE-bench instances explicitly
-/// marked not graded (the known-broken pyvista oracle) are excluded from scoring
-/// as well. MMLU has no scoring category at all: its ranking lives on `/mmlu`.
+/// SWE-bench instances and the QA-category questions (MMLU, GPQA, MMLU-Pro, AIME)
+/// never pollute it; `Some("aoc2015")` and `Some("sweb")` score only their own
+/// category. SWE-bench instances explicitly marked not graded (the known-broken
+/// pyvista oracle) are excluded from scoring as well. The QA categories have no
+/// scoring category at all: each ranks on its own accuracy page.
 fn in_scored_category(result: &IndividualResult, category: Option<&str>) -> bool {
     match category {
-        None | Some("") => !result.is_aoc2015() && !result.is_sweb() && !result.is_mmlu(),
+        None | Some("") => !result.is_aoc2015() && !result.is_sweb() && !result.is_qa(),
         Some("aoc2015") => result.is_aoc2015(),
         Some("sweb") => {
             result.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&result.exercise)
@@ -583,6 +584,29 @@ mod tests {
         }
     }
 
+    /// A question from one of the three new QA categories (GPQA / MMLU-Pro /
+    /// AIME), in its own category and directory, under the `direct` agent like
+    /// every QA run.
+    fn qa_run(
+        model: &str,
+        category: Category,
+        question: &str,
+        group: &str,
+        duration_ms: u64,
+    ) -> FixtureRun {
+        FixtureRun {
+            agent: "direct",
+            result: AgentResult::builder()
+                .category(category)
+                .exercise_name(question.to_string())
+                .language(group.to_string())
+                .success(true)
+                .duration_ms(duration_ms)
+                .model(model.to_string())
+                .build(),
+        }
+    }
+
     /// A reference-agent baseline: it copies the reference solution and calls no
     /// model, so it is correct by construction and takes no output tokens.
     fn reference_run(language: &str, exercise: &str, duration_ms: u64) -> FixtureRun {
@@ -940,6 +964,63 @@ mod tests {
         assert!(
             mmlu_rows.is_empty(),
             "the mmlu category has no scoring view"
+        );
+    }
+
+    /// The three new QA categories are correctness-only items with their own
+    /// ranking pages: they neither become scoring rows nor count towards an
+    /// Exercism denominator (the MMLU exclusion above, unmodified, is the
+    /// regression proof), and no QA category selects a scoring view at all.
+    #[test]
+    fn qa_questions_are_not_scored() {
+        let runs = [
+            run("swift", "rust", "one", 1_000, 100, true),
+            qa_run(
+                "swift",
+                Category::Gpqa,
+                "organic_chemistry-017",
+                "organic_chemistry",
+                500,
+            ),
+            qa_run("swift", Category::MmluPro, "math-4211", "math", 500),
+            qa_run("swift", Category::Aime, "2025-i-07", "2025", 500),
+            // MMLU in the same fixture: the widened `is_qa()` filter must not
+            // change its behaviour.
+            mmlu_run("swift", "college_biology-0001", "college_biology", 500),
+        ];
+        let expected = expected(&["one", "two"]);
+
+        let (service, dir) = fixture(&runs);
+        let rows = service.calculate_scores(None, None, None, None, false, None);
+        let scores = service.get_model_scores(None, None, false, None, &expected);
+        // Even an explicit QA category selects nothing: there is no QA scoring
+        // view, and unknown categories score no results.
+        let gpqa_rows = service.calculate_scores(None, None, None, None, false, Some("gpqa"));
+        let mmlupro_rows = service.calculate_scores(None, None, None, None, false, Some("mmlupro"));
+        let aime_rows = service.calculate_scores(None, None, None, None, false, Some("aime"));
+        std::fs::remove_dir_all(&dir).ok();
+
+        // The non-QA category still scores: the one Exercism row is in.
+        assert!(
+            rows.iter().all(|r| r.exercise == "one"),
+            "QA rows must not be scored: {:?}",
+            rows.iter().map(|r| &r.exercise).collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len(), 1);
+        // Four QA passes must not carry a 1-of-2 Exercism model to 100%.
+        assert!((scores[0].avg_success_rate - 0.5).abs() < 1e-9);
+        assert!(!scores[0].perfect);
+        assert!(
+            gpqa_rows.is_empty(),
+            "the gpqa category has no scoring view"
+        );
+        assert!(
+            mmlupro_rows.is_empty(),
+            "the mmlupro category has no scoring view"
+        );
+        assert!(
+            aime_rows.is_empty(),
+            "the aime category has no scoring view"
         );
     }
 

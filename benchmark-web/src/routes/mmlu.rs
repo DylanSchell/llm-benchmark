@@ -10,7 +10,7 @@
 //!
 //! The run side schedules `Category::Mmlu` queue items that the executor
 //! answers with direct chat-completions calls — no agent, no sandbox. See
-//! `services::benchmark_executor::BenchmarkExecutor::execute_mmlu`.
+//! `services::benchmark_executor::BenchmarkExecutor::execute_qa`.
 
 use super::queue::FlexibleForm;
 use super::{AppState, TemplateEngine};

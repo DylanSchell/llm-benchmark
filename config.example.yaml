@@ -149,6 +149,13 @@ mmlu:
   # Seconds allowed for a single MMLU chat-completion request. Default 300.
   request_timeout_secs: 300
 
+# QA benchmark categories other than mmlu (gpqa, mmlupro, aime): direct
+# chat-completions calls like MMLU, with their own per-request timeout
+# budget (AIME CoT replies on reasoning models can run long).
+qa:
+  # Seconds allowed for a single chat-completion request. Default 300.
+  request_timeout_secs: 300
+
 # Exercise configuration
 # There is none: exercises are embedded in the binary, and the language and exercise to run are
 # chosen with the `--language` / `--exercise` flags (or the dashboard).

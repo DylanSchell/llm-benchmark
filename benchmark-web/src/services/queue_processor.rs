@@ -10,6 +10,7 @@ use crate::services::session_manager::SessionManager;
 use anyhow::Result;
 use benchmark_core::exercise_runner::ExerciseRunner;
 use benchmark_mmlu::MmluQuestion;
+use benchmark_qa::{QaItem, QaPoolItem};
 use benchmark_types::config::QuickBenchConfig;
 use benchmark_types::util::result_directory;
 use benchmark_types::Category;
@@ -35,11 +36,15 @@ impl Default for QueueConfig {
     }
 }
 
-/// The agent name MMLU queue items carry. MMLU runs bypass agents and CLI
+/// The agent name QA queue items carry. QA runs bypass agents and CLI
 /// adapters entirely — the executor answers questions with direct
 /// chat-completions calls — so "direct" is the only identity they have. It
-/// also names the results directory (`{agent}-{model}/mmlu/`).
-pub const MMLU_AGENT: &str = "direct";
+/// also names the results directory (`{agent}-{model}/{category}/`).
+pub const QA_AGENT: &str = "direct";
+
+/// The MMLU-era name of [`QA_AGENT`]: same value, kept for the call sites
+/// and tests that predate the QA generalization. New code uses [`QA_AGENT`].
+pub const MMLU_AGENT: &str = QA_AGENT;
 
 /// Upper bound for a per-run MMLU parallelism override, enforced at the
 /// scheduling endpoint. The value only sizes a batch-scoped semaphore, so the
@@ -83,12 +88,13 @@ pub struct QueueProcessor {
     active_workers: Arc<Mutex<usize>>,
     shutdown_requested: Arc<Mutex<bool>>,
     queue_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Batch-scoped semaphores for MMLU runs that requested a per-run
-    /// parallelism override, keyed by `mmlu_batch_id`. Created lazily on
-    /// first dispatch with the permit count recorded on the batch's items;
-    /// they let one MMLU batch run wider than the global worker semaphore
-    /// (or narrower) without touching the global lane.
-    mmlu_batch_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// Batch-scoped semaphores for QA runs that requested a per-run
+    /// parallelism override, keyed by `mmlu_batch_id` (the frozen field name
+    /// is the QA run parameter). Created lazily on first dispatch with the
+    /// permit count recorded on the batch's items; they let one QA batch run
+    /// wider than the global worker semaphore (or narrower) without touching
+    /// the global lane.
+    qa_batch_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
 }
 
 impl QueueProcessor {
@@ -116,7 +122,7 @@ impl QueueProcessor {
             active_workers,
             shutdown_requested,
             queue_task,
-            mmlu_batch_semaphores: Arc::new(Mutex::new(HashMap::new())),
+            qa_batch_semaphores: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -509,17 +515,26 @@ impl QueueProcessor {
         self.schedule_mmlu_with_parallelism(questions, model, shots, seed, retry, None)
     }
 
-    /// Schedule an MMLU run with an optional per-run concurrency override.
+    /// Schedule a QA run: one queue item per question on the dispatch
+    /// surface, all with the given `category`, `language = question group`
+    /// (MMLU: subject) and `exercise = question id`. QA runs bypass agents
+    /// entirely, so every item carries `agent_name = QA_AGENT` ("direct").
+    /// The draw's `seed` and the few-shot `shots` are recorded on every
+    /// item, so the run is reproducible from the queue (and from each saved
+    /// result) alone. The batch runs under the global worker semaphore — see
+    /// [`Self::schedule_mmlu_with_parallelism`] for a per-run concurrency
+    /// override.
     ///
-    /// Every schedule call mints a fresh UUID batch id and records it (with
-    /// `parallelism`, when given) on every item. `parallelism = Some(p)` moves
-    /// the batch onto the processor's MMLU override lane: the batch runs under
-    /// its own batch-scoped semaphore with `p` permits — which may exceed the
-    /// global queue parallelism. `parallelism = None` leaves the batch on the
-    /// global worker semaphore (the batch id is still recorded, for tracing).
-    pub fn schedule_mmlu_with_parallelism(
+    /// The pool is the caller's: MMLU draws from `benchmark_mmlu`'s committed
+    /// dataset, the benchmark-qa-embedded categories will hand `pool_for`
+    /// output through this scheduler's filtering and sampling (plan stages
+    /// 2–4). The run-parameter fields keep their `mmlu_` names — the
+    /// persisted queue format is frozen — for every QA category.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_qa(
         &self,
-        questions: Vec<MmluQuestion>,
+        category: Category,
+        questions: Vec<QaItem>,
         model: String,
         shots: u8,
         seed: u64,
@@ -535,38 +550,28 @@ impl QueueProcessor {
             .collect();
 
         for question in questions {
-            if !retry
-                && self.result_exists_in_category(
-                    &question.id,
-                    MMLU_AGENT,
-                    &model,
-                    &question.subject,
-                    Category::Mmlu,
-                )
-            {
+            let id = question.id();
+            let language = question.group();
+            if !retry && self.result_exists_in_category(id, QA_AGENT, &model, language, category) {
                 debug!(
-                    "Skipping MMLU question {} (already completed successfully)",
-                    question.id
+                    "Skipping {} question {} (already completed successfully)",
+                    category, id
                 );
                 continue;
             }
-            let key = (
-                MMLU_AGENT.to_string(),
-                question.subject.clone(),
-                question.id.clone(),
-            );
+            let key = (QA_AGENT.to_string(), language.to_string(), id.to_string());
             if !retry && existing_keys.contains(&key) {
-                debug!("Skipping MMLU question {} (already in queue)", question.id);
+                debug!("Skipping {} question {} (already in queue)", category, id);
                 continue;
             }
             let item = BenchmarkQueueItem::with_category(
-                MMLU_AGENT.to_string(),
+                QA_AGENT.to_string(),
                 model.clone(),
                 None,
-                question.subject.clone(),
-                question.id.clone(),
+                language.to_string(),
+                id.to_string(),
                 retry,
-                benchmark_types::Category::Mmlu,
+                category,
             )
             .with_mmlu_seed(Some(seed))
             .with_mmlu_shots(Some(shots))
@@ -577,14 +582,51 @@ impl QueueProcessor {
 
         self.queue.add_all(items.clone());
         info!(
-            "Scheduled {} MMLU queue items (batch {}, parallelism override: {})",
+            "Scheduled {} {} queue items (batch {}, parallelism override: {})",
             items.len(),
+            category,
             batch_id,
             parallelism
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "global".to_string())
         );
         items
+    }
+
+    /// Schedule an MMLU run with an optional per-run concurrency override.
+    ///
+    /// Every schedule call mints a fresh UUID batch id and records it (with
+    /// `parallelism`, when given) on every item. `parallelism = Some(p)` moves
+    /// the batch onto the processor's QA override lane: the batch runs under
+    /// its own batch-scoped semaphore with `p` permits — which may exceed the
+    /// global queue parallelism. `parallelism = None` leaves the batch on the
+    /// global worker semaphore (the batch id is still recorded, for tracing).
+    ///
+    /// Delegates to [`Self::schedule_qa`] with the MMLU category: the
+    /// questions convert to the dispatch surface's [`QaItem`], and every
+    /// outcome rule is the generalized scheduler's.
+    pub fn schedule_mmlu_with_parallelism(
+        &self,
+        questions: Vec<MmluQuestion>,
+        model: String,
+        shots: u8,
+        seed: u64,
+        retry: bool,
+        parallelism: Option<u8>,
+    ) -> Vec<BenchmarkQueueItem> {
+        let items: Vec<QaItem> = questions
+            .iter()
+            .map(|q| QaItem::Mmlu(benchmark_qa::MmluItem::from(q)))
+            .collect();
+        self.schedule_qa(
+            Category::Mmlu,
+            items,
+            model,
+            shots,
+            seed,
+            retry,
+            parallelism,
+        )
     }
 
     /// Load the duration (in milliseconds) from a previous result file.
@@ -674,7 +716,7 @@ impl QueueProcessor {
         let worker_semaphore = Arc::clone(&self.worker_semaphore);
         let active_workers = Arc::clone(&self.active_workers);
         let shutdown_requested = Arc::clone(&self.shutdown_requested);
-        let mmlu_batch_semaphores = Arc::clone(&self.mmlu_batch_semaphores);
+        let qa_batch_semaphores = Arc::clone(&self.qa_batch_semaphores);
         let parallelism = self.config.parallelism;
 
         info!("Queue worker started (parallelism={})", parallelism);
@@ -690,16 +732,16 @@ impl QueueProcessor {
                     }
                 }
 
-                // MMLU override lane: an item carrying a per-run concurrency
+                // QA override lane: an item carrying a per-run concurrency
                 // override runs under its batch-scoped semaphore and bypasses
                 // the global capacity gate and the global semaphore entirely
                 // (the override may exceed the global parallelism). Dispatch
                 // one such item per pass when its batch has a free permit.
-                if Self::dispatch_mmlu_override_item(
+                if Self::dispatch_qa_override_item(
                     &queue,
                     &session_manager,
                     &benchmark_executor,
-                    &mmlu_batch_semaphores,
+                    &qa_batch_semaphores,
                 )
                 .await
                 {
@@ -731,7 +773,7 @@ impl QueueProcessor {
                 };
 
                 // Get next item — block until something is available. The
-                // global lane skips MMLU override items: they have their own
+                // global lane skips QA override items: they have their own
                 // lane above and must never consume a global permit.
                 let item = loop {
                     // Check shutdown again while waiting
@@ -748,15 +790,15 @@ impl QueueProcessor {
                     }
 
                     // Nothing for the global lane. Before sleeping, give the
-                    // MMLU override lane another chance — a batch permit may
+                    // QA override lane another chance — a batch permit may
                     // have freed since the last check. If it dispatches, this
                     // pass's global permit goes back (the override lane never
                     // consumes one) and the loop restarts.
-                    if Self::dispatch_mmlu_override_item(
+                    if Self::dispatch_qa_override_item(
                         &queue,
                         &session_manager,
                         &benchmark_executor,
-                        &mmlu_batch_semaphores,
+                        &qa_batch_semaphores,
                     )
                     .await
                     {
@@ -828,11 +870,11 @@ impl QueueProcessor {
         true
     }
 
-    /// Try to dispatch one MMLU override item: scan the pending queue for an
+    /// Try to dispatch one QA override item: scan the pending queue for an
     /// item whose batch semaphore has a free permit, take the permit, poll
     /// that exact item and spawn its worker.
     ///
-    /// This is the MMLU lane of the worker loop. Override items bypass the
+    /// This is the QA lane of the worker loop. Override items bypass the
     /// global capacity gate and the global semaphore entirely, so a batch can
     /// run wider (or narrower) than the global parallelism without starving
     /// or deadlocking the global lane. A batch whose permits are all in use
@@ -840,13 +882,13 @@ impl QueueProcessor {
     /// marked RUNNING while they wait for a permit) until a permit frees up,
     /// which wakes the loop via `notify_capacity`. Returns `true` when an
     /// item was dispatched.
-    async fn dispatch_mmlu_override_item(
+    async fn dispatch_qa_override_item(
         queue: &BenchmarkQueue,
         session_manager: &SessionManager,
         benchmark_executor: &BenchmarkExecutor,
         batch_semaphores: &Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     ) -> bool {
-        for (item_id, batch_id, permits) in queue.pending_mmlu_overrides() {
+        for (item_id, batch_id, permits) in queue.pending_qa_overrides() {
             // One semaphore per batch id, created on first sight with the
             // permit count recorded on the batch's items. Items of one
             // schedule always agree on the count; if hand-edited queue JSON
@@ -876,7 +918,7 @@ impl QueueProcessor {
             permit.forget();
 
             info!(
-                "Starting MMLU queue item: {} - {}/{} (batch {}, parallelism {})",
+                "Starting QA queue item: {} - {}/{} (batch {}, parallelism {})",
                 item_id, item.language, item.exercise, batch_id, permits
             );
 
@@ -900,7 +942,7 @@ impl QueueProcessor {
                 semaphore.add_permits(1);
                 queue.notify_capacity();
 
-                debug!("Completed MMLU queue item: {}", item_id);
+                debug!("Completed QA queue item: {}", item_id);
             });
             return true;
         }

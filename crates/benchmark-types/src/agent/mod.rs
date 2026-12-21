@@ -541,6 +541,37 @@ pub struct AgentResult {
     /// excludes it; `None` (legacy) is not retroactively ungraded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmlu_graded: Option<bool>,
+
+    // ── QA fields (present only on `gpqa`/`mmlupro`/`aime`-category results —
+    //    use #[serde(default)]) ──
+    /// Whether this result carries a grading verdict for one of the three new
+    /// QA categories: `Some(true)` for a graded answer (correct or graded
+    /// wrong), `Some(false)` for a result explicitly marked ungraded, `None`
+    /// for results written before this field existed and for non-QA results.
+    /// MMLU keeps its own [`mmlu_graded`](Self::mmlu_graded) field; this is
+    /// the additive counterpart for `gpqa`/`mmlupro`/`aime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_graded: Option<bool>,
+    /// Number of few-shot exemplars the MMLU-Pro prompt carried (0 zero-shot,
+    /// 5 five-shot CoT). `None` on results written before this field existed
+    /// and on categories that sample nothing (GPQA, AIME).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_shots: Option<u8>,
+    /// The seed the stratified draw that produced an MMLU-Pro question was
+    /// recorded under, so a run is reproducible from the result alone. `None`
+    /// on results written before this field existed and on categories that
+    /// sample nothing (GPQA, AIME).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_seed: Option<u64>,
+    /// The AIME year the problem belongs to (1983–2025). `None` on results
+    /// written before this field existed and on non-AIME results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_year: Option<i32>,
+    /// The AIME sitting the problem belongs to (the Roman numeral part, `I`
+    /// or `II`; single-sitting years before 2000 carry no part). `None` on
+    /// results written before this field existed and on non-AIME results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_part: Option<String>,
 }
 
 fn default_attempts() -> u64 {
@@ -556,6 +587,15 @@ impl AgentResult {
     /// Parses end_time to Unix epoch milliseconds.
     pub fn end_ms(&self) -> Option<u64> {
         parse_rfc3339_ms(&self.end_time)
+    }
+
+    /// Whether this result belongs to a QA benchmark category (`mmlu`,
+    /// `gpqa`, `mmlupro`, `aime`): correctness-only runs on the direct LLM
+    /// endpoint that rank on their own accuracy pages and are excluded from
+    /// the Exercism compare/scoring views. Delegates to
+    /// [`Category::is_qa`](crate::Category::is_qa).
+    pub fn is_qa(&self) -> bool {
+        self.category.is_qa()
     }
 }
 
@@ -596,6 +636,11 @@ pub struct AgentResultBuilder {
     mmlu_seed: Option<u64>,
     mmlu_shots: Option<u8>,
     mmlu_graded: Option<bool>,
+    qa_graded: Option<bool>,
+    qa_shots: Option<u8>,
+    qa_seed: Option<u64>,
+    qa_year: Option<i32>,
+    qa_part: Option<String>,
 }
 
 impl AgentResultBuilder {
@@ -731,6 +776,41 @@ impl AgentResultBuilder {
         self
     }
 
+    /// Whether a QA-category result (`gpqa`/`mmlupro`/`aime`) carries a
+    /// grading verdict. `Some(true)` for a graded answer, `Some(false)` for
+    /// an explicitly ungraded result; leave `None` unset for non-QA results.
+    /// MMLU keeps [`mmlu_graded`](Self::mmlu_graded).
+    pub fn qa_graded(mut self, qa_graded: Option<bool>) -> Self {
+        self.qa_graded = qa_graded;
+        self
+    }
+
+    /// Number of few-shot exemplars the MMLU-Pro prompt carried (0 or 5).
+    pub fn qa_shots(mut self, qa_shots: Option<u8>) -> Self {
+        self.qa_shots = qa_shots;
+        self
+    }
+
+    /// The seed the stratified draw that produced an MMLU-Pro question was
+    /// recorded under.
+    pub fn qa_seed(mut self, qa_seed: Option<u64>) -> Self {
+        self.qa_seed = qa_seed;
+        self
+    }
+
+    /// The AIME year the problem belongs to (1983–2025). AIME results only.
+    pub fn qa_year(mut self, qa_year: Option<i32>) -> Self {
+        self.qa_year = qa_year;
+        self
+    }
+
+    /// The AIME sitting the problem belongs to (the Roman numeral part, `I`
+    /// or `II`). AIME results only; `None` for single-sitting years.
+    pub fn qa_part(mut self, qa_part: Option<String>) -> Self {
+        self.qa_part = qa_part;
+        self
+    }
+
     pub fn build(self) -> AgentResult {
         let now = chrono::Utc::now();
         AgentResult {
@@ -758,6 +838,11 @@ impl AgentResultBuilder {
             mmlu_seed: self.mmlu_seed,
             mmlu_shots: self.mmlu_shots,
             mmlu_graded: self.mmlu_graded,
+            qa_graded: self.qa_graded,
+            qa_shots: self.qa_shots,
+            qa_seed: self.qa_seed,
+            qa_year: self.qa_year,
+            qa_part: self.qa_part,
         }
     }
 }
@@ -1063,5 +1148,177 @@ mod tests {
             sampled.len(),
             root.display()
         );
+    }
+
+    /// `AgentResult::is_qa()` is true for exactly the four QA categories and
+    /// false for every other family, including the defaulted category.
+    #[test]
+    fn agent_result_is_qa() {
+        let result_for = |category: crate::Category| {
+            AgentResult::builder()
+                .category(category)
+                .exercise_name("foo".to_string())
+                .language("rust".to_string())
+                .success(true)
+                .build()
+        };
+
+        assert!(result_for(crate::Category::Mmlu).is_qa());
+        assert!(result_for(crate::Category::Gpqa).is_qa());
+        assert!(result_for(crate::Category::MmluPro).is_qa());
+        assert!(result_for(crate::Category::Aime).is_qa());
+
+        assert!(!result_for(crate::Category::Polyglot).is_qa());
+        assert!(!result_for(crate::Category::Aoc2015).is_qa());
+        assert!(!result_for(crate::Category::Sweb).is_qa());
+
+        // The default (an absent category, i.e. every pre-category file) is
+        // not QA.
+        assert!(!result_for(crate::Category::default()).is_qa());
+    }
+
+    /// The `qa_*` fields are additive: result files written before them
+    /// deserialize with all five as `None`, explicit nulls behave the same,
+    /// and a builder that does not set them produces JSON without the keys
+    /// (no noise for Exercism/AoC/Sweb/MMLU results).
+    #[test]
+    fn qa_fields_default_to_none_on_old_and_non_qa_results() {
+        // A pre-QA result file: none of the five keys present.
+        let json = r#"{"exerciseName": "two-fer", "language": "rust", "success": true, "exitCode": 0, "output": "", "duration": 1.0, "startTime": "", "endTime": ""}"#;
+        let result: AgentResult = serde_json::from_str(json).expect("old file must deserialize");
+        assert_eq!(result.qa_graded, None);
+        assert_eq!(result.qa_shots, None);
+        assert_eq!(result.qa_seed, None);
+        assert_eq!(result.qa_year, None);
+        assert_eq!(result.qa_part, None);
+
+        // An explicit null is the same as absent.
+        let json = r#"{"exerciseName": "two-fer", "language": "rust", "success": true, "exitCode": 0, "output": "", "duration": 1.0, "startTime": "", "endTime": "", "qa_graded": null, "qa_shots": null, "qa_seed": null, "qa_year": null, "qa_part": null}"#;
+        let result: AgentResult = serde_json::from_str(json).expect("null fields must deserialize");
+        assert_eq!(result.qa_graded, None);
+        assert_eq!(result.qa_shots, None);
+        assert_eq!(result.qa_seed, None);
+        assert_eq!(result.qa_year, None);
+        assert_eq!(result.qa_part, None);
+
+        // A builder that sets nothing emits none of the keys.
+        let built = AgentResult::builder()
+            .exercise_name("two-fer".to_string())
+            .language("rust".to_string())
+            .success(true)
+            .build();
+        let json = serde_json::to_string(&built).unwrap();
+        assert!(!json.contains("qa_graded"));
+        assert!(!json.contains("qa_shots"));
+        assert!(!json.contains("qa_seed"));
+        assert!(!json.contains("qa_year"));
+        assert!(!json.contains("qa_part"));
+    }
+
+    /// The `qa_*` fields round-trip through the builder and serde with the
+    /// values the QA executors stamp on them: grading verdict for every QA
+    /// category, shots + seed for MMLU-Pro, year + part for AIME.
+    #[test]
+    fn qa_fields_round_trip() {
+        // MMLU-Pro shape: graded, sampled under a seed, with shot count.
+        let mmlupro = AgentResult::builder()
+            .category(crate::Category::MmluPro)
+            .exercise_name("math-4211".to_string())
+            .language("math".to_string())
+            .success(true)
+            .qa_graded(Some(true))
+            .qa_shots(Some(5))
+            .qa_seed(Some(987654321))
+            .build();
+        let json = serde_json::to_string(&mmlupro).unwrap();
+        assert!(json.contains("\"qa_graded\":true"));
+        assert!(json.contains("\"qa_shots\":5"));
+        assert!(json.contains("\"qa_seed\":987654321"));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.qa_graded, Some(true));
+        assert_eq!(back.qa_shots, Some(5));
+        assert_eq!(back.qa_seed, Some(987654321));
+        assert_eq!(back.qa_year, None);
+        assert_eq!(back.qa_part, None);
+
+        // AIME shape: graded, year + part, no sampling fields.
+        let aime = AgentResult::builder()
+            .category(crate::Category::Aime)
+            .exercise_name("2025-i-07".to_string())
+            .language("2025".to_string())
+            .success(false)
+            .qa_graded(Some(false))
+            .qa_year(Some(2025))
+            .qa_part(Some("I".to_string()))
+            .build();
+        let json = serde_json::to_string(&aime).unwrap();
+        assert!(json.contains("\"qa_graded\":false"));
+        assert!(json.contains("\"qa_year\":2025"));
+        assert!(json.contains("\"qa_part\":\"I\""));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.qa_graded, Some(false));
+        assert_eq!(back.qa_year, Some(2025));
+        assert_eq!(back.qa_part.as_deref(), Some("I"));
+        assert_eq!(back.qa_shots, None);
+        assert_eq!(back.qa_seed, None);
+
+        // GPQA shape: graded only — the deterministic full pool carries no
+        // sampling fields.
+        let gpqa = AgentResult::builder()
+            .category(crate::Category::Gpqa)
+            .exercise_name("organic_chemistry-017".to_string())
+            .language("chemistry".to_string())
+            .success(true)
+            .qa_graded(Some(true))
+            .build();
+        let json = serde_json::to_string(&gpqa).unwrap();
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.qa_graded, Some(true));
+        assert_eq!(back.qa_shots, None);
+        assert_eq!(back.qa_seed, None);
+        assert_eq!(back.qa_year, None);
+        assert_eq!(back.qa_part, None);
+        assert!(back.is_qa());
+    }
+
+    /// A REAL category-namespaced result file (an AoC day, copied verbatim
+    /// from `~/Developer/benchmark-results`) must deserialize after the
+    /// `qa_*` fields were added: it carries a non-default `category`, uses
+    /// the camelCase aliases, and predates both the `mmlu_*` and `qa_*`
+    /// fields — all of them default to `None`/zero. The repo's real-file
+    /// rule for schema changes (same pattern as
+    /// `historical_real_result_deserializes_without_grading_duration`).
+    #[test]
+    fn real_category_namespaced_result_deserializes_without_qa_fields() {
+        let json = include_str!("fixtures/historical_result_pi_aoc2015_day11.json");
+        let result: AgentResult =
+            serde_json::from_str(json).expect("real category-namespaced result must deserialize");
+        assert_eq!(result.category, crate::Category::Aoc2015);
+        assert!(!result.is_qa(), "AoC is not a QA category");
+        // Every QA field is absent from the real file.
+        assert_eq!(result.qa_graded, None);
+        assert_eq!(result.qa_shots, None);
+        assert_eq!(result.qa_seed, None);
+        assert_eq!(result.qa_year, None);
+        assert_eq!(result.qa_part, None);
+        // And so are the MMLU fields (the file predates them too).
+        assert_eq!(result.mmlu_graded, None);
+        assert_eq!(result.mmlu_seed, None);
+        assert_eq!(result.mmlu_shots, None);
+        // The rest of the real file survives untouched.
+        assert_eq!(result.exercise_name, "day11");
+        assert_eq!(result.language, "aoc2015");
+        assert!(result.success);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.attempts, 3);
+        assert_eq!(result.model, "deepseek-v4-flash-0731");
+        assert_eq!(result.container_id, "bench-354fa860f30d");
+        // Float seconds -> ms, as before this change.
+        assert_eq!(result.duration_ms, 36069);
+        assert!(result.start_ms().is_some());
+        assert!(result.end_ms().is_some());
+        assert_eq!(result.model_time_ms, 43613);
+        assert_eq!(result.tool_time_ms, 90);
+        assert!(result.trace.is_none());
     }
 }

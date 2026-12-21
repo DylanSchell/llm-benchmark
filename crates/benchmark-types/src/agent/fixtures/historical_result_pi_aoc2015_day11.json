@@ -1,0 +1,21 @@
+{
+  "attempts": 3,
+  "cachedInputTokens": 0,
+  "category": "aoc2015",
+  "containerId": "bench-354fa860f30d",
+  "duration": 36.069,
+  "endTime": "2026-09-28T14:33:08.327201+00:00",
+  "exerciseName": "day11",
+  "exitCode": 0,
+  "input_tokens": 0,
+  "language": "aoc2015",
+  "model": "deepseek-v4-flash-0731",
+  "model_time_ms": 43613,
+  "output": "part1: pbppsstu -> correct\npart2: pbppstuu -> correct\n",
+  "output_tokens": 0,
+  "startTime": "2026-09-28T14:32:32.257849+00:00",
+  "success": true,
+  "tool_time_ms": 90,
+  "trace": null,
+  "uncachedInputTokens": 0
+}

@@ -214,15 +214,26 @@ impl BenchmarkQueueItem {
         self
     }
 
-    /// Whether this item runs under the MMLU per-run concurrency lane: it
+    /// Whether this item runs under the QA per-run concurrency lane: it
     /// carries both a parallelism override and the batch identity that keys
     /// its batch-scoped semaphore. An item with an override but no batch id
     /// (hand-edited queue JSON) is not an override item — it falls back to
     /// the global lane, where a missing batch key could never be resolved.
+    ///
+    /// The run-parameter fields keep their `mmlu_` names — the persisted
+    /// queue format is frozen, and the tests that pin it predate the QA
+    /// generalization; they are the QA run parameters for every direct QA
+    /// category.
+    pub fn is_qa_override(&self) -> bool {
+        self.category.is_qa() && self.mmlu_parallelism.is_some() && self.mmlu_batch_id.is_some()
+    }
+
+    /// The MMLU-era name of [`Self::is_qa_override`]: identical behavior
+    /// (every override item today is MMLU), kept for the call sites and the
+    /// tests that predate the QA generalization. New code uses
+    /// [`Self::is_qa_override`].
     pub fn is_mmlu_override(&self) -> bool {
-        self.category == benchmark_types::Category::Mmlu
-            && self.mmlu_parallelism.is_some()
-            && self.mmlu_batch_id.is_some()
+        self.is_qa_override()
     }
 }
 
@@ -394,5 +405,82 @@ mod tests {
         let back: BenchmarkQueueItem = serde_json::from_str(json).unwrap();
         assert_eq!(back.mmlu_batch_id, None);
         assert_eq!(back.mmlu_parallelism, None);
+    }
+
+    /// `is_qa_override` generalizes the MMLU override lane to every QA
+    /// category (the run-parameter fields keep their `mmlu_` names, so the
+    /// same fields drive it); `is_mmlu_override` stays as its alias with
+    /// identical behavior. A non-QA category never takes the lane, even with
+    /// the fields set, and a QA item missing either field falls back to the
+    /// global lane.
+    #[test]
+    fn qa_override_lane_covers_every_qa_category() {
+        let qa_categories = [
+            benchmark_types::Category::Mmlu,
+            benchmark_types::Category::Gpqa,
+            benchmark_types::Category::MmluPro,
+            benchmark_types::Category::Aime,
+        ];
+        for category in qa_categories {
+            let item = BenchmarkQueueItem::with_category(
+                "direct".to_string(),
+                "m".to_string(),
+                None,
+                "l".to_string(),
+                "e".to_string(),
+                false,
+                category,
+            )
+            .with_mmlu_batch_id(Some("batch-1".to_string()))
+            .with_mmlu_parallelism(Some(4));
+            assert!(
+                item.is_qa_override(),
+                "{category:?} override item takes the QA lane"
+            );
+            assert_eq!(
+                item.is_mmlu_override(),
+                item.is_qa_override(),
+                "the MMLU-era name is an alias"
+            );
+        }
+
+        // A non-QA category never takes the lane, even with the fields set.
+        let plain = BenchmarkQueueItem::with_category(
+            "pi".to_string(),
+            "m".to_string(),
+            None,
+            "python".to_string(),
+            "e".to_string(),
+            false,
+            benchmark_types::Category::Polyglot,
+        )
+        .with_mmlu_batch_id(Some("batch-1".to_string()))
+        .with_mmlu_parallelism(Some(4));
+        assert!(!plain.is_qa_override());
+        assert!(!plain.is_mmlu_override());
+
+        // A QA item missing either field falls back to the global lane.
+        let no_batch = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "l".to_string(),
+            "e".to_string(),
+            false,
+            benchmark_types::Category::Gpqa,
+        )
+        .with_mmlu_parallelism(Some(4));
+        assert!(!no_batch.is_qa_override());
+        let no_parallelism = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "l".to_string(),
+            "e".to_string(),
+            false,
+            benchmark_types::Category::Gpqa,
+        )
+        .with_mmlu_batch_id(Some("batch-1".to_string()));
+        assert!(!no_parallelism.is_qa_override());
     }
 }

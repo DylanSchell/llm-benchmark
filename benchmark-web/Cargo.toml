@@ -26,6 +26,7 @@ rayon = { workspace = true }
 benchmark-core = { path = "../crates/benchmark-core" }
 benchmark-types = { path = "../crates/benchmark-types" }
 benchmark-mmlu = { path = "../crates/benchmark-mmlu" }
+benchmark-qa = { path = "../crates/benchmark-qa" }
 benchmark-aoc2015 = { path = "../crates/benchmark-aoc2015" }
 benchmark-sweb = { path = "../crates/benchmark-sweb" }
 kube = { workspace = true }

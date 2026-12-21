@@ -459,12 +459,13 @@ impl BenchmarkExecutor {
                 agent_name, languages, model, thinking_level, exercise_name
             );
 
-            // MMLU runs are answered by a direct chat-completions call — no
-            // agent, no sandbox, no detached grading. Dispatch before agent
-            // construction so a `direct` MMLU session can never fall into the
-            // ClaudeAgent fallback below.
-            if session.category == benchmark_types::Category::Mmlu {
-                self.execute_mmlu(session, cancellation_token.as_ref())
+            // QA runs (MMLU today; GPQA/MMLU-Pro/AIME as their datasets land)
+            // are answered by a direct chat-completions call — no agent, no
+            // sandbox, no detached grading. Dispatch before agent construction
+            // so a `direct` QA session can never fall into the ClaudeAgent
+            // fallback below.
+            if session.category.is_qa() {
+                self.execute_qa(session, cancellation_token.as_ref())
                     .await?;
                 return Ok::<(), anyhow::Error>(());
             }
@@ -569,12 +570,20 @@ impl BenchmarkExecutor {
         result
     }
 
-    /// Run one MMLU question: direct chat-completions call, inline grading.
+    /// Run one QA question: direct chat-completions call, inline grading.
     ///
-    /// No agent, no sandbox, and no detached grading task — MMLU never enters
+    /// The category-parameterized entry point (generalized from
+    /// `execute_mmlu`): dispatches on the session's QA category through the
+    /// [`QaItem`](benchmark_qa::QaItem) surface. MMLU runs through
+    /// [`Self::execute_qa_mmlu`], whose outcome rules are preserved verbatim;
+    /// GPQA, MMLU-Pro and AIME land with their datasets (plan stages 2–4) and
+    /// fail loudly until then — a session in one of those categories must
+    /// never fall into an agent path it cannot run.
+    ///
+    /// No agent, no sandbox, and no detached grading task — QA never enters
     /// GRADING. The request goes straight to the inference endpoint; the reply
-    /// is graded inline with `benchmark_mmlu::parse_answer` (an unparseable
-    /// reply is graded wrong). Session outcome rules:
+    /// is graded inline (an unparseable reply is graded wrong). Session
+    /// outcome rules:
     ///
     /// - graded correct or wrong → a result is saved and the session ends
     ///   COMPLETED (a wrong answer is the measurement, not a failure);
@@ -589,7 +598,37 @@ impl BenchmarkExecutor {
     ///
     /// Prompts and raw model replies are never emitted: only a concise verdict
     /// reaches the session output.
-    async fn execute_mmlu(
+    async fn execute_qa(
+        &self,
+        session: &mut BenchmarkSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        match session.category {
+            benchmark_types::Category::Mmlu => self.execute_qa_mmlu(session, cancellation).await,
+            other => {
+                // Their execution paths land with their datasets (plan stages
+                // 2–4): they will read the same dispatch surface and the `qa`
+                // timeout budget. Until then, a session in one of those
+                // categories is a protocol error — fail loudly rather than
+                // silently mis-grade or fall into an agent path.
+                session.status = RunStatus::FAILED;
+                let msg = format!("no QA execution path for category {other} yet");
+                session.set_error_message(&msg);
+                session.emit_output(&format!("QA run failed: {msg}\n"));
+                error!("{msg}");
+                Ok(())
+            }
+        }
+    }
+
+    /// The MMLU execution path: the body of the former `execute_mmlu`,
+    /// dispatching through the [`QaItem`](benchmark_qa::QaItem) surface
+    /// (`benchmark_qa::qa_build_prompt` + `benchmark_qa::grade`). MMLU
+    /// behavior is preserved byte-for-byte — the surface reproduces the
+    /// frozen letter-format prompt and the `parse_answer` letter grading
+    /// exactly. Outcome rules and the no-prompt-leak invariant are documented
+    /// on [`Self::execute_qa`].
+    async fn execute_qa_mmlu(
         &self,
         session: &mut BenchmarkSession,
         cancellation: Option<&CancellationToken>,
@@ -636,8 +675,19 @@ impl BenchmarkExecutor {
         };
 
         let shots = session.mmlu_shots.unwrap_or(0);
-        let exemplars = benchmark_mmlu::exemplars_for(&question.subject, shots as usize);
-        let prompt = benchmark_mmlu::build_prompt(&question, &exemplars);
+        // The dispatch surface's MMLU item + prompt: the exemplars come from
+        // benchmark-mmlu's committed dev split (benchmark-qa cannot import
+        // it), and the surface's `qa_build_prompt` reproduces the frozen
+        // letter format over the same exemplars — byte-identical to the
+        // direct `benchmark_mmlu::build_prompt` path.
+        let item = benchmark_qa::QaItem::Mmlu(benchmark_qa::MmluItem::from(&question));
+        let exemplar_items: Vec<benchmark_qa::MmluItem> =
+            benchmark_mmlu::exemplars_for(&question.subject, shots as usize)
+                .into_iter()
+                .map(benchmark_qa::MmluItem::from)
+                .collect();
+        let exemplar_refs: Vec<&benchmark_qa::MmluItem> = exemplar_items.iter().collect();
+        let prompt = benchmark_qa::qa_build_prompt(&item, shots, &exemplar_refs);
 
         session.emit_output(&format!(
             "Running MMLU question {} ({} shot)\n",
@@ -677,10 +727,18 @@ impl BenchmarkExecutor {
                     return Ok(());
                 }
 
-                // Inline grading: success means correct; an unparseable reply
-                // is graded wrong. The raw reply never leaves this function.
-                let parsed = benchmark_mmlu::parse_answer(&reply);
-                let correct = parsed == Some(question.answer);
+                // Inline grading through the dispatch surface: success means
+                // correct; an unparseable reply is graded wrong. The surface's
+                // `grade` uses `parse_letter(reply, 4)`, which is exactly
+                // `benchmark_mmlu::parse_answer` — so `correct` and the
+                // parsed letter are byte-identical to the direct path. The
+                // raw reply never leaves this function.
+                let grade = benchmark_qa::grade(&item, &reply);
+                let correct = grade.is_correct();
+                let parsed = match grade.parsed() {
+                    Some(benchmark_qa::QaParsed::Letter(letter)) => Some(letter),
+                    _ => None,
+                };
                 let verdict = mmlu_verdict(&question, parsed);
 
                 let result = AgentResult::builder()

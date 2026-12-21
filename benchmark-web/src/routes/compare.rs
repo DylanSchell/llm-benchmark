@@ -393,9 +393,10 @@ pub async fn compare_page(
 /// Drop results that belong to another category than the selected one.
 ///
 /// Categories never mix: the Exercism view excludes AoC 2015 days, SWE-bench
-/// Lite instances and MMLU questions (they have their own views), and the
-/// AoC/Sweb views keep only their own category. SWE-bench instances marked not
-/// graded (the known-broken pyvista oracle) are excluded everywhere.
+/// Lite instances and the QA-category questions (MMLU, GPQA, MMLU-Pro, AIME —
+/// they have their own views), and the AoC/Sweb views keep only their own
+/// category. SWE-bench instances marked not graded (the known-broken pyvista
+/// oracle) are excluded everywhere.
 fn comparable_results(
     results: Vec<IndividualResult>,
     category: Option<&str>,
@@ -403,7 +404,7 @@ fn comparable_results(
     results
         .into_iter()
         .filter(|r| match category {
-            None => !r.is_aoc2015() && !r.is_sweb() && !r.is_mmlu(),
+            None => !r.is_aoc2015() && !r.is_sweb() && !r.is_qa(),
             Some("aoc2015") => r.is_aoc2015(),
             Some("sweb") => r.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&r.exercise),
             Some(_) => false,
@@ -638,6 +639,105 @@ mod tests {
             vec!["pi - sonnet".to_string()],
             "an MMLU-only model is not selectable"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// GPQA, MMLU-Pro and AIME questions must not show up as comparison rows:
+    /// each QA category ranks on its own accuracy page, and a model that ran
+    /// nothing but QA questions must not be offered in the model pickers. MMLU
+    /// stays excluded as well (the test above is the unmodified regression
+    /// proof); this test covers the three new categories through the same
+    /// `is_qa()` filter.
+    #[test]
+    fn qa_results_are_excluded_from_comparison() {
+        let dir = std::env::temp_dir().join(format!(
+            "compare-ignore-qa-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        // Exercism result written before categories existed (no "category" key).
+        write_result(
+            &dir.join("pi-sonnet"),
+            "result_pi_rust_leap.json",
+            &result_json("leap", "rust", "sonnet", None),
+        );
+        // One result per new QA category for the same model, each nested
+        // under its category directory like every QA run.
+        write_result(
+            &dir.join("direct-sonnet").join("gpqa"),
+            "result_direct_organic_chemistry_organic_chemistry-017.json",
+            &result_json(
+                "organic_chemistry-017",
+                "organic_chemistry",
+                "sonnet",
+                Some("gpqa"),
+            ),
+        );
+        write_result(
+            &dir.join("direct-sonnet").join("mmlupro"),
+            "result_direct_math_math-4211.json",
+            &result_json("math-4211", "math", "sonnet", Some("mmlupro")),
+        );
+        write_result(
+            &dir.join("direct-sonnet").join("aime"),
+            "result_direct_2025_2025-i-07.json",
+            &result_json("2025-i-07", "2025", "sonnet", Some("aime")),
+        );
+        // An MMLU question for the same model: the pre-QA exclusion still
+        // holds through the widened filter.
+        write_result(
+            &dir.join("direct-sonnet").join("mmlu"),
+            "result_direct_astronomy_college_biology-0001.json",
+            &result_json(
+                "college_biology-0001",
+                "college_biology",
+                "sonnet",
+                Some("mmlu"),
+            ),
+        );
+        // A model whose only results are QA questions.
+        write_result(
+            &dir.join("direct-qa-only").join("gpqa"),
+            "result_direct_physics_physics-001.json",
+            &result_json("physics-001", "physics", "qa-only", Some("gpqa")),
+        );
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let all = service.list_individual_results(None, None, None, None, false, None);
+        assert_eq!(all.len(), 6, "fixture: every family loads");
+
+        let kept = comparable_results(all.clone(), None);
+        let kept_rows: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|r| (r.model.as_str(), r.exercise.as_str()))
+            .collect();
+        assert_eq!(
+            kept_rows,
+            vec![("sonnet", "leap")],
+            "only the Exercism result reaches the comparison table"
+        );
+
+        assert_eq!(
+            model_keys(&kept),
+            vec!["pi - sonnet".to_string()],
+            "a QA-only model is not selectable"
+        );
+
+        // Each QA category string selects no comparison rows at all (the same
+        // `Some(_) => false` arm as an unknown category): QA categories are
+        // excluded, never offered as a comparison view.
+        for category in ["gpqa", "mmlupro", "aime", "mmlu"] {
+            let kept_for = comparable_results(all.clone(), Some(category));
+            assert!(
+                kept_for.is_empty(),
+                "category={category} must keep nothing in the Exercism comparison"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

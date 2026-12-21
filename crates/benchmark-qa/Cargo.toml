@@ -1,0 +1,8 @@
+[package]
+name = "benchmark-qa"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Generic QA machinery: seeded RNG, stratified sampling, answer-letter extraction and the QaItem dispatch surface, shared by MMLU and the QA categories."
+publish = false

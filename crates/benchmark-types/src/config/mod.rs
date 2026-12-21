@@ -48,6 +48,11 @@ pub struct Config {
     #[serde(default)]
     pub mmlu: MmluConfig,
 
+    /// QA categories other than MMLU (gpqa, mmlupro, aime): direct-endpoint
+    /// runs like MMLU, with their own per-request timeout budget.
+    #[serde(default)]
+    pub qa: QaConfig,
+
     #[serde(default)]
     pub output: OutputConfig,
 
@@ -227,6 +232,29 @@ fn default_mmlu_request_timeout_secs() -> u64 {
     300
 }
 
+/// Settings for the QA categories other than MMLU (gpqa, mmlupro, aime).
+/// Their chat-completion requests can run long (AIME CoT replies on
+/// reasoning models), so they get their own per-request timeout budget —
+/// separate from `mmlu.request_timeout_secs`, which stays MMLU-only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QaConfig {
+    /// Seconds allowed for a single chat-completion request. Default 300.
+    #[serde(default = "default_qa_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+}
+
+impl Default for QaConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_secs: default_qa_request_timeout_secs(),
+        }
+    }
+}
+
+fn default_qa_request_timeout_secs() -> u64 {
+    300
+}
+
 fn default_sweb_eval_timeout() -> u64 {
     1800
 }
@@ -317,6 +345,7 @@ impl Default for Config {
             docker: DockerConfig::default(),
             sweb: SwebConfig::default(),
             mmlu: MmluConfig::default(),
+            qa: QaConfig::default(),
             output: OutputConfig::default(),
             model: None,
             inference_endpoint: None,
@@ -1210,6 +1239,21 @@ mod tests {
 
         let parsed: Config = serde_yaml::from_str("parallelism: 1").unwrap();
         assert_eq!(parsed.inference_endpoint, None);
+    }
+
+    /// `qa.request_timeout_secs` defaults to 300 (the hand-written `Default`
+    /// matches the serde attribute — the repo invariant), parses from
+    /// config.yaml, and the absent block means the default.
+    #[test]
+    fn qa_config_defaults_and_parses() {
+        assert_eq!(Config::default().qa.request_timeout_secs, 300);
+        assert_eq!(QaConfig::default().request_timeout_secs, 300);
+
+        let parsed: Config = serde_yaml::from_str("qa:\n  request_timeout_secs: 42\n").unwrap();
+        assert_eq!(parsed.qa.request_timeout_secs, 42);
+
+        let absent: Config = serde_yaml::from_str("parallelism: 1").unwrap();
+        assert_eq!(absent.qa.request_timeout_secs, 300);
     }
 
     #[test]

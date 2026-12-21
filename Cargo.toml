@@ -9,6 +9,7 @@ members = [
     "crates/benchmark-sweb",
     "crates/benchmark-aoc2015",
     "crates/benchmark-mmlu",
+    "crates/benchmark-qa",
     "benchmark-web",
     "benchmark-token-report",
     "benchmark-reporter",

@@ -7,6 +7,7 @@ license.workspace = true
 description = "MMLU (Hendrycks) question pool, sampling and grading, vendored as a library."
 
 [dependencies]
+benchmark-qa = { path = "../benchmark-qa" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

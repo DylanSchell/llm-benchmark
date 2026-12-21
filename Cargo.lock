@@ -301,10 +301,15 @@ dependencies = [
 name = "benchmark-mmlu"
 version = "1.7.1"
 dependencies = [
+ "benchmark-qa",
  "serde",
  "serde_json",
  "sha2 0.10.9",
 ]
+
+[[package]]
+name = "benchmark-qa"
+version = "1.7.1"
 
 [[package]]
 name = "benchmark-reporter"
@@ -373,6 +378,7 @@ dependencies = [
  "benchmark-aoc2015",
  "benchmark-core",
  "benchmark-mmlu",
+ "benchmark-qa",
  "benchmark-sweb",
  "benchmark-types",
  "chrono",

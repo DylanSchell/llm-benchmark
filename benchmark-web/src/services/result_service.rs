@@ -378,6 +378,20 @@ impl IndividualResult {
         benchmark_types::Category::parse(&self.category) == benchmark_types::Category::Mmlu
     }
 
+    /// Whether this result belongs to the QA benchmark family: `mmlu`,
+    /// `gpqa`, `mmlupro` or `aime` ([`Category::is_qa`]).
+    ///
+    /// QA questions are correctness-only items measured by accuracy, not
+    /// speed or token efficiency, and each category is listed on its own
+    /// ranking page. Views that compare or score models across the Exercism
+    /// set drop them — a QA correct answer counted against an Exercism
+    /// denominator would inflate correctness, and the lack of speed/token
+    /// signal would pollute those axes. A strict superset of [`Self::is_mmlu`]:
+    /// MMLU behaviour is unchanged, the three new QA categories join it.
+    pub fn is_qa(&self) -> bool {
+        benchmark_types::Category::parse(&self.category).is_qa()
+    }
+
     /// Whether this result came from the reference agent: the baseline that
     /// copies the track's reference solution into the container and runs the
     /// tests, without calling a model at all.

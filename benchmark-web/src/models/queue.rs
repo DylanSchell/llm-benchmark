@@ -80,18 +80,15 @@ impl BenchmarkQueue {
     }
 
     /// Poll the next item the global worker lane may run: every pending item
-    /// except the MMLU items carrying a per-run concurrency override (both
-    /// `mmlu_parallelism` and `mmlu_batch_id` set). Override items are
-    /// dispatched by the processor's MMLU lane under a batch-scoped semaphore,
-    /// so the global lane must not consume them; an override item missing its
-    /// batch id falls back to the global lane (it cannot key a batch
-    /// semaphore).
+    /// except the QA items carrying a per-run concurrency override (both
+    /// `mmlu_parallelism` and `mmlu_batch_id` set — the frozen field names
+    /// are the QA run parameters). Override items are dispatched by the
+    /// processor's QA lane under a batch-scoped semaphore, so the global lane
+    /// must not consume them; an override item missing its batch id falls
+    /// back to the global lane (it cannot key a batch semaphore).
     pub fn poll_next_global(&self) -> Option<BenchmarkQueueItem> {
         let mut data = recover_poisoned(self.data.lock());
-        let pos = data
-            .inner
-            .iter()
-            .position(|item| !item.is_mmlu_override())?;
+        let pos = data.inner.iter().position(|item| !item.is_qa_override())?;
         let mut item = data.inner.remove(pos).expect("position found above");
         Self::mark_running(&mut data, &mut item);
         Some(item)
@@ -109,15 +106,15 @@ impl BenchmarkQueue {
         Some(item)
     }
 
-    /// The pending MMLU items carrying a concurrency override, in queue order:
+    /// The pending QA items carrying a concurrency override, in queue order:
     /// `(item id, batch id, permits)`. Exactly the items
     /// [`Self::poll_next_global`] skips — the two lanes are complementary.
-    pub fn pending_mmlu_overrides(&self) -> Vec<(String, String, u8)> {
+    pub fn pending_qa_overrides(&self) -> Vec<(String, String, u8)> {
         let data = recover_poisoned(self.data.lock());
         data.inner
             .iter()
             .filter_map(|item| {
-                if !item.is_mmlu_override() {
+                if !item.is_qa_override() {
                     return None;
                 }
                 Some((
@@ -129,6 +126,14 @@ impl BenchmarkQueue {
                 ))
             })
             .collect()
+    }
+
+    /// The MMLU-era name of [`Self::pending_qa_overrides`]: identical
+    /// behavior (every override item today is MMLU), kept for the call sites
+    /// and the tests that predate the QA generalization. New code uses
+    /// [`Self::pending_qa_overrides`].
+    pub fn pending_mmlu_overrides(&self) -> Vec<(String, String, u8)> {
+        self.pending_qa_overrides()
     }
 
     /// Mark a just-polled item RUNNING in all three views (`all_items` and
@@ -527,6 +532,45 @@ mod tests {
         let polled = queue.poll_next_global().expect("orphan dispatched");
         assert_eq!(polled.exercise, "mmlu-orphan");
         assert!(queue.pending_mmlu_overrides().is_empty());
+    }
+
+    /// The QA lane generalization: an override item in any QA category (not
+    /// just MMLU) is skipped by the global lane and scanned by the QA lane —
+    /// the run-parameter fields keep their `mmlu_` names for every QA
+    /// category.
+    #[test]
+    fn qa_override_items_take_the_qa_lane_across_categories() {
+        let queue = BenchmarkQueue::new();
+        queue.add(plain_item("global-1"));
+        queue.add(
+            BenchmarkQueueItem::with_category(
+                "direct".to_string(),
+                "m".to_string(),
+                None,
+                "physics".to_string(),
+                "gpqa-1".to_string(),
+                false,
+                benchmark_types::Category::Gpqa,
+            )
+            .with_mmlu_batch_id(Some("batch-g".to_string()))
+            .with_mmlu_parallelism(Some(2)),
+        );
+
+        let first = queue.poll_next_global().expect("global-1");
+        assert_eq!(first.exercise, "global-1");
+        assert!(
+            queue.poll_next_global().is_none(),
+            "the GPQA override item stays pending for the QA lane"
+        );
+        let overrides = queue.pending_qa_overrides();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].1, "batch-g");
+        assert_eq!(overrides[0].2, 2);
+        assert_eq!(
+            queue.pending_mmlu_overrides().len(),
+            1,
+            "the MMLU-era accessor is the same lane"
+        );
     }
 
     /// poll_by_id dispatches exactly the named pending item and reports
