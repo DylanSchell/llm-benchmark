@@ -400,9 +400,9 @@ reference this refactor preserves.
 
 | Risk (spec) | Absorbed by | Mitigation |
 |---|---|---|
-| GPQA zip algorithm (Risk #1) | Task 7 pin gate | `zip` crate first; `unzip -P` fallback (decision 6); gate blocks the commit |
-| MMLU-Pro provenance (Risk #3) | Task 10 pin gate | License + provenance verified at pin; operator escalation before embed |
-| AIME source quality (Risk #4) | Task 12 pin gate | Part coverage + `all_answers` verified against AoPS record at pin |
+| GPQA zip algorithm (Risk #1) | Task 7 pin gate | **RESOLVED 2026-12-21 (pre-verified):** ZipCrypto; `zip` crate `features=["deflate"]` verified; post-decrypt sha256 mandatory; the gate still blocks the commit |
+| MMLU-Pro provenance (Risk #3) | Task 10 pin gate | **RESOLVED 2026-12-21:** gate fired (stemez 33.93%); operator decided embed-all + attribution + ranking-page caveat |
+| AIME source quality (Risk #4) | Task 12 pin gate | **RESOLVED 2026-12-21:** 1,035/1,035 answers AoPS-verified; 15 truncated rows excluded (operator); denominator 1,020 |
 | Arrow dependency weight | CP3 measurement | Minimal features; before/after build timing recorded; revisit if CI regresses |
 | MMLU regression during generalization | CP1 + Tasks 1/4/8/9 | Unmodified-tests rule: MMLU unit, hermetic-executor, scheduling and ranking-golden tests are the preservation proofs |
 | Network flakiness at build | Task 6/7 | `target/qa-cache` reuse, offline mode, content-free error messages, lock verification independent of network after first fetch |
@@ -414,5 +414,87 @@ reference this refactor preserves.
   the operator at CP2–CP4).
 - Runner image, Docker, agent adapters, scoring formula, `/compare` semantics (unchanged —
   QA categories are excluded, never scored).
-- Seeded choice-order shuffling for GPQA/MMLU-Pro (named follow-up hardening, spec decision 8).
+- ~~Seeded choice-order shuffling for GPQA/MMLU-Pro (named follow-up hardening, spec decision 8).~~
+  **Superseded 2026-12-21:** GPQA choice shuffling is now IN scope as a build-time frozen
+  shuffle (operator decision; spec decision 8 revised). MMLU-Pro keeps frozen dataset order.
 - Any change to the MMLU path's behavior, data, or wire format.
+
+---
+
+## Addendum — 2026-12-21 (post-stage-1: pin-gate pre-verification + settled decisions)
+
+### Stage 1 complete (CP1 passed)
+
+Tasks 1–4 squashed to `e1035f8` (per-task commits `66d3272`, `321ef4f`, `a6cce83`, `b56c09f`
+remain in the reflog and subagent artifacts). CP1 gate, parent-run: **567/567 tests**, lint
+exit 0, **zero edits to pre-existing tests** (additive-only; `benchmark-web/tests/` untouched
+across the stage; benchmark-mmlu's test module gained one additive conversion test). An early
+fresh-context review of the generalization commit found **no blockers** and mechanically
+verified behavior preservation (sampler byte-identical including RNG consumption order;
+`parse_letter` delta = letter range only; prompt format byte-identical).
+
+### Pin gates pre-verified before implementation (read-only workers)
+
+All three dataset pin gates were verified ahead of their stages; the verified facts now live
+in the spec (dataset-facts + decisions sections) and flow into the lock records at Tasks
+7/10/12:
+
+- **GPQA** (`992987d0`): revision `56686c06…`, zip sha256 `461ae732…`; **CC-BY-4.0 data
+  license** (repo MIT covers code only); ZipCrypto → Rust `zip` crate verified; **A-position
+  bias found** (correct answer always field #1, 198/198) → decision 8 revised; 78-column CSV,
+  final answer cols [7–11, 14], two duplicate-distractor rows, embedded newlines.
+- **MMLU-Pro** (`0663214a`): revision `b189ec76…`; **ESCALATE — stemez 4,083 rows (33.93%)**
+  from a commercial All-Rights-Reserved site; operator decided embed-all + attribution; options
+  guard **3–10** (21 rows have 3 options); trim policy needed (trailing whitespace, 140 rows);
+  dedupe by `question_id` never text (200 duplicate groups); test qids sparse; validation
+  `cot_content` usable for 5-shot CoT exemplars.
+- **AIME** (`1807e90a`): revision `8836c8d5…`; **1,035/1,035 answers AoPS-verified** (all 69
+  answer-key pages via Wayback); exactly one multi-answer problem (2022 II #8 → [80, 81]);
+  **15 truncated statements excluded** (operator) → denominator **1,020**; `part` = string
+  `"AIME"` pre-2000 (not null); trim `==Video Solution` tail (2024 I #5); lock carries AoPS
+  provenance + MAA copyright + research-use note (dataset declares no license).
+
+### Architecture decision S2 (review finding; parent decision)
+
+`QaPromptItem` + the frozen `build_prompt` are the **letter-format (MMLU-family)
+sub-abstraction**. MMLU-Pro gets its own prompt renderer in stage 3 (CoT exemplars from
+validation `cot_content`); GPQA and AIME get their own zero-shot CoT builders. The frozen MMLU
+builder does **not** grow a CoT branch. The `QaItem` dispatch functions are the family
+interface.
+
+### Operator decisions (2026-12-21)
+
+1. **GPQA:** build-time frozen choice shuffle — documented constant seed, SeededRng Fisher-Yates,
+   questions in sorted-id order; shuffled order + answer letter frozen into the JSONL + lock.
+   Deterministic, paired across models, no runtime seed, GPQA form unchanged.
+2. **MMLU-Pro:** embed all 12,032; per-source attribution in the lock (ori_mmlu 6,810 /
+   stemez 4,083 / theoremQA 598 / scibench 541) + explicit stemez caveat; **the ranking page
+   carries the caveat**.
+3. **AIME:** exclude the 15 truncated statements (list in the spec); 1,020 problems; exclusion
+   list pins in the lock; attribution + research-use note in the lock.
+
+### Task 4 deviations (recorded, accepted)
+
+- `pool_for` deferred to stage 2 (needs an embedded pool; MMLU's pool is unreachable from
+  `benchmark-qa` by the one-way dep; no placeholder variants).
+- `qa_build_prompt(item, shots, exemplars)` — the executor passes exemplars in
+  (`benchmark-qa` cannot fetch MMLU's dev split).
+- Queue/session fields keep their `mmlu_*` Rust names (frozen tests access them directly); they
+  now serve as QA run parameters for every category; wire format unchanged; `session.rs`
+  untouched.
+- `qa.request_timeout_secs` is defined + wired but not yet consumed (no non-MMLU QA execution
+  path until stages 2–4).
+- The only pre-existing-test-adjacent change in the whole stage: the N5 tautological assertion
+  in benchmark-qa's `parse_answer_is_parse_letter_at_four_choices` replaced with value-pinning
+  (explicitly scoped by the review fold-in).
+
+### Downstream brief impacts
+
+- **Task 7 (GPQA pin gate):** use the verified facts; converter = final columns, proper CSV
+  parser, frozen shuffle, field-presence gate (not distinctness); lock carries CC-BY-4.0 +
+  Record IDs + the shuffle constant.
+- **Task 10/11 (MMLU-Pro):** guard 3–10; trim policy; dedupe by qid; separate CoT-exemplar
+  renderer (S2); ranking page carries the stemez caveat.
+- **Task 12/13 (AIME):** 1,020 denominator; part normalization (`"AIME"` → single-sitting);
+  exclusion list in the lock; `answer_accepted` set-membership grading (2022 II #8); year
+  stored as String (review N1).
