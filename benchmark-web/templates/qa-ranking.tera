@@ -1,0 +1,147 @@
+{% extends "layout.tera" %}
+
+{% block title %}GPQA Accuracy Ranking - Benchmark Results{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h2 style="margin-bottom: 1.5rem;">GPQA Accuracy Ranking</h2>
+
+    <!-- Methodology Info -->
+    <div class="card" style="margin-bottom: 1.5rem; background: #e8f4f8; border-left: 4px solid #3498db;">
+        <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Methodology</h3>
+        <p style="margin-bottom: 0.5rem; color: #555;">
+            Models are ranked by <strong>accuracy over distinct completed GPQA Diamond questions</strong> (correct answers /
+            questions answered). GPQA is a correctness benchmark, so speed and token metrics play no part here &mdash;
+            see <a href="/scoring">Scoring</a> for those, and <a href="/compare">Compare</a> for side-by-side runs.
+            GPQA results are excluded from both views.
+        </p>
+        <ul style="margin-left: 1.5rem; color: #555;">
+            <li><strong>N</strong> counts distinct questions; a question re-run counts once (the latest run decides)</li>
+            <li>The <strong>95% CI</strong> is a Wilson score interval, so small samples are shown with appropriately wide bounds</li>
+            <li>A model needs at least <strong>{{ min_questions }} distinct completed questions</strong> to be ranked;
+                below that it is listed with its numbers but marked <em>insufficient data</em> and given no rank</li>
+            <li>The run covers the <strong>full embedded pool of {{ pool_domains | length }} domains</strong>:
+                {% for d in pool_domains %}{{ d.domain }} {{ d.questions }}{% if not loop.last %} / {% endif %}{% endfor %}
+                &mdash; no sampling, every question in every run</li>
+        </ul>
+        <!-- Choice-order provenance: the shuffle seed below is frozen at build
+             time and pinned in qa.lock.yaml (converter.shuffle_seed). It is
+             recorded here because the page is where run provenance is read;
+             it is deliberately NOT a run parameter (there is no seed field on
+             /run/gpqa). Update both together if the lock is ever repinned. -->
+        <p style="margin-top: 0.5rem; color: #555;">
+            <strong>Choice order is frozen:</strong> the A&ndash;D choice order of every question was shuffled once at build
+            time with a documented constant seed (<strong>20261221</strong>, pinned in <code>qa.lock.yaml</code>), and the
+            frozen order ships with the embedded dataset. Runs sample nothing at runtime, so every run sees the same
+            choice order and the ranking is comparable across models without a seed.
+        </p>
+        <!-- Contamination-vintage footnote: dataset vintage is a property of
+             the embedded GPQA Diamond bundle (sourced and verified at build
+             time per qa.lock.yaml), not of any run. -->
+        <p style="margin-top: 0.5rem; color: #8a6d3b; background: #fcf8e3; border-left: 3px solid #f0ad4e; padding: 0.5rem 0.75rem;">
+            <strong>Contamination caveat:</strong> GPQA Diamond dataset vintage November 2023: models trained on corpora
+            after that date may have seen these questions; scores may reflect contamination.
+        </p>
+    </div>
+
+    <!-- Summary -->
+    <div class="stats-grid" style="margin-bottom: 1.5rem;">
+        <div class="stat-card">
+            <div class="stat-value">{{ ranked_count }}</div>
+            <div class="stat-label">Ranked models</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-value">{{ insufficient_count }}</div>
+            <div class="stat-label">Below eligibility floor ({{ min_questions }} questions)</div>
+        </div>
+    </div>
+
+    <!-- Ranking Table -->
+    <div class="card" style="margin-bottom: 1.5rem;">
+        <h3 style="margin-bottom: 1rem;">Model Rankings (accuracy, descending)</h3>
+        <style>
+            .gpqa-table { width: 100%; border-collapse: collapse; }
+            .gpqa-table th { text-align: left; padding: 0.75rem; background: #f5f5f5; border-bottom: 2px solid #ddd; font-weight: bold; }
+            .gpqa-table td { padding: 0.75rem; border-bottom: 1px solid #eee; }
+            .gpqa-table tr:hover { background: #f9f9f9; }
+            .gpqa-rank { font-size: 1.25rem; font-weight: bold; color: #3498db; text-align: center; }
+            .acc-bar { height: 8px; background: #ecf0f1; border-radius: 4px; overflow: hidden; margin-top: 0.25rem; }
+            .acc-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, #3498db, #2ecc71); }
+            .insufficient-badge { display: inline-block; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.7rem; font-weight: bold; background: #fdebd0; color: #b9770e; }
+            tr.insufficient-row { background: #fffdf7; color: #7f8c8d; }
+            details.gpqa-breakdown { margin-top: 0.35rem; }
+            details.gpqa-breakdown summary { cursor: pointer; font-size: 0.8rem; color: #3498db; }
+            details.gpqa-breakdown table { margin-top: 0.35rem; width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+            details.gpqa-breakdown th, details.gpqa-breakdown td { padding: 0.3rem 0.5rem; border-bottom: 1px solid #eee; text-align: left; }
+        </style>
+        <table class="gpqa-table">
+            <thead>
+                <tr>
+                    <th style="width: 60px;">Rank</th>
+                    <th>Model</th>
+                    <th style="width: 180px;" title="Correct answers divided by distinct completed questions.">Accuracy</th>
+                    <th style="width: 140px;" title="Wilson 95% confidence interval for the accuracy.">95% CI</th>
+                    <th style="width: 90px;" title="Distinct completed questions (N).">N</th>
+                    <th style="width: 90px;">Correct</th>
+                    <th style="width: 160px;">Status</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for m in models %}
+                <tr class="{% if not m.eligible %}insufficient-row{% endif %}">
+                    <td class="gpqa-rank">
+                        {% if m.rank %}{{ m.rank }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td style="font-weight: 500;">{{ m.model }}</td>
+                    <td>
+                        <div style="font-weight: bold; color: #2c3e50;">{{ (m.accuracy * 1000 | round / 10) }}%</div>
+                        <div class="acc-bar">
+                            <div class="acc-fill" style="width: {{ (m.accuracy * 100) | round }}%;"></div>
+                        </div>
+                    </td>
+                    <td style="color: #555;" title="Wilson score interval, 95% confidence.">
+                        {{ (m.ci_lower * 1000 | round / 10) }}% &ndash; {{ (m.ci_upper * 1000 | round / 10) }}%
+                    </td>
+                    <td style="text-align: right;">{{ m.questions }}</td>
+                    <td style="text-align: right;">{{ m.correct }}</td>
+                    <td>
+                        {% if m.eligible %}
+                            <span style="color: #27ae60; font-weight: bold;">ranked</span>
+                        {% else %}
+                            <span class="insufficient-badge" title="Fewer than {{ min_questions }} distinct completed questions: numbers shown, but no rank is claimed.">insufficient data</span>
+                        {% endif %}
+                        {% if m.domains | length > 0 %}
+                        <details class="gpqa-breakdown">
+                            <summary>Domain breakdown ({{ m.domains | length }})</summary>
+                            <table>
+                                <thead>
+                                    <tr><th>Domain</th><th>Accuracy</th><th>Questions</th><th>Correct</th></tr>
+                                </thead>
+                                <tbody>
+                                {% for d in m.domains %}
+                                    <tr>
+                                        <td>{{ d.domain }}</td>
+                                        <td>{{ (d.accuracy * 1000 | round / 10) }}%</td>
+                                        <td style="text-align: right;">{{ d.questions }}</td>
+                                        <td style="text-align: right;">{{ d.correct }}</td>
+                                    </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </details>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            {% if models | length == 0 %}
+                <tr>
+                    <td colspan="7" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                        No GPQA results yet. Run the GPQA benchmark to see the ranking.
+                    </td>
+                </tr>
+            {% endif %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

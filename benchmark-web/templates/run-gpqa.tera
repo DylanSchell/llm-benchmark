@@ -1,0 +1,83 @@
+{% extends "layout.tera" %}
+
+{% block content %}
+<h2 style="margin-bottom: 1.5rem;">Run GPQA Benchmark</h2>
+
+<p style="margin-bottom: 1rem; color: #666;">
+    Runs the GPQA Diamond graduate-level multiple-choice benchmark directly against the model under test —
+    no agent, no sandbox. Each question is a single zero-shot chain-of-thought chat-completions call; the
+    reply is graded against the frozen answer key by letter (an unparseable reply counts as wrong).
+    Results are stored in the GPQA category and ranked on the <a href="/gpqa">GPQA ranking page</a>.
+</p>
+
+<div class="card">
+    <form id="gpqa-form" style="max-width: 600px;">
+        <div class="form-group">
+            <label for="model">Model *</label>
+            <select id="model" name="model" required>
+                <option value="">Select a model</option>
+                {% for model in models %}
+                <option value="{{ model }}">{{ model }}</option>
+                {% endfor %}
+            </select>
+            <small style="color: #666; display: block; margin-top: 0.25rem;">The model under test — GPQA runs have no agent selector</small>
+        </div>
+
+        <div class="form-group">
+            <label>Question pool</label>
+            <p style="margin: 0.25rem 0 0; color: #666;">
+                The full embedded pool of <strong>{{ question_pool_size }} questions</strong> — no sampling
+                (there is no N field: every run answers every question). The prompts are zero-shot
+                (there is no shots field), and the choice order is frozen at build time with a documented
+                constant seed pinned in <code>qa.lock.yaml</code> (there is no seed field: GPQA samples
+                nothing at runtime).
+            </p>
+        </div>
+
+        <div class="form-group">
+            <label for="parallelism">Parallelism (optional)</label>
+            <input type="number" id="parallelism" name="parallelism" value="" min="1" max="64" step="1" placeholder="blank = global queue limit">
+            <small style="color: #666;">Concurrent questions for this run only (1&ndash;64). May exceed the global queue parallelism; blank inherits it.</small>
+        </div>
+
+        <div class="form-group" style="margin-top: 1rem;">
+            <div style="display: flex; align-items: baseline; line-height: 1.4; white-space: nowrap;">
+                <span style="width: 1.5rem; text-align: center; flex-shrink: 0;"><input type="checkbox" id="retry" name="retry"></span>
+                Retry — re-run even previously completed questions
+            </div>
+        </div>
+
+        <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">
+            <button type="submit" class="btn btn-primary">Start GPQA Benchmark</button>
+        </div>
+    </form>
+</div>
+
+<script>
+    document.getElementById('gpqa-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        const model = document.getElementById('model').value;
+        const parallelism = document.getElementById('parallelism').value.trim();
+        const retry = document.getElementById('retry').checked;
+
+        if (!model) { alert('Please select a model'); return; }
+        if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
+            alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
+            return;
+        }
+
+        const params = new URLSearchParams();
+        params.append('model', model);
+        if (parallelism) params.append('parallelism', parallelism);
+        params.append('retry', retry.toString());
+
+        const resp = await fetch('/api/gpqa/queue/schedule', { method: 'POST', body: params });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.status === 'error') {
+            alert('Failed to schedule GPQA run: ' + (data.error || resp.status));
+            return;
+        }
+        window.location.href = '/';
+    });
+</script>
+{% endblock %}

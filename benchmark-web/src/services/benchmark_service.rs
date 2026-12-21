@@ -8,7 +8,9 @@ use crate::services::queue_processor::QueueProcessor;
 use crate::services::result_service::ResultService;
 use crate::services::session_manager::SessionManager;
 use benchmark_core::exercise_runner::ExerciseRunner;
+use benchmark_qa::QaItem;
 use benchmark_types::sweb_source::SwebSource;
+use benchmark_types::Category;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -179,6 +181,34 @@ impl BenchmarkService {
             parallelism,
         );
         MmluScheduleResult { seed, items }
+    }
+
+    /// Schedule a GPQA run: the FULL embedded pool (198 questions), one queue
+    /// item each — no stratified sampling (the choice shuffle is frozen at
+    /// build time, pinned in `qa.lock.yaml`), zero-shot, and no runtime seed:
+    /// the scheduler's seed parameter is the frozen queue-format field and the
+    /// recorded value is a placeholder the GPQA executor ignores (saved
+    /// results record `qa_seed = None` — the shuffle provenance lives in the
+    /// lock and the ranking page, never the result).
+    pub fn schedule_gpqa(
+        &self,
+        model: String,
+        retry: bool,
+        parallelism: Option<u8>,
+    ) -> Vec<BenchmarkQueueItem> {
+        let questions: Vec<QaItem> = benchmark_qa::gpqa::gpqa_questions()
+            .iter()
+            .map(|q| QaItem::Gpqa(q.clone()))
+            .collect();
+        self.queue_processor.schedule_qa(
+            Category::Gpqa,
+            questions,
+            model,
+            0, // zero-shot
+            0, // placeholder: GPQA has no runtime seed (see gpqa_execution.rs)
+            retry,
+            parallelism,
+        )
     }
 
     /// Cancel a queue item.
@@ -365,6 +395,16 @@ impl BenchmarkService {
     /// MMLU has no speed/token scoring; this is its only ranking view.
     pub fn get_mmlu_ranking(&self) -> crate::services::result_service::mmlu::MmluRanking {
         self.result_service.mmlu_ranking()
+    }
+
+    /// Get the GPQA accuracy ranking: models ranked by correctness over
+    /// distinct completed GPQA questions, with the eligibility floor applied
+    /// and the per-domain breakdown the `/gpqa` page shows. GPQA has no
+    /// speed/token scoring; this is its only ranking view. The aggregation is
+    /// the generic QA ranking reached with `Category::Gpqa` (the same service
+    /// the MMLU ranking uses with `Category::Mmlu`).
+    pub fn get_gpqa_ranking(&self) -> crate::services::result_service::qa::QaRanking {
+        self.result_service.qa_ranking(Category::Gpqa)
     }
 
     /// Get aggregated model scores for one category.

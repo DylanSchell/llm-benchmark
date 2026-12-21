@@ -521,6 +521,7 @@ impl ResultService {
             error_message,
             grading_duration_ms,
             mmlu_graded: agent_result.mmlu_graded,
+            qa_graded: agent_result.qa_graded,
             attempts: agent_result.attempts,
         }))
     }
@@ -567,8 +568,16 @@ impl ResultService {
             if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
                 // Category subdirs are single, non-dashed names like `aoc2015`;
                 // run dirs are `{agent}-{model}` (contain a hyphen). Prefer the
-                // first non-category ancestor.
-                if !matches!(name, "aoc2015" | "polyglot" | "sweb" | "mmlu") {
+                // first non-category ancestor. The category names come from
+                // `Category::ALL`, so every category — including the QA ones
+                // (`gpqa`, `mmlupro`, `aime`) — is recognized: a hardcoded list
+                // once missed `gpqa`, which cached every GPQA result under the
+                // constant directory `gpqa` and collided same-question runs
+                // across models onto one cache key.
+                let is_category = benchmark_types::Category::ALL
+                    .iter()
+                    .any(|c| c.to_string() == name);
+                if !is_category {
                     return name.to_string();
                 }
             }

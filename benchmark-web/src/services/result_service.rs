@@ -12,6 +12,7 @@ use tracing::info;
 
 mod load;
 pub mod mmlu;
+pub mod qa;
 mod query;
 mod scoring;
 mod statistics;
@@ -97,6 +98,15 @@ pub struct CachedResult {
     /// predating the field. The MMLU ranking excludes `Some(false)` only.
     #[serde(default)]
     pub mmlu_graded: Option<bool>,
+    /// Whether a QA-category result carries a grading verdict
+    /// (`AgentResult.qa_graded`) — the additive counterpart of
+    /// [`mmlu_graded`](Self::mmlu_graded) for the `gpqa`/`mmlupro`/`aime`
+    /// categories: `Some(false)` is explicitly ungraded (the QA ranking
+    /// excludes it), `None` is legacy or non-QA. The MMLU ranking keeps
+    /// reading [`mmlu_graded`](Self::mmlu_graded); MMLU never sets
+    /// `qa_graded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_graded: Option<bool>,
     /// The persister's save counter for this result file
     /// (`AgentResult.attempts`): incremented on every overwrite. For MMLU it
     /// is the deterministic recency tie-break when end timestamps tie. Old

@@ -59,7 +59,13 @@ pub struct MmluRankingResponse {
 }
 
 impl MmluRankingResponse {
-    fn from_ranking(ranking: &MmluRanking) -> Self {
+    /// Map a service-level ranking onto the wire response.
+    ///
+    /// `pub` so the ranking golden test (`tests/qa_ranking_golden.rs`) can
+    /// drive this exact wire path: the fixture in that test is the frozen
+    /// pre-extraction `/api/mmlu-ranking` output, and the test asserts the
+    /// current code reproduces it byte-for-byte.
+    pub fn from_ranking(ranking: &MmluRanking) -> Self {
         Self {
             models: ranking
                 .models

@@ -1,11 +1,19 @@
-//! MMLU accuracy ranking — the aggregation behind the `/mmlu` page.
+//! MMLU accuracy ranking — the wire-facing types and entry point behind the
+//! `/mmlu` page.
 //!
 //! MMLU is a correctness benchmark, not a speed one: the only honest ranking
-//! is accuracy over distinct completed questions. This module aggregates the
-//! cached MMLU-category results (`category == "mmlu"`, one result per question,
+//! is accuracy over distinct completed questions. The aggregation itself was
+//! extracted (plan decision 13) into the generic QA ranking —
+//! `super::qa::ResultService::qa_ranking` — and MMLU reaches it through
+//! [`ResultService::mmlu_ranking`] with `Category::Mmlu`, mapping the generic
+//! rows onto the MMLU wire types below. The aggregation reads the cached
+//! MMLU-category results (`category == "mmlu"`, one result per question,
 //! `exercise` = question ID, `language` = subject) per model, and pairs the
 //! point estimate with a Wilson 95% confidence interval so a model that ran a
-//! handful of questions is not read as precisely as one that ran the full pool.
+//! handful of questions is not read as precisely as one that ran the full
+//! pool. The extraction is acceptance-gated by `tests/qa_ranking_golden.rs`:
+//! the `/api/mmlu-ranking` wire JSON is frozen byte-for-byte against a
+//! pre-extraction fixture.
 //!
 //! Eligibility floor: a model needs [`MIN_DISTINCT_QUESTIONS`] distinct
 //! completed questions to be ranked at all. Below the floor it is still
@@ -21,36 +29,21 @@
 
 use super::ResultService;
 
-use benchmark_types::util::recover_poisoned;
 use benchmark_types::Category;
 use serde::Serialize;
-use std::collections::HashMap;
 
-/// Eligibility floor for the MMLU ranking: the number of **distinct completed**
-/// questions a model must have before it is ranked. Models below this floor are
-/// listed but unranked, marked "insufficient data".
-pub const MIN_DISTINCT_QUESTIONS: usize = 100;
+// Path stability for the pre-extraction public surface: the ranking
+// primitives (the eligibility floor and the Wilson interval) now live in the
+// generic QA service module this ranking was extracted into.
+pub use super::qa::{wilson_interval, MIN_DISTINCT_QUESTIONS};
 
-/// z for a two-sided 95% Wilson interval (1.959963984540054).
-const WILSON_Z: f64 = 1.959963984540054;
-
-/// Wilson score interval for a binomial proportion at 95% confidence.
-///
-/// Unlike the normal approximation it stays inside `[0, 1]` and behaves at the
-/// edges (`p = 0` or `p = 1`), which small `n` makes likely. Returns
-/// `(lower, upper)`; `(0.0, 1.0)` for `n = 0` — no data, no information.
-pub fn wilson_interval(successes: usize, n: usize) -> (f64, f64) {
-    if n == 0 {
-        return (0.0, 1.0);
-    }
-    let n = n as f64;
-    let p = successes as f64 / n;
-    let z2 = WILSON_Z * WILSON_Z;
-    let denom = 1.0 + z2 / n;
-    let centre = (p + z2 / (2.0 * n)) / denom;
-    let margin = WILSON_Z / denom * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
-    ((centre - margin).max(0.0), (centre + margin).min(1.0))
-}
+// The frozen test suite below constructs the recency primitives directly and
+// reads the legacy-result cache entry; they now live in the generic QA
+// service module (and the cache field stays where it was).
+#[cfg(test)]
+use super::qa::{beats, QuestionRun};
+#[cfg(test)]
+use benchmark_types::util::recover_poisoned;
 
 /// Per-subject accuracy for one model, aggregated across its MMLU results.
 /// `questions` counts distinct completed questions in the subject; `correct`
@@ -97,180 +90,51 @@ pub struct MmluRanking {
     pub insufficient_count: usize,
 }
 
-/// A result candidate for one (model, question): the fields the aggregation
-/// needs, plus the recency signals used to pick the newest of repeated runs.
-struct QuestionRun {
-    subject: String,
-    success: bool,
-    /// End timestamp as epoch **nanoseconds** (full precision); `None` when the
-    /// result records no end time.
-    epoch_ns: Option<i64>,
-    /// The persister's save counter (`attempts`): a higher counter means the
-    /// run was saved later. The tie-break when timestamps are equal or unknown.
-    attempts: u64,
-    /// Source file path — the final tie-break, so the winner is deterministic
-    /// and independent of HashMap iteration order when everything else ties.
-    path: String,
-}
-
 impl ResultService {
     /// Build the MMLU accuracy ranking from the cached results.
     ///
     /// Only `mmlu`-category results participate. Questions a model ran more
     /// than once count once (newest run wins); accuracy is correct-over-distinct,
     /// and models below [`MIN_DISTINCT_QUESTIONS`] are listed but unranked.
+    ///
+    /// Thin entry point over the generic QA ranking —
+    /// `ResultService::qa_ranking(Category::Mmlu)` in `super::qa`, the
+    /// extraction of this method (plan decision 13): the aggregation itself
+    /// lives once in the generic module and is shared with GPQA. The
+    /// wire-facing MMLU types stay here, and `/api/mmlu-ranking` output is
+    /// proven unchanged byte-for-byte by `tests/qa_ranking_golden.rs`.
     pub fn mmlu_ranking(&self) -> MmluRanking {
-        // (model, question ID) -> winning run.
-        let mut runs: HashMap<(String, String), QuestionRun> = HashMap::new();
-
-        {
-            let cached = recover_poisoned(self.cached_results.read());
-            for c in cached.values() {
-                if Category::parse(&c.category) != Category::Mmlu {
-                    continue;
-                }
-                if c.exercise.is_empty() {
-                    continue;
-                }
-                // A result explicitly marked ungraded carries no verdict —
-                // there is nothing to rank. Results predating the field
-                // (`None`) are not retroactively ungraded.
-                if c.mmlu_graded == Some(false) {
-                    continue;
-                }
-                let epoch_ns = super::parse_epoch_ns(c.timestamp.as_deref());
-                let run = QuestionRun {
-                    subject: c.language.clone(),
-                    success: c.successful > 0,
-                    epoch_ns,
-                    attempts: c.attempts,
-                    path: c.path.clone(),
-                };
-                let key = (c.model.clone(), c.exercise.clone());
-                // Newest run wins regardless of correctness or duration;
-                // the comparison is a total order, so the winner never
-                // depends on HashMap iteration order.
-                match runs.get_mut(&key) {
-                    Some(existing) => {
-                        if beats(&run, existing) {
-                            *existing = run;
-                        }
-                    }
-                    None => {
-                        runs.insert(key, run);
-                    }
-                }
-            }
-        }
-
-        // Group the winning runs by model.
-        let mut by_model: HashMap<String, Vec<(String, QuestionRun)>> = HashMap::new();
-        for ((model, question), run) in runs {
-            by_model.entry(model).or_default().push((question, run));
-        }
-
-        let mut models: Vec<MmluModelRanking> = by_model
-            .into_iter()
-            .map(|(model, question_runs)| {
-                let questions = question_runs.len();
-                let correct = question_runs.iter().filter(|(_, r)| r.success).count();
-                let accuracy = if questions > 0 {
-                    correct as f64 / questions as f64
-                } else {
-                    0.0
-                };
-                let (ci_lower, ci_upper) = wilson_interval(correct, questions);
-
-                // Per-subject breakdown over the same distinct questions.
-                let mut subject_counts: HashMap<String, (usize, usize)> = HashMap::new();
-                for (_, r) in &question_runs {
-                    let entry = subject_counts.entry(r.subject.clone()).or_default();
-                    entry.0 += 1;
-                    if r.success {
-                        entry.1 += 1;
-                    }
-                }
-                let mut subjects: Vec<MmluSubjectStats> = subject_counts
-                    .into_iter()
-                    .map(|(subject, (questions, correct))| MmluSubjectStats {
-                        subject,
-                        questions,
-                        correct,
-                        accuracy: correct as f64 / questions as f64,
-                    })
-                    .collect();
-                subjects.sort_by(|a, b| a.subject.cmp(&b.subject));
-
-                MmluModelRanking {
-                    model,
-                    questions,
-                    correct,
-                    accuracy,
-                    ci_lower,
-                    ci_upper,
-                    eligible: questions >= MIN_DISTINCT_QUESTIONS,
-                    rank: None,
-                    subjects,
-                }
-            })
-            .collect();
-
-        // Rank order: accuracy descending, then N descending (a bigger sample
-        // breaks a tie more meaningfully than a name), then model name for
-        // determinism. Ineligible models sort after every ranked one, same
-        // order among themselves, but keep `rank = None`.
-        models.sort_by(|a, b| {
-            b.eligible
-                .cmp(&a.eligible)
-                .then_with(|| {
-                    b.accuracy
-                        .partial_cmp(&a.accuracy)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| b.questions.cmp(&a.questions))
-                .then_with(|| a.model.cmp(&b.model))
-        });
-
-        let mut rank = 0;
-        for m in models.iter_mut() {
-            if m.eligible {
-                rank += 1;
-                m.rank = Some(rank);
-            }
-        }
-
-        let ranked_count = models.iter().filter(|m| m.eligible).count();
-        let insufficient_count = models.len() - ranked_count;
+        let ranking = self.qa_ranking(Category::Mmlu);
         MmluRanking {
-            models,
-            min_questions: MIN_DISTINCT_QUESTIONS,
-            ranked_count,
-            insufficient_count,
+            models: ranking
+                .models
+                .iter()
+                .map(|m| MmluModelRanking {
+                    model: m.model.clone(),
+                    questions: m.questions,
+                    correct: m.correct,
+                    accuracy: m.accuracy,
+                    ci_lower: m.ci_lower,
+                    ci_upper: m.ci_upper,
+                    eligible: m.eligible,
+                    rank: m.rank,
+                    subjects: m
+                        .groups
+                        .iter()
+                        .map(|g| MmluSubjectStats {
+                            subject: g.group.clone(),
+                            questions: g.questions,
+                            correct: g.correct,
+                            accuracy: g.accuracy,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            min_questions: ranking.min_questions,
+            ranked_count: ranking.ranked_count,
+            insufficient_count: ranking.insufficient_count,
         }
     }
-}
-
-/// Whether candidate replaces current as the winning run for one
-/// (model, question): the newest saved run wins, matching ResultPersister's
-/// MMLU overwrite rule — correctness and duration never decide.
-///
-/// Recency order (delegated to the shared [`super::recency_beats`] so the cache
-/// merge and the ranking cannot drift apart):
-/// 1. Full-precision end timestamp in epoch **nanoseconds**, when both runs have
-///    one and they differ.
-/// 2. The persisted `attempts` counter (higher = saved later) — the tie-break
-///    for equal or unknown timestamps.
-/// 3. Source path, so a full tie resolves deterministically instead of
-///    depending on HashMap iteration order.
-fn beats(candidate: &QuestionRun, current: &QuestionRun) -> bool {
-    super::recency_beats(
-        (
-            candidate.epoch_ns,
-            candidate.attempts,
-            candidate.path.as_str(),
-        ),
-        (current.epoch_ns, current.attempts, current.path.as_str()),
-    )
 }
 
 // =============================================================================
