@@ -78,33 +78,54 @@ pub fn build_prompt(question: &MmluQuestion, exemplars: &[&MmluQuestion]) -> Str
 /// Extract the model's chosen letter from a chat-completion response.
 ///
 /// Tolerant, in priority order (first match wins):
-/// 1. the first standalone `A`–`D` token following the last occurrence of
-///    `answer` (any case); tokens are split on non-alphanumerics, so
+/// 1. the first standalone `A`–`D` token following the last `answer` marker
+///    that has one (any case); tokens are split on non-alphanumerics, so
 ///    "The answer is (B) because…" and "Answer: C" both resolve, while a
-///    letter embedded in a word ("complex") does not;
+///    letter embedded in a word ("complex") does not. The English article
+///    "a" never counts, and every marker is scanned (not just the last), so
+///    a stray "answer" inside a choice or explanation cannot steal the
+///    letter that follows an earlier "Answer:";
 /// 2. a lone `A`–`D` on the last non-empty line, optionally wrapped in
 ///    parentheses, brackets or markdown emphasis (`(D)`, `**D**`, `_D_`);
-/// 3. a letter-led choice: an `A`–`D` at the very start of the reply
-///    immediately followed by `.`, `)` or `:` — the "D. Descends from
-///    heaven" / "D)" / "D:" shape a model uses when it echoes the option.
+/// 3. a letter-led choice: an `A`–`D` opening the reply (optionally preceded
+///    by emphasis/brackets), either as a standalone emphasized letter
+///    (`**D**`, `**A** — recover …`) or immediately/after a space followed by
+///    `.`, `)`, `:`, an em/en dash (`D.`, `D)`, `**B. abelian group**`).
 ///
 /// Branches 2 and 3 stay deliberately narrow: a bare letter followed by a
 /// space ("A and B") or prose that does not begin with a letter remains
 /// unparseable. Returns `None` when no letter can be extracted — callers
 /// count that as a wrong answer (correctness is a gate, never a weight).
 pub fn parse_answer(response: &str) -> Option<u8> {
-    // 1. First standalone A–D token after the last "answer" marker.
-    if let Some(idx) = response.to_lowercase().rfind("answer") {
+    // 1. The last "answer" marker whose tail holds a standalone A–D token.
+    //    The English article "a" never counts (prose, not an answer). Every
+    //    marker is scanned, not just the last: a later choice or explanation
+    //    often contains the word "answer" (e.g. "insufficient information to
+    //    answer this question") while the real answer follows an earlier
+    //    "Answer:" — so the last *valid* marker wins.
+    let mut found: Option<u8> = None;
+    let lower = response.to_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("answer") {
+        let idx = from + rel;
         let tail = &response[idx + "answer".len()..];
         for token in tail.split(|c: char| !c.is_alphanumeric()) {
             let mut chars = token.chars();
             if let (Some(first), None) = (chars.next(), chars.next()) {
+                if first == 'a' {
+                    continue; // standalone article, not an answer letter
+                }
                 let upper = first.to_ascii_uppercase() as u8;
                 if (b'A'..=b'D').contains(&upper) {
-                    return Some(upper - b'A');
+                    found = Some(upper - b'A');
+                    break; // first valid token after this marker
                 }
             }
         }
+        from = idx + 1;
+    }
+    if let Some(v) = found {
+        return Some(v);
     }
     // 2. A lone letter on the last non-empty line, allowing wrapping
     //    parentheses/brackets/markdown emphasis.
@@ -121,12 +142,31 @@ pub fn parse_answer(response: &str) -> Option<u8> {
             }
         }
     }
-    // 3. Letter-led choice: "D.", "D) ...", "D: ...", "D. Descends from heaven".
-    let mut chars = response.trim().chars();
-    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+    // 3. Letter-led choice: the reply opens with an A–D (optionally preceded by
+    //    emphasis/brackets), either as a standalone emphasized letter ("**D**",
+    //    "**A** — recover") or followed by a delimiter ("D.", "D)", "D:",
+    //    "**B. abelian group**").
+    let head = response.trim().trim_start_matches(['(', '[', '*', '_']);
+    if let Some(first) = head.chars().next() {
         let upper = first.to_ascii_uppercase() as u8;
-        if (b'A'..=b'D').contains(&upper) && matches!(second, '.' | ')' | ':') {
-            return Some(upper - b'A');
+        if (b'A'..=b'D').contains(&upper) {
+            let rest = &head[first.len_utf8()..];
+            // (a) Standalone emphasized letter: the letter is closed by emphasis
+            //     and what follows is not a word continuation ("**A** —", "**D**",
+            //     "**D**\n" qualify; a bolded "**A**ward" does not).
+            let standalone_emphasized = rest.starts_with(['*', '_'])
+                && rest
+                    .trim_start_matches(['*', '_'])
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            // (b) Letter-led choice: a delimiter, optionally after a space.
+            let letter_led = rest
+                .trim_start_matches([' ', '\t'])
+                .starts_with(['.', ')', ':', '—', '–']);
+            if standalone_emphasized || letter_led {
+                return Some(upper - b'A');
+            }
         }
     }
     None
@@ -357,6 +397,82 @@ mod tests {
             parse_answer("B. The mitochondria\nBecause it is..."),
             Some(1)
         );
+    }
+
+    /// Regression: splash-qwen4-35b answered MMLU as a bold, letter-led choice
+    /// followed by an explanation ("**B. abelian group**\n\n..."), and all 91
+    /// such replies were mis-graded "unparseable reply, graded wrong".
+    #[test]
+    fn parse_answer_resolves_bold_letter_led_choice() {
+        // Real reply from the splash-qwen4-35b run (abstract_algebra-0031, expected B).
+        assert_eq!(
+            parse_answer(
+                "**B. abelian group**\n\nSince $(ab)^{-1} = b^{-1}a^{-1}$ always holds in a group, the hypothesis gives $b^{-1}a^{-1} = a^{-1}b^{-1}$ for all $a,b \\in G$."
+            ),
+            Some(1)
+        );
+        // Real reply (anatomy-0114, expected A).
+        assert_eq!(
+            parse_answer(
+                "**A. Closed, greenstick**\n\nThe bone is bent (incomplete fracture) with intact skin, so it is neither open nor compound."
+            ),
+            Some(0)
+        );
+        // Emphasis closing before the delimiter still resolves.
+        assert_eq!(
+            parse_answer(
+                "**D**. 4 W\n\nSince P = V²/R, doubling the voltage quadruples the power."
+            ),
+            Some(3)
+        );
+        // Standalone bold letter followed by an em-dash and explanation —
+        // splash-qwen4-35b's other observed shape ("**A** — recover, ...").
+        assert_eq!(
+            parse_answer(
+                "**A** — recover, if a reasonable consumer would not expect such a pebble."
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_answer(
+                "**B** — provide a greater capacity to evaluate students in large groups."
+            ),
+            Some(1)
+        );
+        // Standalone bold letter on its own line, explanation after.
+        assert_eq!(
+            parse_answer("**D**\n\nBecause recent events can be checked against outside sources."),
+            Some(3)
+        );
+        // Non-bold letter + space + em-dash still resolves via the delimiter.
+        assert_eq!(parse_answer("C — the Queen Mother of the West"), Some(2));
+    }
+
+    /// Regression: the choice text "There is insufficient information to
+    /// answer this question." contains the word "answer", creating a stray
+    /// marker; the parser then read the English article "a" out of the
+    /// explanation ("...probability of a Type I error") as the answer. Both
+    /// models answered D on high_school_statistics-0184 and were graded A.
+    #[test]
+    fn parse_answer_ignores_article_a_after_stray_answer_marker() {
+        // splash-qwen4-35b's real reply (letter-led D + stray marker + article).
+        assert_eq!(
+            parse_answer(
+                "**D. There is insufficient information to answer this question.**\n\nThe significance level α = 0.10 gives the probability of a **Type I** error (rejecting a true null hypothesis). The probability of a **Type II** error, denoted β, depends on the sample size — none of which are given."
+            ),
+            Some(3)
+        );
+        // Nemochonk-Nano's real reply: the "Answer: D" BEFORE the stray marker
+        // must still be found (scan every marker, not just the last).
+        assert_eq!(
+            parse_answer(
+                "**Answer: D. There is insufficient information to answer this question.**\n\nThe significance level determines the probability of a **Type I error**, not a Type II error. It cannot be assumed to be 0.90."
+            ),
+            Some(3)
+        );
+        // A genuine lowercase answer after "answer" is still read (only the
+        // standalone article "a" is skipped, not lowercase b/c/d).
+        assert_eq!(parse_answer("The answer is b because it follows."), Some(1));
     }
 
     /// A lone letter wrapped in markdown emphasis (bold/italic) resolves.
