@@ -33,8 +33,8 @@ use benchmark_web::models::status::RunStatus;
 use benchmark_web::services::benchmark_executor::{BenchmarkExecutor, ExecutorConfig};
 use benchmark_web::services::session_manager::SessionManager;
 use benchmark_web::services::{QueueConfig, QueueProcessor, ResultService};
-use std::io::Write;
-use std::net::{Shutdown, TcpListener};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -196,12 +196,50 @@ async fn spawn_mock_with_cancellation(
     (format!("http://{addr}/v1"), state)
 }
 
+/// Consume one HTTP request before the mock responds. Otherwise reqwest can
+/// fail while it is still sending the request, before the delayed-body
+/// cancellation scenario is reached.
+fn read_request(stream: &mut TcpStream) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+
+    let head_text = String::from_utf8_lossy(&head);
+    let mut content_length = 0;
+    for line in head_text.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = [0u8; 1024];
+    let mut remaining = content_length;
+    while remaining > 0 {
+        let len = remaining.min(body.len());
+        match stream.read(&mut body[..len]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => remaining -= n,
+        }
+    }
+}
+
 /// Spawn a raw delayed-body endpoint: it answers the first connection with a
 /// 200 whose head goes out immediately but whose valid chat-completion body
-/// is withheld for `body_delay`. The request is never parsed — a small prompt
-/// fits the socket buffer without the server reading it — this mock exists
-/// only to stall a body read, which the axum handler above cannot do (it
-/// answers head and body as one response).
+/// is withheld for `body_delay`. The request is consumed before the response
+/// head is written. This mock exists only to stall a body read, which the
+/// axum handler above cannot do (it answers head and body as one response).
 fn spawn_delayed_body_mock(body_delay: Duration, content: &str) -> String {
     let body = serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": content}}]
@@ -213,6 +251,7 @@ fn spawn_delayed_body_mock(body_delay: Duration, content: &str) -> String {
         let Some(mut stream) = listener.incoming().flatten().next() else {
             return;
         };
+        read_request(&mut stream);
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
@@ -650,7 +689,6 @@ async fn cancellation_while_body_is_in_flight_saves_nothing() {
         .expect("MMLU execution completes");
     let elapsed = started.elapsed();
     let final_session = sm.get_session(&session_id).expect("session present");
-
     assert_eq!(final_session.status, RunStatus::CANCELLED);
     assert_eq!(
         final_session.completed_exercises, 0,
