@@ -392,10 +392,10 @@ pub async fn compare_page(
 
 /// Drop results that belong to another category than the selected one.
 ///
-/// Categories never mix: the Exercism view excludes AoC 2015 days and
-/// SWE-bench Lite instances (they have their own views), and the AoC/Sweb views
-/// keep only their own category. SWE-bench instances marked not graded (the
-/// known-broken pyvista oracle) are excluded everywhere.
+/// Categories never mix: the Exercism view excludes AoC 2015 days, SWE-bench
+/// Lite instances and MMLU questions (they have their own views), and the
+/// AoC/Sweb views keep only their own category. SWE-bench instances marked not
+/// graded (the known-broken pyvista oracle) are excluded everywhere.
 fn comparable_results(
     results: Vec<IndividualResult>,
     category: Option<&str>,
@@ -403,7 +403,7 @@ fn comparable_results(
     results
         .into_iter()
         .filter(|r| match category {
-            None => !r.is_aoc2015() && !r.is_sweb(),
+            None => !r.is_aoc2015() && !r.is_sweb() && !r.is_mmlu(),
             Some("aoc2015") => r.is_aoc2015(),
             Some("sweb") => r.is_sweb() && !benchmark_core::sweb_runner::is_not_graded(&r.exercise),
             Some(_) => false,
@@ -575,6 +575,68 @@ mod tests {
             model_keys(&kept),
             vec!["pi - sonnet".to_string()],
             "a Sweb-only model is not selectable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MMLU questions must not show up as comparison rows: the MMLU ranking is
+    /// a correctness-only view of its own, and a model that ran nothing but
+    /// MMLU must not be offered in the model pickers.
+    #[test]
+    fn mmlu_results_are_excluded_from_comparison() {
+        let dir = std::env::temp_dir().join(format!(
+            "compare-ignore-mmlu-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        // Exercism result written before categories existed (no "category" key).
+        write_result(
+            &dir.join("pi-sonnet"),
+            "result_pi_rust_leap.json",
+            &result_json("leap", "rust", "sonnet", None),
+        );
+        // An MMLU question for the same model, nested under the category dir.
+        write_result(
+            &dir.join("direct-sonnet").join("mmlu"),
+            "result_direct_astronomy_college_biology-0001.json",
+            &result_json(
+                "college_biology-0001",
+                "college_biology",
+                "sonnet",
+                Some("mmlu"),
+            ),
+        );
+        // A model whose only results are MMLU questions.
+        write_result(
+            &dir.join("direct-mmlu-only").join("mmlu"),
+            "result_direct_astronomy_astronomy-0000.json",
+            &result_json("astronomy-0000", "astronomy", "mmlu-only", Some("mmlu")),
+        );
+
+        let service = ResultService::empty(dir.clone());
+        service.load_all_results();
+        let all = service.list_individual_results(None, None, None, None, false, None);
+        assert_eq!(all.len(), 3, "fixture: all families load");
+
+        let kept = comparable_results(all, None);
+        let kept_rows: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|r| (r.model.as_str(), r.exercise.as_str()))
+            .collect();
+        assert_eq!(
+            kept_rows,
+            vec![("sonnet", "leap")],
+            "only the Exercism result reaches the comparison table"
+        );
+
+        assert_eq!(
+            model_keys(&kept),
+            vec!["pi - sonnet".to_string()],
+            "an MMLU-only model is not selectable"
         );
 
         std::fs::remove_dir_all(&dir).ok();

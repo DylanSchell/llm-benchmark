@@ -374,3 +374,168 @@ fn test_results_template_renders_with_category_context() {
         rendered.err()
     );
 }
+
+#[test]
+fn test_mmlu_template_compiles() {
+    let engine = engine();
+    let result = engine.tera.get_template("mmlu.tera");
+    assert!(
+        result.is_ok(),
+        "MMLU template failed to load: {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn test_mmlu_renders_with_minimal_context() {
+    use serde_json::json;
+    let engine = engine();
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"MMLU Accuracy Ranking");
+    ctx.insert("models", &json!([]));
+    ctx.insert("min_questions", &100usize);
+    ctx.insert("ranked_count", &0usize);
+    ctx.insert("insufficient_count", &0usize);
+    let rendered = engine.tera.render("mmlu.tera", &ctx);
+    assert!(
+        rendered.is_ok(),
+        "MMLU template failed to render: {:?}",
+        rendered.err()
+    );
+    assert!(
+        rendered.unwrap().contains("No MMLU results yet"),
+        "the empty state must be visible"
+    );
+}
+
+#[test]
+fn test_mmlu_renders_ranked_and_insufficient_models() {
+    use serde_json::json;
+    let engine = engine();
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"MMLU Accuracy Ranking");
+    ctx.insert(
+        "models",
+        &json!([
+            {
+                "model": "good", "questions": 120, "correct": 96, "accuracy": 0.8,
+                "ci_lower": 0.7249, "ci_upper": 0.8521, "eligible": true, "rank": 1,
+                "subjects": [
+                    {"subject": "astronomy", "questions": 60, "correct": 50, "accuracy": 0.8333},
+                    {"subject": "college_biology", "questions": 60, "correct": 46, "accuracy": 0.7667}
+                ]
+            },
+            {
+                // Below the floor: numbers shown, no rank, insufficient badge.
+                "model": "tiny", "questions": 50, "correct": 50, "accuracy": 1.0,
+                "ci_lower": 0.9286, "ci_upper": 1.0, "eligible": false, "rank": null,
+                "subjects": [
+                    {"subject": "astronomy", "questions": 50, "correct": 50, "accuracy": 1.0}
+                ]
+            }
+        ]),
+    );
+    ctx.insert("min_questions", &100usize);
+    ctx.insert("ranked_count", &1usize);
+    ctx.insert("insufficient_count", &1usize);
+    let rendered = engine.tera.render("mmlu.tera", &ctx);
+    assert!(
+        rendered.is_ok(),
+        "MMLU template failed to render: {:?}",
+        rendered.err()
+    );
+    let html = rendered.unwrap();
+    assert_eq!(
+        html.matches(r#"class="insufficient-badge""#).count(),
+        1,
+        "only the below-floor model is badged"
+    );
+    assert!(html.contains("insufficient data"));
+    assert!(html.contains("80%"), "accuracy must be shown");
+    assert!(html.contains("72.5%"), "CI lower bound must be shown");
+    // Both subject rows of the ranked model render in its breakdown.
+    assert!(html.contains("college_biology") && html.contains("astronomy"));
+    // The nav integration must be present in the layout the page extends.
+    assert!(html.contains(r#"href="/mmlu""#));
+}
+
+#[test]
+fn test_run_mmlu_template_compiles() {
+    let engine = engine();
+    let result = engine.tera.get_template("run-mmlu.tera");
+    assert!(
+        result.is_ok(),
+        "run-mmlu template failed to load: {:?}",
+        result.err()
+    );
+}
+
+/// The MMLU run form must offer exactly the direct-run choices — model, N,
+/// shots 0/5, optional seed, retry — and no agent or thinking selector.
+#[test]
+fn test_run_mmlu_renders_the_direct_run_form() {
+    let engine = engine();
+
+    let mut ctx = tera::Context::new();
+    ctx.insert("title", &"Run MMLU Benchmark");
+    ctx.insert("models", &vec!["model1".to_string(), "model2".to_string()]);
+    ctx.insert("question_pool_size", &12_345usize);
+
+    let result = engine.tera.render("run-mmlu.tera", &ctx);
+    assert!(
+        result.is_ok(),
+        "run-mmlu template failed to render: {:?}",
+        result.err()
+    );
+
+    let html = result.unwrap();
+    assert!(html.contains("Start MMLU Benchmark"), "the submit button");
+    assert!(html.contains(r#"name="model""#), "the model selector");
+    assert!(
+        html.contains("model1") && html.contains("model2"),
+        "the model list"
+    );
+    assert!(html.contains(r#"name="n""#), "the N field");
+    // The N field's max and description come from the supplied
+    // question_pool_size, not a count hardcoded in the template.
+    assert!(
+        html.contains(r#"max="12345""#),
+        "the N field max is the supplied question pool size"
+    );
+    assert!(
+        html.contains("frozen 12345-question test pool"),
+        "the pool description uses the supplied question pool size"
+    );
+    assert!(
+        !html.contains("14042"),
+        "no hardcoded pool count in the template"
+    );
+    assert!(
+        html.contains(r#"<option value="5""#) && html.contains(r#"<option value="0""#),
+        "the shots choices are 5 and 0"
+    );
+    assert!(html.contains(r#"name="seed""#), "the optional seed field");
+    assert!(
+        html.contains(r#"name="parallelism""#),
+        "the optional per-run parallelism field"
+    );
+    assert!(html.contains(r#"name="retry""#), "the retry checkbox");
+    assert!(
+        html.contains("/api/mmlu/queue/schedule"),
+        "the form posts to the scheduling endpoint"
+    );
+    // The direct-run form has no agent and no thinking selector.
+    assert!(
+        !html.contains(r#"name="agent""#),
+        "no agent selector on the MMLU form"
+    );
+    assert!(
+        !html.contains(r#"name="thinking_level""#),
+        "no thinking selector on the MMLU form"
+    );
+    // The nav integration must be present in the layout the page extends.
+    assert!(
+        html.contains(r#"href="/run/mmlu""#),
+        "nav links to the MMLU run form"
+    );
+}

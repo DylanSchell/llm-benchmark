@@ -298,6 +298,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchmark-mmlu"
+version = "1.7.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "benchmark-reporter"
 version = "1.7.1"
 dependencies = [
@@ -363,6 +372,7 @@ dependencies = [
  "axum",
  "benchmark-aoc2015",
  "benchmark-core",
+ "benchmark-mmlu",
  "benchmark-sweb",
  "benchmark-types",
  "chrono",

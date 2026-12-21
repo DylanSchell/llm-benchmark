@@ -14,8 +14,10 @@ use benchmark_core::agent::{
 };
 use benchmark_core::docker::DockerClient;
 use benchmark_core::exercise_runner::ExerciseRunner;
+use benchmark_core::mmlu_client::{MmluClient, MmluClientError};
 use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
+use benchmark_mmlu::MmluQuestion;
 use benchmark_types::agent::Agent;
 use benchmark_types::agent::AgentResult;
 use benchmark_types::agent::{PhasedOutcome, VerificationHandle};
@@ -457,6 +459,16 @@ impl BenchmarkExecutor {
                 agent_name, languages, model, thinking_level, exercise_name
             );
 
+            // MMLU runs are answered by a direct chat-completions call — no
+            // agent, no sandbox, no detached grading. Dispatch before agent
+            // construction so a `direct` MMLU session can never fall into the
+            // ClaudeAgent fallback below.
+            if session.category == benchmark_types::Category::Mmlu {
+                self.execute_mmlu(session, cancellation_token.as_ref())
+                    .await?;
+                return Ok::<(), anyhow::Error>(());
+            }
+
             // Create output consumer for live streaming to web UI
             let output_consumer = session.make_output_consumer();
 
@@ -555,6 +567,161 @@ impl BenchmarkExecutor {
         }
 
         result
+    }
+
+    /// Run one MMLU question: direct chat-completions call, inline grading.
+    ///
+    /// No agent, no sandbox, and no detached grading task — MMLU never enters
+    /// GRADING. The request goes straight to the inference endpoint; the reply
+    /// is graded inline with `benchmark_mmlu::parse_answer` (an unparseable
+    /// reply is graded wrong). Session outcome rules:
+    ///
+    /// - graded correct or wrong → a result is saved and the session ends
+    ///   COMPLETED (a wrong answer is the measurement, not a failure);
+    /// - the result cannot be persisted → the session ends FAILED with the
+    ///   concrete error and completed is not incremented — a lost result must
+    ///   never look like a completed run;
+    /// - transport/protocol failure → the session ends FAILED with the
+    ///   concrete error and no result is saved (nothing was graded);
+    /// - cancellation — before the request, mid-request, or between a
+    ///   successful answer and the save — → the session ends CANCELLED and no
+    ///   result is saved.
+    ///
+    /// Prompts and raw model replies are never emitted: only a concise verdict
+    /// reaches the session output.
+    async fn execute_mmlu(
+        &self,
+        session: &mut BenchmarkSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        // Check for cancellation — the token fires even though this local
+        // session copy never sees the manager's status change.
+        if session.status == RunStatus::CANCELLED || cancellation.is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        let agent_name = session.agent_name.clone();
+        let model = session.model.clone();
+        let question_id = session.exercise_name.clone().unwrap_or_default();
+
+        // MMLU has nothing to call without an endpoint.
+        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+            session.status = RunStatus::FAILED;
+            let msg = "no inference endpoint configured — MMLU runs need \
+                         `inference_endpoint` in config.yaml"
+                .to_string();
+            session.set_error_message(&msg);
+            session.emit_output(&format!("MMLU run failed: {msg}\n"));
+            error!("MMLU run {question_id}: {msg}");
+            return Ok(());
+        };
+
+        // The question pool is the frozen embedded dataset; an unknown id is
+        // a protocol failure of the queue, not of the model.
+        let question = match benchmark_mmlu::test_questions()
+            .iter()
+            .find(|q| q.id == question_id)
+        {
+            Some(q) => q.clone(),
+            None => {
+                session.status = RunStatus::FAILED;
+                let msg = format!("MMLU question not found in the dataset: {question_id}");
+                session.set_error_message(&msg);
+                session.emit_output(&format!("MMLU run failed: {msg}\n"));
+                error!("{msg}");
+                return Ok(());
+            }
+        };
+
+        let shots = session.mmlu_shots.unwrap_or(0);
+        let exemplars = benchmark_mmlu::exemplars_for(&question.subject, shots as usize);
+        let prompt = benchmark_mmlu::build_prompt(&question, &exemplars);
+
+        session.emit_output(&format!(
+            "Running MMLU question {} ({} shot)\n",
+            question.id, shots
+        ));
+
+        let start = std::time::Instant::now();
+        let start_time = chrono::Utc::now();
+        let reply = client.chat(&model, &prompt, cancellation).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let end_time = chrono::Utc::now();
+
+        match reply {
+            Err(MmluClientError::Cancelled) => {
+                // The token fired mid-request: the tail of `execute` moves the
+                // session to CANCELLED (the token is cancelled by definition).
+                session.emit_output("Benchmark cancelled\n");
+                Ok(())
+            }
+            Err(e) => {
+                // Transport/protocol failure: not graded, nothing saved, the
+                // session ends FAILED with the concrete error.
+                session.status = RunStatus::FAILED;
+                let msg = format!("MMLU request failed for {}: {e}", question.id);
+                session.set_error_message(&msg);
+                session.emit_output(&format!("MMLU run failed: {msg}\n"));
+                error!("{msg}");
+                Ok(())
+            }
+            Ok(reply) => {
+                // Cancellation can fire between the endpoint's successful
+                // answer and grading: a cancelled session must not save a
+                // result. The outer finalize in `execute` moves the session
+                // to CANCELLED (the token is cancelled by definition).
+                if cancellation.is_some_and(|t| t.is_cancelled()) {
+                    session.emit_output("Benchmark cancelled\n");
+                    return Ok(());
+                }
+
+                // Inline grading: success means correct; an unparseable reply
+                // is graded wrong. The raw reply never leaves this function.
+                let parsed = benchmark_mmlu::parse_answer(&reply);
+                let correct = parsed == Some(question.answer);
+                let verdict = mmlu_verdict(&question, parsed);
+
+                let result = AgentResult::builder()
+                    .category(benchmark_types::Category::Mmlu)
+                    .exercise_name(question.id.clone())
+                    .language(question.subject.clone())
+                    .success(correct)
+                    .exit_code(i32::from(!correct))
+                    .output(verdict.clone())
+                    .duration_ms(duration_ms)
+                    .start_time(start_time.to_rfc3339())
+                    .end_time(end_time.to_rfc3339())
+                    .model(model.clone())
+                    .mmlu_seed(session.mmlu_seed)
+                    .mmlu_shots(Some(shots))
+                    .mmlu_graded(Some(true))
+                    .build();
+
+                session.emit_output(&format!("{verdict}\n"));
+                if let Err(e) =
+                    self.save_single_result(&result, &agent_name, &question.subject, &model)
+                {
+                    // A graded reply that cannot be persisted is a failure,
+                    // not a completed run: the result would be lost while
+                    // the session claimed success. End FAILED with the
+                    // concrete (content-free) error; completed stays put.
+                    session.status = RunStatus::FAILED;
+                    let msg = format!("MMLU result could not be saved for {}: {e:#}", question.id);
+                    session.set_error_message(&msg);
+                    session.emit_output(&format!("MMLU run failed: {msg}\n"));
+                    error!("{msg}");
+                    return Ok(());
+                }
+
+                session.increment_completed();
+                // A graded-wrong answer is a measurement, not a failure: the
+                // session completes either way.
+                session.status = RunStatus::COMPLETED;
+                Ok(())
+            }
+        }
     }
 
     /// Execute a single exercise across all selected languages.
@@ -1325,6 +1492,28 @@ impl BenchmarkExecutor {
     }
 }
 
+/// The concise grading verdict for one MMLU reply — the only MMLU content
+/// that may reach the session output, a result file, or a log. Never contains
+/// the raw model reply or the prompt.
+fn mmlu_verdict(question: &MmluQuestion, parsed: Option<u8>) -> String {
+    let expected = question.answer_letter();
+    match parsed {
+        Some(letter) if letter == question.answer => {
+            format!("{}: correct ({})", question.id, expected)
+        }
+        Some(letter) => format!(
+            "{}: wrong (answered {}, expected {})",
+            question.id,
+            (b'A' + letter) as char,
+            expected
+        ),
+        None => format!(
+            "{}: unparseable reply, graded wrong (expected {})",
+            question.id, expected
+        ),
+    }
+}
+
 /// Save each result through `save_fn`, returning how many failed to persist.
 /// A persist failure is never silent: each one is logged at error level,
 /// emitted to the session output, and reflected in the session's error
@@ -1775,5 +1964,136 @@ mod tests {
             item_status(&queue, &item_id),
             Some(crate::models::queue_item::QueueItemStatus::CANCELLED)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // MMLU direct execution
+    // ------------------------------------------------------------------
+
+    use benchmark_mmlu::MmluQuestion;
+
+    fn mmlu_question(id: &str, subject: &str, answer: u8) -> MmluQuestion {
+        MmluQuestion {
+            id: id.to_string(),
+            subject: subject.to_string(),
+            question: format!("Question {id}?"),
+            choices: ["a".into(), "b".into(), "c".into(), "d".into()],
+            answer,
+        }
+    }
+
+    /// The verdict is the only MMLU content that may leave the executor: it
+    /// names the question, the outcome, and the letters — never the reply.
+    #[test]
+    fn mmlu_verdict_covers_correct_wrong_and_unparseable() {
+        let question = mmlu_question("college_biology-0042", "college_biology", 1);
+
+        assert_eq!(
+            mmlu_verdict(&question, Some(1)),
+            "college_biology-0042: correct (B)"
+        );
+        assert_eq!(
+            mmlu_verdict(&question, Some(3)),
+            "college_biology-0042: wrong (answered D, expected B)"
+        );
+        assert_eq!(
+            mmlu_verdict(&question, None),
+            "college_biology-0042: unparseable reply, graded wrong (expected B)"
+        );
+    }
+
+    /// A hermetic executor: explicit (dead) inference endpoint so startup
+    /// probes nothing, httpbin disabled so no DNS, results in a temp dir.
+    async fn hermetic_mmlu_executor(results_dir: &std::path::Path) -> BenchmarkExecutor {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "inference_endpoint: \"http://127.0.0.1:9/v1\"\ndocker:\n  httpbin:\n    enabled: false\n",
+        )
+        .unwrap();
+        BenchmarkExecutor::new(ExecutorConfig {
+            config_path: config_path.to_str().unwrap().to_string(),
+            results_dir_override: Some(results_dir.to_path_buf()),
+            web_port: 0,
+        })
+        .await
+        .expect("hermetic executor construction")
+    }
+
+    /// An MMLU session whose question id is not in the frozen dataset: the
+    /// run fails with the concrete error and saves nothing.
+    #[tokio::test]
+    async fn mmlu_unknown_question_fails_without_saving_a_result() {
+        let results = tempfile::tempdir().expect("tempdir");
+        let executor = hermetic_mmlu_executor(results.path()).await;
+        let sm = SessionManager::new();
+        let session = sm
+            .create_session(
+                "direct".to_string(),
+                vec!["college_biology".to_string()],
+                "m".to_string(),
+                None,
+                Some("not_a_question-9999".to_string()),
+                false,
+                300_000,
+            )
+            .with_category_value(benchmark_types::Category::Mmlu)
+            .with_mmlu_seed(Some(1))
+            .with_mmlu_shots(Some(0));
+
+        let mut s = session;
+        executor.execute(&mut s, Some(&sm), None).await.unwrap();
+
+        let stored = sm.get_session(&s.id).expect("session present");
+        assert_eq!(stored.status, RunStatus::FAILED);
+        assert!(
+            stored
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("not found")),
+            "got: {:?}",
+            stored.error_message
+        );
+        assert_eq!(count_json_files(results.path()), 0, "nothing is saved");
+    }
+
+    /// A real question against a dead endpoint: a transport failure is not
+    /// graded — the session ends FAILED with the concrete error and no result
+    /// file is written.
+    #[tokio::test]
+    async fn mmlu_transport_failure_is_not_graded_and_saves_nothing() {
+        let results = tempfile::tempdir().expect("tempdir");
+        let executor = hermetic_mmlu_executor(results.path()).await;
+        let sm = SessionManager::new();
+        let question_id = benchmark_mmlu::test_questions()[0].id.clone();
+        let session = sm
+            .create_session(
+                "direct".to_string(),
+                vec!["college_biology".to_string()],
+                "m".to_string(),
+                None,
+                Some(question_id),
+                false,
+                300_000,
+            )
+            .with_category_value(benchmark_types::Category::Mmlu)
+            .with_mmlu_seed(Some(7))
+            .with_mmlu_shots(Some(5));
+
+        let mut s = session;
+        executor.execute(&mut s, Some(&sm), None).await.unwrap();
+
+        let stored = sm.get_session(&s.id).expect("session present");
+        assert_eq!(stored.status, RunStatus::FAILED);
+        assert!(
+            stored
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("MMLU request failed")),
+            "got: {:?}",
+            stored.error_message
+        );
+        assert_eq!(count_json_files(results.path()), 0, "nothing is saved");
     }
 }

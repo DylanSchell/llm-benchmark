@@ -76,17 +76,21 @@ impl ResultService {
         let skipped_files: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
 
         // Process files in parallel using rayon
-        // Cache key format: {directory}/{language}/{exercise}
-        // where directory = {agent}-{model} (internal implementation detail)
+        // Cache key: legacy `{directory}/{language}/{exercise}` for non-MMLU
+        // categories; category-qualified `{directory}/{language}/{exercise}/mmlu`
+        // for MMLU (see `cache_key_for`). `directory` = {agent}-{model} (internal
+        // implementation detail); URLs use separate agent/model.
         let results: Vec<(String, CachedResult)> = result_paths
             .par_iter()
             .filter_map(|file_path| {
                 match Self::load_cached_result(file_path) {
                     Ok(Some(cached_result)) => {
                         // Internal cache key uses directory name; URLs use separate agent/model
-                        let cache_key = format!(
-                            "{}/{}/{}",
-                            cached_result.directory, cached_result.language, cached_result.exercise
+                        let cache_key = super::cache_key_for(
+                            &cached_result.directory,
+                            &cached_result.language,
+                            &cached_result.exercise,
+                            &cached_result.category,
                         );
                         Some((cache_key, cached_result))
                     }
@@ -171,7 +175,19 @@ impl ResultService {
         let mut models: Vec<String> = Vec::new();
 
         for (cache_key, cached_result) in results {
-            cached.insert(cache_key, cached_result.clone());
+            // Duplicate MMLU records that collapse onto one cache key resolve
+            // newest-result-wins (full-precision end timestamp, then persisted
+            // attempts, then source path) - never by rayon/traversal order.
+            // Non-MMLU keys keep the legacy last-write-wins behaviour.
+            let is_mmlu = benchmark_types::Category::parse(&cached_result.category)
+                == benchmark_types::Category::Mmlu;
+            let replace = match cached.get(&cache_key) {
+                Some(existing) if is_mmlu => super::mmlu_is_newer(&cached_result, existing),
+                _ => true,
+            };
+            if replace {
+                cached.insert(cache_key, cached_result.clone());
+            }
             models.push(cached_result.model);
         }
 
@@ -504,6 +520,8 @@ impl ResultService {
             end_time,
             error_message,
             grading_duration_ms,
+            mmlu_graded: agent_result.mmlu_graded,
+            attempts: agent_result.attempts,
         }))
     }
 
@@ -550,7 +568,7 @@ impl ResultService {
                 // Category subdirs are single, non-dashed names like `aoc2015`;
                 // run dirs are `{agent}-{model}` (contain a hyphen). Prefer the
                 // first non-category ancestor.
-                if !matches!(name, "aoc2015" | "polyglot" | "sweb") {
+                if !matches!(name, "aoc2015" | "polyglot" | "sweb" | "mmlu") {
                     return name.to_string();
                 }
             }
@@ -596,22 +614,38 @@ impl ResultService {
     }
 
     /// Update the in-memory cache with a single new or updated result file.
-    /// Reads only that one file from disk and inserts it into the cache,
-    /// replacing any existing entry for the same (directory, language, exercise) key.
-    /// This is much more efficient than a full cache reload when exactly one result
-    /// has been written to disk (e.g., after a benchmark exercise completes).
+    /// Reads only that one file from disk and inserts it into the cache under the
+    /// category-aware cache key (legacy `{directory}/{language}/{exercise}` for
+    /// non-MMLU, `{directory}/{language}/{exercise}/mmlu` for MMLU). A duplicate
+    /// MMLU record that collapses onto an existing key resolves newest-result-wins
+    /// (matching the bulk load), never by write order; non-MMLU keys keep the
+    /// legacy replace-existing behaviour. This is much more efficient than a full
+    /// cache reload when exactly one result has been written to disk (e.g., after a
+    /// benchmark exercise completes).
     pub fn update_single_result(&self, file_path: &Path) {
         info!("Updating single result from file: {}", file_path.display());
 
         match Self::load_cached_result(file_path) {
             Ok(Some(cached_result)) => {
-                let cache_key = format!(
-                    "{}/{}/{}",
-                    cached_result.directory, cached_result.language, cached_result.exercise
+                let cache_key = super::cache_key_for(
+                    &cached_result.directory,
+                    &cached_result.language,
+                    &cached_result.exercise,
+                    &cached_result.category,
                 );
+                let is_mmlu = benchmark_types::Category::parse(&cached_result.category)
+                    == benchmark_types::Category::Mmlu;
                 let mut cached = recover_poisoned(self.cached_results.write());
+                // MMLU duplicates under one key resolve newest-result-wins; non-MMLU
+                // keys keep the legacy overwrite.
+                let replace = match cached.get(&cache_key) {
+                    Some(existing) if is_mmlu => super::mmlu_is_newer(&cached_result, existing),
+                    _ => true,
+                };
                 let was_present = cached.contains_key(&cache_key);
-                cached.insert(cache_key.clone(), cached_result.clone());
+                if replace {
+                    cached.insert(cache_key.clone(), cached_result.clone());
+                }
                 drop(cached);
 
                 // Also ensure the model is in the models list
@@ -623,8 +657,13 @@ impl ResultService {
                 }
                 drop(models);
 
-                if was_present {
+                if was_present && replace {
                     info!("Updated existing cached result: {}", cache_key);
+                } else if was_present {
+                    info!(
+                        "Kept newer existing cached result (incoming is older): {}",
+                        cache_key
+                    );
                 } else {
                     info!("Inserted new cached result: {}", cache_key);
                 }
@@ -669,6 +708,8 @@ impl ResultService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use benchmark_types::agent::AgentResult;
+    use benchmark_types::Category;
 
     /// Write a result file into a `{agent}-{model}` run dir and run the full
     /// startup path (output migration + cache load) over it.
@@ -833,5 +874,330 @@ mod tests {
             !cached.results.iter().any(|m| m.contains_key("output")),
             "the cache must never hold the output attachment"
         );
+    }
+
+    // =====================================================================
+    // MMLU result-cache identity and newest-result-wins merge
+    // =====================================================================
+
+    /// Serialize one result the way the persister writes it: duration in seconds,
+    /// RFC3339 end time kept verbatim, explicit attempts counter.
+    fn result_json(
+        category: Category,
+        language: &str,
+        exercise: &str,
+        success: bool,
+        end_time: &str,
+        attempts: u64,
+        duration_ms: u64,
+    ) -> String {
+        serde_json::to_string(
+            &AgentResult::builder()
+                .category(category)
+                .exercise_name(exercise.to_string())
+                .language(language.to_string())
+                .success(success)
+                .duration_ms(duration_ms)
+                .model("m".to_string())
+                .end_time(end_time.to_string())
+                .attempts(attempts)
+                .build(),
+        )
+        .expect("serialize result")
+    }
+
+    /// Write one result file at `{dir}/{run_dir}/{category_subdir?}/{filename}`.
+    fn write_result_at(
+        dir: &Path,
+        run_dir: &str,
+        category_subdir: Option<&str>,
+        filename: &str,
+        json: &str,
+    ) {
+        let mut target = dir.join(run_dir);
+        if let Some(cat) = category_subdir {
+            target = target.join(cat);
+        }
+        fs::create_dir_all(&target).expect("create run dir");
+        fs::write(target.join(filename), json).expect("write result");
+    }
+
+    /// Cache identity: MMLU gets the deterministic category-qualified key, while
+    /// every non-MMLU category keeps the exact legacy `{directory}/{language}/
+    /// {exercise}` key (unknown/empty categories included, since they parse to
+    /// polyglot).
+    #[test]
+    fn cache_key_is_legacy_for_non_mmlu_and_category_qualified_for_mmlu() {
+        assert_eq!(
+            super::super::cache_key_for(
+                "direct-m",
+                "college_biology",
+                "college_biology-0001",
+                "mmlu"
+            ),
+            "direct-m/college_biology/college_biology-0001/mmlu"
+        );
+        // Case-insensitive MMLU still collapses onto the one canonical key.
+        assert_eq!(
+            super::super::cache_key_for("direct-m", "astro", "astro-1", "MMLU"),
+            "direct-m/astro/astro-1/mmlu"
+        );
+        for cat in ["polyglot", "aoc2015", "sweb", "", "garbage"] {
+            assert_eq!(
+                super::super::cache_key_for("pi-m", "rust", "two-fer", cat),
+                "pi-m/rust/two-fer",
+                "category {cat:?} must keep the legacy key"
+            );
+        }
+    }
+
+    /// An MMLU record and a non-MMLU record sharing directory/language/exercise
+    /// must not collide: they land on distinct keys and both survive the load.
+    /// Before category-aware identity both collapsed onto the legacy key and one
+    /// was silently dropped before `mmlu_ranking` ever saw it.
+    #[test]
+    fn mmlu_and_non_mmlu_sharing_directory_language_exercise_do_not_collide() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lang = "college_biology";
+        let ex = "college_biology-0001";
+        let t = "2026-01-01T00:00:00+00:00";
+
+        // MMLU record under the category subdirectory ...
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001.json",
+            &result_json(Category::Mmlu, lang, ex, true, t, 1, 1_000),
+        );
+        // ... and a polyglot record directly under the SAME run dir with the SAME
+        // language/exercise.
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            None,
+            "result_direct_college_biology_college_biology-0001.json",
+            &result_json(Category::Polyglot, lang, ex, true, t, 1, 1_000),
+        );
+
+        let service = ResultService::empty(dir.path().to_path_buf());
+        service.load_all_results();
+
+        let cached = recover_poisoned(service.cached_results.read());
+        assert_eq!(
+            cached.len(),
+            2,
+            "MMLU and polyglot must not collapse into one cache key"
+        );
+        assert!(cached.contains_key("direct-m/college_biology/college_biology-0001/mmlu"));
+        assert!(cached.contains_key("direct-m/college_biology/college_biology-0001"));
+        assert_eq!(
+            cached["direct-m/college_biology/college_biology-0001/mmlu"].category,
+            "mmlu"
+        );
+        assert_eq!(
+            cached["direct-m/college_biology/college_biology-0001"].category,
+            "polyglot"
+        );
+        drop(cached);
+
+        // The MMLU ranking sees only the MMLU record.
+        let ranking = service.mmlu_ranking();
+        assert_eq!(ranking.models.len(), 1);
+        assert_eq!(ranking.models[0].questions, 1);
+    }
+
+    /// Duplicate MMLU records that collapse onto one cache key resolve
+    /// newest-result-wins, independent of the order rayon happens to read them in.
+    /// The newest run is wrong AND slower; correctness and duration must never
+    /// rescue the older run. End timestamps carry nanosecond precision within one
+    /// second.
+    #[test]
+    fn duplicate_mmlu_records_merge_newest_wrong_and_slower_regardless_of_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lang = "college_biology";
+        let ex = "college_biology-0001";
+
+        // Three reruns of the same question in the same run dir. Distinct filenames
+        // let them coexist on disk, but identical directory/language/exercise put
+        // them all on one cache key. The two older runs are correct; the newest is
+        // wrong and slower.
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001.json",
+            &result_json(
+                Category::Mmlu,
+                lang,
+                ex,
+                true,
+                "2026-01-01T00:00:00.100000000+00:00",
+                1,
+                1_000,
+            ),
+        );
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001_b.json",
+            &result_json(
+                Category::Mmlu,
+                lang,
+                ex,
+                true,
+                "2026-01-01T00:00:00.200000000+00:00",
+                1,
+                1_000,
+            ),
+        );
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001_c.json",
+            &result_json(
+                Category::Mmlu,
+                lang,
+                ex,
+                false,
+                "2026-01-01T00:00:00.900000000+00:00",
+                1,
+                60_000,
+            ),
+        );
+
+        // Every independent load must reach the same verdict: the newest (wrong,
+        // slower) run. A traversal-order merge would let rayon's order flip this.
+        for attempt in 0..5 {
+            let service = ResultService::empty(dir.path().to_path_buf());
+            service.load_all_results();
+            let cached = recover_poisoned(service.cached_results.read());
+            assert_eq!(
+                cached.len(),
+                1,
+                "duplicates collapse onto one cache key (load {attempt})"
+            );
+            let winner = cached.values().next().expect("the merged entry");
+            assert_eq!(
+                winner.timestamp.as_deref(),
+                Some("2026-01-01T00:00:00.900000000+00:00"),
+                "the newest run must win, not an older correct one (load {attempt})"
+            );
+            assert_eq!(
+                winner.successful, 0,
+                "the newest (wrong, slower) run decides (load {attempt})"
+            );
+            drop(cached);
+
+            let ranking = service.mmlu_ranking();
+            assert_eq!(ranking.models.len(), 1, "load {attempt}");
+            assert_eq!(ranking.models[0].questions, 1, "load {attempt}");
+            assert_eq!(
+                ranking.models[0].correct, 0,
+                "newest wrong run decides the ranking (load {attempt})"
+            );
+        }
+    }
+
+    /// Attempts tie-break: when two duplicate MMLU records carry the exact same
+    /// end timestamp, the higher persisted `attempts` counter is the later save and
+    /// wins - even when it is the wrong answer.
+    #[test]
+    fn duplicate_mmlu_records_with_equal_timestamps_break_tie_on_attempts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lang = "college_biology";
+        let ex = "college_biology-0001";
+        const T: &str = "2026-01-01T00:00:00.500000000+00:00";
+
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001.json",
+            &result_json(Category::Mmlu, lang, ex, true, T, 1, 1_000),
+        );
+        write_result_at(
+            dir.path(),
+            "direct-m",
+            Some("mmlu"),
+            "result_direct_college_biology_college_biology-0001_b.json",
+            &result_json(Category::Mmlu, lang, ex, false, T, 2, 1_000),
+        );
+
+        let service = ResultService::empty(dir.path().to_path_buf());
+        service.load_all_results();
+        let cached = recover_poisoned(service.cached_results.read());
+        assert_eq!(cached.len(), 1);
+        let winner = cached.values().next().expect("the merged entry");
+        assert_eq!(
+            winner.attempts, 2,
+            "the higher attempts counter is the later save"
+        );
+        assert_eq!(
+            winner.successful, 0,
+            "and it wins the tie even though it is the wrong answer"
+        );
+        drop(cached);
+    }
+
+    /// Order-independence, deterministically: `update_single_result` merges one
+    /// record at a time, so feeding the older and the newer record in both orders
+    /// must always leave the newest in the cache.
+    #[test]
+    fn update_single_result_resolves_mmlu_duplicates_in_both_input_orders() {
+        let lang = "college_biology";
+        let ex = "college_biology-0001";
+        let older = result_json(
+            Category::Mmlu,
+            lang,
+            ex,
+            true,
+            "2026-01-01T00:00:00.100000000+00:00",
+            1,
+            1_000,
+        );
+        let newer = result_json(
+            Category::Mmlu,
+            lang,
+            ex,
+            false,
+            "2026-01-01T00:00:00.900000000+00:00",
+            1,
+            60_000,
+        );
+
+        for newer_first in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mmlu_dir = dir.path().join("direct-m").join("mmlu");
+            fs::create_dir_all(&mmlu_dir).unwrap();
+            let older_path =
+                mmlu_dir.join("result_direct_college_biology_college_biology-0001.json");
+            let newer_path =
+                mmlu_dir.join("result_direct_college_biology_college_biology-0001_b.json");
+            fs::write(&older_path, &older).unwrap();
+            fs::write(&newer_path, &newer).unwrap();
+
+            let service = ResultService::empty(dir.path().to_path_buf());
+            if newer_first {
+                service.update_single_result(&newer_path);
+                service.update_single_result(&older_path);
+            } else {
+                service.update_single_result(&older_path);
+                service.update_single_result(&newer_path);
+            }
+
+            let cached = recover_poisoned(service.cached_results.read());
+            assert_eq!(cached.len(), 1, "newer_first={newer_first}");
+            let winner = cached.values().next().expect("the merged entry");
+            assert_eq!(
+                winner.timestamp.as_deref(),
+                Some("2026-01-01T00:00:00.900000000+00:00"),
+                "the newest run must survive regardless of merge order (newer_first={newer_first})"
+            );
+            assert_eq!(winner.successful, 0, "newer_first={newer_first}");
+            drop(cached);
+        }
     }
 }

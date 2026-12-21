@@ -73,6 +73,27 @@ pub struct BenchmarkQueueItem {
     /// AoC seed user (drives input generation). Only used for `Aoc2015` runs.
     #[serde(default)]
     pub aoc_user: Option<String>,
+    /// MMLU sampling seed: the seed of the stratified draw that produced this
+    /// question, recorded on the item so the run is reproducible from the
+    /// queue (and the saved result) alone. Only used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_seed: Option<u64>,
+    /// Number of few-shot exemplars the MMLU prompt carries (0 or 5). Only
+    /// used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_shots: Option<u8>,
+    /// Identity of the MMLU schedule (one UUID per schedule call) these items
+    /// belong to, so a batch can be traced — and, with
+    /// [`Self::mmlu_parallelism`], run under its own concurrency lane. Only
+    /// used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_batch_id: Option<String>,
+    /// Per-run concurrency override for an MMLU batch: when set, the batch
+    /// runs under its own batch-scoped semaphore with this many permits —
+    /// which may exceed the global queue parallelism. When `None`, the item
+    /// runs under the global semaphore. Only used for `Mmlu` runs.
+    #[serde(default)]
+    pub mmlu_parallelism: Option<u8>,
     pub retry: bool,
     pub status: QueueItemStatus,
     pub session_id: Option<String>,
@@ -121,6 +142,10 @@ impl BenchmarkQueueItem {
             exercise,
             category,
             aoc_user: None,
+            mmlu_seed: None,
+            mmlu_shots: None,
+            mmlu_batch_id: None,
+            mmlu_parallelism: None,
             retry,
             status: QueueItemStatus::PENDING,
             session_id: None,
@@ -163,6 +188,41 @@ impl BenchmarkQueueItem {
     pub fn with_aoc_user(mut self, user: impl Into<String>) -> Self {
         self.aoc_user = Some(user.into());
         self
+    }
+
+    /// Set the MMLU sampling seed on this item (builder-style).
+    pub fn with_mmlu_seed(mut self, seed: Option<u64>) -> Self {
+        self.mmlu_seed = seed;
+        self
+    }
+
+    /// Set the MMLU few-shot count on this item (builder-style).
+    pub fn with_mmlu_shots(mut self, shots: Option<u8>) -> Self {
+        self.mmlu_shots = shots;
+        self
+    }
+
+    /// Set the MMLU batch identity on this item (builder-style).
+    pub fn with_mmlu_batch_id(mut self, batch_id: Option<String>) -> Self {
+        self.mmlu_batch_id = batch_id;
+        self
+    }
+
+    /// Set the MMLU per-run concurrency override on this item (builder-style).
+    pub fn with_mmlu_parallelism(mut self, parallelism: Option<u8>) -> Self {
+        self.mmlu_parallelism = parallelism;
+        self
+    }
+
+    /// Whether this item runs under the MMLU per-run concurrency lane: it
+    /// carries both a parallelism override and the batch identity that keys
+    /// its batch-scoped semaphore. An item with an override but no batch id
+    /// (hand-edited queue JSON) is not an override item — it falls back to
+    /// the global lane, where a missing batch key could never be resolved.
+    pub fn is_mmlu_override(&self) -> bool {
+        self.category == benchmark_types::Category::Mmlu
+            && self.mmlu_parallelism.is_some()
+            && self.mmlu_batch_id.is_some()
     }
 }
 
@@ -246,5 +306,93 @@ mod tests {
             item.cancel();
             assert_eq!(item.status, status);
         }
+    }
+
+    /// The MMLU params default to `None` and deserialize from files/JSON that
+    /// predate them, and the builders set them when present.
+    #[test]
+    fn mmlu_params_default_and_round_trip() {
+        // Absent keys (pre-MMLU queue JSON): both default to None.
+        let plain = BenchmarkQueueItem::new(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "college_biology-0001".to_string(),
+            false,
+        );
+        assert_eq!(plain.mmlu_seed, None);
+        assert_eq!(plain.mmlu_shots, None);
+        assert_eq!(plain.mmlu_batch_id, None);
+        assert_eq!(plain.mmlu_parallelism, None);
+
+        // Builders record the run's seed and shots.
+        let with_mmlu = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "college_biology-0001".to_string(),
+            false,
+            benchmark_types::Category::Mmlu,
+        )
+        .with_mmlu_seed(Some(42))
+        .with_mmlu_shots(Some(5));
+        assert_eq!(with_mmlu.mmlu_seed, Some(42));
+        assert_eq!(with_mmlu.mmlu_shots, Some(5));
+
+        let json = serde_json::to_string(&with_mmlu).unwrap();
+        assert!(json.contains("\"mmlu_seed\":42"));
+        assert!(json.contains("\"mmlu_shots\":5"));
+        let back: BenchmarkQueueItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mmlu_seed, Some(42));
+        assert_eq!(back.mmlu_shots, Some(5));
+
+        // Explicit nulls deserialize to None as well.
+        let json = r#"{"id":"x","agent_name":"direct","model":"m","thinking_level":null,"language":"l","exercise":"e","category":"mmlu","retry":false,"status":"PENDING","session_id":null,"scheduled_at":null,"started_at":null,"finished_at":null,"mmlu_seed":null,"mmlu_shots":null}"#;
+        let back: BenchmarkQueueItem = serde_json::from_str(json).unwrap();
+        assert_eq!(back.mmlu_seed, None);
+        assert_eq!(back.mmlu_shots, None);
+    }
+
+    /// The batch identity and concurrency override default to `None`, survive
+    /// a serde round trip, and leave pre-batch queue JSON (which lacks the
+    /// keys entirely, or carries explicit nulls) deserializable.
+    #[test]
+    fn mmlu_batch_fields_default_round_trip_and_old_json_compat() {
+        // Builders set both fields.
+        let item = BenchmarkQueueItem::with_category(
+            "direct".to_string(),
+            "m".to_string(),
+            None,
+            "college_biology".to_string(),
+            "college_biology-0001".to_string(),
+            false,
+            benchmark_types::Category::Mmlu,
+        )
+        .with_mmlu_batch_id(Some("batch-123".to_string()))
+        .with_mmlu_parallelism(Some(8));
+        assert_eq!(item.mmlu_batch_id.as_deref(), Some("batch-123"));
+        assert_eq!(item.mmlu_parallelism, Some(8));
+
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("\"mmlu_batch_id\":\"batch-123\""));
+        assert!(json.contains("\"mmlu_parallelism\":8"));
+        let back: BenchmarkQueueItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mmlu_batch_id.as_deref(), Some("batch-123"));
+        assert_eq!(back.mmlu_parallelism, Some(8));
+
+        // Queue JSON written before the batch fields existed: absent keys.
+        let legacy = r#"{"id":"x","agent_name":"direct","model":"m","thinking_level":null,"language":"l","exercise":"e","category":"mmlu","retry":false,"status":"PENDING","session_id":null,"scheduled_at":null,"started_at":null,"finished_at":null,"mmlu_seed":42,"mmlu_shots":5}"#;
+        let back: BenchmarkQueueItem = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back.mmlu_seed, Some(42));
+        assert_eq!(back.mmlu_batch_id, None);
+        assert_eq!(back.mmlu_parallelism, None);
+
+        // Explicit nulls behave like absent keys.
+        let json = r#"{"id":"x","agent_name":"direct","model":"m","thinking_level":null,"language":"l","exercise":"e","category":"mmlu","retry":false,"status":"PENDING","session_id":null,"scheduled_at":null,"started_at":null,"finished_at":null,"mmlu_seed":null,"mmlu_shots":null,"mmlu_batch_id":null,"mmlu_parallelism":null}"#;
+        let back: BenchmarkQueueItem = serde_json::from_str(json).unwrap();
+        assert_eq!(back.mmlu_batch_id, None);
+        assert_eq!(back.mmlu_parallelism, None);
     }
 }

@@ -44,6 +44,24 @@ with `success = true` only when the agent completed and the graded verdict is `R
 `success = false` and an error noting it is not graded. Categories never mix: scoring and compare
 select one category at a time, and the default Exercism view excludes AoC 2015 and SWE-bench Lite.
 
+The MMLU category (`category = "mmlu"`) stores one result per question under its own namespace:
+
+```
+results/direct-{sanitized-model}/mmlu/result_direct_{subject}_{question_id}.json
+
+For example, question `college_biology-0042` in subject `college_biology` is stored as
+`result_direct_college_biology_college_biology-0042.json`.
+```
+
+MMLU runs bypass agents entirely, so the agent recorded on every item and result is `direct` (the directory is
+`direct-{model}`). It uses `language = <subject>` (e.g. `college_biology`) and `exerciseName = <question_id>`
+(e.g. `college_biology-0042`), with `success = true` only when the model's answer letter matches the frozen
+answer key — an unparseable reply is graded wrong. The `output` field carries only the concise grading verdict
+(`college_biology-0042: correct (B)`); neither the prompt nor the raw model reply is stored. The MMLU overwrite
+rule differs from the Exercism one: the **newest** saved run always wins — regardless of correctness or
+duration — and `attempts` increments on every overwrite, because the ranking reads a question's current state
+from the latest graded run. MMLU is excluded from scoring and compare; it has its own ranking page (`/mmlu`).
+
 ### Example
 
 ```
@@ -135,6 +153,29 @@ verbatim from a real run:
 | `uncachedInputTokens` | int | Input tokens that were not cached |
 | `model_time_ms` | int | Sum of assistant API-call durations from the trace, in milliseconds. `0` when no timing trace exists |
 | `tool_time_ms` | int | Sum of tool-result execution durations from the trace, in milliseconds. `0` when no timing trace exists |
+
+### Category and MMLU fields
+
+The fields below are additive: every one has a serde `default`, so result files written before them (and the
+legacy field aliases/defaults above — `exercise_name`/`exit_code`/`modelTimeMs`/`toolTimeMs`, epoch-second
+timestamps) still deserialize unchanged. Nothing here is written on non-MMLU results.
+
+| Field | Type | Notes |
+|---|---|---|
+| `category` | string | `"polyglot"` (default) for the Exercism set; also `"aoc2015"`, `"sweb"`, `"mmlu"`. Non-default categories are namespaced under their own subdirectory (see [Categories](#categories)). The parser also accepts the legacy alias `"hendrycks"` for `"mmlu"` |
+| `mmlu_seed` | int or absent | The seed the stratified draw that produced this question was recorded under, so a run is reproducible from the result alone. Absent on every result written before this field existed and on non-MMLU results |
+| `mmlu_shots` | int or absent | Number of few-shot exemplars the prompt carried (`0` zero-shot, `5` five-shot). Absent as above |
+| `mmlu_graded` | bool or absent | Whether this result carries a grading verdict: `true` for a graded answer (correct or graded wrong), `false` for a result explicitly marked ungraded. The MMLU ranking treats `false` as "no verdict" and excludes it; `null`/absent (legacy or non-MMLU) is not retroactively ungraded |
+
+`attempts` behaves as documented above, with one MMLU difference: because the newest graded run is the model's
+current state, an MMLU overwrite always replaces the stored result — even a wrong or slower one — and
+`attempts` increments on every overwrite. The Exercism "never overwrite a success, faster-wins" retention rule
+does not apply to the `mmlu` namespace.
+
+The verdict is the only MMLU content that may leave the executor: `output` holds a concise correctness verdict
+(`<question_id>: correct (LETTER)`, `<question_id>: wrong (answered X, expected Y)`, or an unparseable-reply
+note), and no prompt or raw model reply is stored as the verdict — not in the result file, the session output,
+or the logs.
 
 ### Timing fields
 

@@ -1,0 +1,14 @@
+[package]
+name = "benchmark-mmlu"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "MMLU (Hendrycks) question pool, sampling and grading, vendored as a library."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
