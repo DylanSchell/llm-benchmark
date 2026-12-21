@@ -172,6 +172,14 @@ Commit the regenerated `exercises.lock.yaml`. Setting `LLM_BENCHMARK_EXERCISES_O
 forbids network access, so it will fail rather than silently fetch. Selection and pruning
 rules are documented in `docs/EXERCISE_SELECTION.md`.
 
+QA benchmark datasets (GPQA Diamond, MMLU-Pro, AIME 1983–2025) use a different model — they
+are never committed, and their lock is *not* rewritten by the build:
+`crates/benchmark-qa/build.rs` fetches pinned revisions, verifies both hash layers against
+`qa.lock.yaml`, converts and stages `target/qa-bundle`, and **fails with a re-pin instruction**
+on any mismatch (see `docs/adr/0002-fetch-qa-datasets-at-build-time.md`). Update the lock only
+as a reviewed act via the `repin` bin; a lock change is a benchmark-content change. Setting
+`LLM_BENCHMARK_QA_OFFLINE=1` forbids network access (a cache miss is an error).
+
 ### Step 2: Teach the runner the test command
 
 `ReferenceAgent::get_test_command` (`crates/benchmark-core/src/agent/reference.rs`) picks the
