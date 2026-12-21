@@ -1,7 +1,8 @@
 # Spec: QA benchmark categories — GPQA Diamond, AIME, MMLU-Pro
 
-**Status:** DRAFT for review — decisions settled with operator 2026-12-21 (crate layout, dataset
-sourcing, AIME scope); open questions listed at the end
+**Status:** Settled — all decisions and open questions resolved with the operator 2026-12-21
+(crate layout, dataset sourcing, AIME scope, category names, GPQA pool size, parquet mechanism,
+ranking-page layout, module naming); ready for the plan phase
 **Author:** llm-benchmark contributors
 **Date:** 2026-12-21
 **Branch:** `feature/qa-benchmarks` (stacked on `feature/mmlu` — the MMLU state this spec
@@ -107,7 +108,7 @@ generalization.
 |---|---|---|---|
 | 1 | Crate layout | New `benchmark-qa` crate; MMLU's generic machinery moves in; `benchmark-mmlu` keeps `data/`, `dataset.rs`, hash tests and re-exports the moved items | Operator choice. `benchmark-mmlu` → `benchmark-qa` dependency direction; no cycle: `MmluQuestion` stays in `benchmark-mmlu`, the sampler is generic over an id+group trait |
 | 2 | Dataset sourcing | All three fetched at build time, sha256-verified against a committed `qa.lock.yaml`, converted, embedded. No third-party content committed | Operator choice. **Stricter than the exercises pattern:** the build *fails* on hash mismatch instead of rewriting the lock; re-pinning is an explicit, reviewed act (Rationale below) |
-| 3 | Category names / serde | `Category::Gpqa` `"gpqa"`, `Category::MmluPro` `"mmlupro"`, `Category::Aime` `"aime"`; parse aliases `"mmlu-pro"`/`"mmlu_pro"` → mmlupro, `"gpqa-diamond"` → gpqa | Wire format frozen on first ship like `mmlu`/`sweb`; unknown strings still default `Polyglot` |
+| 3 | Category names / serde | `Category::Gpqa` `"gpqa"`, `Category::MmluPro` `"mmlupro"`, `Category::Aime` `"aime"`; parse aliases `"mmlu-pro"`/`"mmlu_pro"` → mmlupro, `"gpqa-diamond"` → gpqa | **Settled (operator, 2026-12-21).** Wire format frozen on first ship like `mmlu`/`sweb`; unknown strings still default `Polyglot` |
 | 4 | AIME scope | All years 1983–2025, year-tagged; runs select a year subset (default: all) | Operator choice. Contamination age visible via per-year ranking breakdown |
 | 5 | Execution path | Same as MMLU: `direct` agent, `mmlu_client` chat-completions, inline grading, prompts/replies never logged, cancellation-aware, bounded retries | Reuse, not rebuild. `execute_mmlu` generalizes to `execute_qa` with a per-category descriptor |
 | 6 | Grading | Deterministic only. GPQA/MMLU-Pro: letter match (parser generalized to the choice count, A–J). AIME: integer match in 0–999 against the accepted-answer set (`all_answers`). Unparseable = wrong | No LLM judge — preserves the repo's deterministic-grading invariant |
@@ -117,8 +118,10 @@ generalization.
 | 10 | Result schema | New `Option` fields: `qa_graded` (all three), `qa_shots` + `qa_seed` (mmlupro), `qa_year` + `qa_part` (aime). `mmlu_*` fields stay MMLU-only | Result JSON is a persisted product: `Option<T>` + `#[serde(default)]`, every historical alias preserved, deserialization verified against real files |
 | 11 | Queue run-params | Generalize `mmlu_seed/shots/batch_id/parallelism` → `qa_*` with `#[serde(alias = "mmlu_*")]`; `is_mmlu_override` → `is_qa_override` | Queue items are internal plumbing; aliases keep any persisted queue state readable |
 | 12 | Timeout config | New `qa.request_timeout_secs` (default 300) used by the three new categories; `mmlu.request_timeout_secs` untouched | AIME CoT replies on reasoning models can run long; the knob exists per the "never hardcode a configured value" rule |
-| 13 | GPQA run size | Full Diamond pool only (198). No N selector | 198 questions is already cheap; an unstratified partial draw would be an arbitrary prefix — worse than all |
+| 13 | GPQA run size | Full Diamond pool only (198). No N selector | **Settled (operator, 2026-12-21).** 198 questions is already cheap; an unstratified partial draw would be an arbitrary prefix — worse than all |
 | 14 | AIME run size | Year-subset selector (default all years); deterministic pool, no sampling | Seed field hidden on GPQA/AIME forms (nothing is sampled in v1); shown on MMLU-Pro |
+| 15 | Parquet conversion | The `parquet` crate as a build-dependency (minimal feature set) | **Settled (operator, 2026-12-21).** Pure Rust, canonical, keeps `cargo build` self-contained; python/pyarrow rejected as a build-env requirement. Accepted trade-off: the arrow dependency tree — keep features minimal, revisit if CI weight becomes a problem |
+| 16 | Ranking layout & module name | `/aime` leads with the per-year table (overall accuracy still shown); keep the `mmlu_client` module name | **Settled (operator, 2026-12-21).** Per-year lead makes contamination age the first thing seen; the rename (`direct_client`) is cosmetic churn on a path frozen for this refactor |
 
 **Rationale for fail-on-drift (decision 2):** `exercises.lock.yaml` is rewritten by the build
 and CI diffs it — appropriate for a track bundle whose content is *supposed* to track upstream.
@@ -199,11 +202,12 @@ ID schemes (frozen on first ship — recorded in the lock so they can be re-deri
 - **GPQA:** download `dataset.zip` at the pinned GitHub revision, decrypt with the documented
   password, extract `gpqa_diamond.csv`, convert. (Zip-decryption mechanics — Rust `zip` crate
   vs `unzip -P` shell-out — are a pin-time verification item; see Risks.)
-- **MMLU-Pro / AIME:** upstream artifacts are Parquet. Conversion mechanism is a plan-phase
-  decision; **recommendation: the `parquet` crate as a build-dependency** (pure Rust, canonical,
-  keeps `cargo build` self-contained on any machine) over a python/pyarrow build-time
-  requirement. If a canonical CSV/JSONL distribution exists at pin time, prefer it and drop
-  Parquet entirely.
+- **MMLU-Pro / AIME:** upstream artifacts are Parquet. **Settled (operator, 2026-12-21): the
+  `parquet` crate as a build-dependency** (pure Rust, canonical, keeps `cargo build`
+  self-contained on any machine); python/pyarrow at build time was rejected as a build-env
+  requirement. Use a minimal feature set to keep the arrow tree light; if a canonical CSV/JSONL
+  distribution surfaces at pin time, note it in the lock review (the plan stays the parquet
+  crate).
 - **ADR-0002** ("Fetch QA datasets at build time") records the contrast with ADR-0001: MMLU
   stays committed (frozen MIT content, predates this policy); the three new datasets are not
   committed (GPQA's gating intent, AIME's MAA copyright, MMLU-Pro's provenance caveat), and
@@ -351,8 +355,9 @@ attributes — repo invariant). `config.example.yaml`, `docs/CONFIGURATION.md`, 
   unparseable = wrong; frozen wire formats (category serde strings, ID schemes, prompt wording
   once shipped).
 - **Ask first:** re-pinning a dataset (lock change = benchmark-content change); new build
-  dependencies (the `parquet` crate); version bump / CHANGELOG; CI workflow changes; any
-  change to the MMLU path (it is frozen reference behavior for this refactor).
+  dependencies (the `parquet` crate is pre-approved 2026-12-21 — anything else needs an ask);
+  version bump / CHANGELOG; CI workflow changes; any change to the MMLU path (it is frozen
+  reference behavior for this refactor).
 - **Never:** commit fetched dataset content; score these categories in `/compare` or
   `/scoring`; let a hash mismatch pass silently; store question text or model replies in
   results, logs or error values.
@@ -400,16 +405,16 @@ branches afterward. Live runs stay user-driven throughout.
 
 ---
 
-## Risks & open questions
+## Risks & resolved questions
 
 1. **GPQA zip decryption in the build.** `dataset.zip` is password-protected (algorithm to
    verify at pin time: ZipCrypto vs AES). Rust `zip` crate support vs `unzip -P` shell-out is
    a pin-time check; if the binary route is needed, document the build-env requirement
    (macOS and CI runners both ship `unzip`). Fallback if the author ever removes the zip: the
    gated HF mirror with operator-supplied credentials at build time — flagged, not decided.
-2. **Parquet conversion mechanism** for MMLU-Pro + AIME: `parquet` crate build-dep
-   (recommended) vs python/pyarrow build-time step vs a canonical CSV/JSONL artifact found at
-   pin time. Decide at plan time; it is the one dependency-weight decision in this spec.
+2. **Parquet conversion mechanism** — **RESOLVED (operator, 2026-12-21):** the `parquet`
+   crate as a build-dependency (decision 15). Residual risk is dependency-tree weight; mitigate
+   with a minimal feature set and revisit if CI build time suffers.
 3. **MMLU-Pro provenance.** Card says MIT; the web-sourced question subset is not individually
    documented. Verify at pin time, record attribution in the lock; if provenance looks
    unsound, escalate to the operator before embedding (licensing gate).
@@ -424,7 +429,8 @@ branches afterward. Live runs stay user-driven throughout.
    golden tests, and the parser regression suite grows from real rollout replies (MMLU's
    proven pattern). A prompt change after results exist is a benchmark-content change —
    version it.
-7. **Open for operator review:** (a) category serde strings `gpqa`/`mmlupro`/`aime` (frozen on
-   ship); (b) GPQA form = full pool only, no N selector; (c) AIME ranking page leads with the
-   per-year table; (d) keep the `mmlu_client` module name or rename to `direct_client`
-   (cosmetic; renaming touches a frozen-ish path, so the default is keep).
+7. **Formerly open operator questions — ALL RESOLVED (2026-12-21):** (a) serde strings
+   `gpqa`/`mmlupro`/`aime` confirmed (frozen on ship); (b) GPQA form = full pool only, no N
+   selector; (c) `/aime` ranking page leads with the per-year table; (d) `mmlu_client` keeps
+   its name (no `direct_client` rename). No open questions remain; the pin-time verification
+   items (#1, #3, #4) are unchanged.
