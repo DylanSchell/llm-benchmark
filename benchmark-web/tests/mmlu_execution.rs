@@ -536,6 +536,36 @@ async fn unparseable_reply_is_graded_wrong() {
     assert!(saved.output.contains("unparseable reply, graded wrong"));
 }
 
+/// A letter-led correct reply ("B. <choice text>") is parsed and graded
+/// correct. Regression: the first MMLU run answered this shape ("D. Descends
+/// from heaven") and every such reply was mis-graded "unparseable reply".
+#[tokio::test]
+async fn letter_led_correct_reply_is_graded_correct() {
+    let question = &benchmark_mmlu::test_questions()[0];
+    let reply = format!(
+        "{}. {}",
+        question.answer_letter(),
+        question.choices[question.answer as usize]
+    );
+    let (endpoint, _mock) = spawn_mock(vec![MockReply::ok(&reply)]).await;
+    let harness = harness(&endpoint).await;
+    let sm = SessionManager::new();
+    let session = mmlu_session(&sm, &question.id, &question.subject, 7, 0);
+
+    let final_session = run(&harness, &sm, session).await;
+
+    assert_eq!(final_session.status, RunStatus::COMPLETED);
+    let path = result_path(&harness.results_dir, &question.subject, &question.id);
+    let saved: AgentResult =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("parses");
+    assert!(saved.success, "the letter-led correct reply is a success");
+    assert_eq!(saved.mmlu_graded, Some(true));
+    assert_eq!(
+        saved.output,
+        format!("{}: correct ({})", question.id, question.answer_letter())
+    );
+}
+
 /// A non-retryable protocol failure (HTTP 400) is not graded: the session
 /// ends FAILED with the concrete error and no result file is written.
 #[tokio::test]

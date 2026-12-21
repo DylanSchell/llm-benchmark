@@ -32,6 +32,12 @@ read, not just the headers: a 200 whose body is delayed is dropped promptly on c
 awaited out to the timeout.
 - **Save-failure status** — a graded reply whose result could not be persisted now ends the session FAILED
 with the concrete (content-free) error, instead of logging a warning and marking the session COMPLETED.
+- **Letter-led replies are no longer mis-graded "unparseable"** — the answer parser accepted only a lone
+letter or a letter after an `answer` marker, so a model that echoed its choice ("D. Descends from heaven",
+"D)", "**D**") was graded "unparseable reply, graded wrong" even when the letter was correct; on the first
+50-question run this mis-graded 29 of 49 answers. `parse_answer` now also resolves a letter-led choice (a
+leading `A`–`D` followed by `.`, `)` or `:`) and a lone letter wrapped in markdown emphasis; prose and
+multi-letter replies ("A and B") stay unparseable.
 
 # Changelog — v1.7.1: scheduling skips completed results
 
