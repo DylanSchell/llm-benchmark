@@ -22,6 +22,8 @@
 
 pub mod gpqa;
 
+use gpqa::GpqaQuestion;
+
 /// A question-like item that can enter a QA pool. The stratified sampler only
 /// needs a stable per-item identifier and the key it stratifies over
 /// (MMLU: subject; GPQA: domain; MMLU-Pro: category; AIME: year).
@@ -321,28 +323,37 @@ impl QaPromptItem for MmluItem {
 /// One QA question on the category-parameterized dispatch surface the
 /// executor, the scheduler and the ranking speak.
 ///
-/// The MMLU variant is live now; the GPQA, MMLU-Pro and AIME variants join
-/// with their datasets (plan stages 2–4) — no placeholder variants for
-/// datasets that do not exist yet. MMLU's pool accessor stays
+/// MMLU and GPQA are live; the MMLU-Pro and AIME variants join with their
+/// datasets (plan stages 3–4) — no placeholder variants for datasets that
+/// do not exist yet. MMLU's pool accessor stays
 /// `benchmark_mmlu::test_questions()` (the committed dataset lives in
-/// `benchmark-mmlu`, ADR-0001, and `benchmark-qa` cannot import it); a
-/// `pool_for(category)` dispatch accessor lands with the first
-/// benchmark-qa-embedded dataset (GPQA, stage 2) — until then there is no
-/// embedded pool to return, and a placeholder would be worse than none.
+/// `benchmark-mmlu`, ADR-0001, and `benchmark-qa` cannot import it);
+/// GPQA's pool is the embedded bundle's [`gpqa::gpqa_questions`] — the full
+/// 198 questions, never sampled at runtime (the choice shuffle is frozen at
+/// build time and pinned by `qa.lock.yaml`).
 pub enum QaItem {
     /// An MMLU question (four choices, letter grading).
     Mmlu(MmluItem),
+    /// A GPQA Diamond question (four choices, letter grading; the zero-shot
+    /// CoT prompt of [`gpqa::build_gpqa_prompt`]). The variant carries the
+    /// dataset type directly: `GpqaQuestion` lives in this crate (the
+    /// embedded pool), so — unlike `MmluItem`, whose source type lives in
+    /// `benchmark-mmlu` and converts via its own `From` impl — there is no
+    /// cross-crate mapping to make at the boundary.
+    Gpqa(GpqaQuestion),
 }
 
 impl QaPoolItem for QaItem {
     fn id(&self) -> &str {
         match self {
             QaItem::Mmlu(q) => q.id(),
+            QaItem::Gpqa(q) => q.id(),
         }
     }
     fn group(&self) -> &str {
         match self {
             QaItem::Mmlu(q) => q.group(),
+            QaItem::Gpqa(q) => q.group(),
         }
     }
 }
@@ -422,8 +433,12 @@ impl QaGrade {
 /// is exactly how today's MMLU path behaves (its exemplar fetch is
 /// shot-counted, so `shots = 0` and an empty slice travel together).
 ///
-/// The zero-shot CoT categories (GPQA, AIME — stages 2 and 4) pass an empty
-/// slice; MMLU-Pro's CoT exemplar renderer lands with its dataset (stage 3).
+/// GPQA: the zero-shot CoT format of [`gpqa::build_gpqa_prompt`], always —
+/// `shots` is ignored (the recorded count is 0) and the exemplar slice must
+/// be empty (the debug assertion enforces it): GPQA samples nothing at
+/// runtime, so no exemplars exist to pass. AIME's zero-shot CoT renderer
+/// lands with its dataset (stage 4); MMLU-Pro's CoT exemplar renderer lands
+/// with its dataset (stage 3).
 pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> String {
     match item {
         QaItem::Mmlu(q) => {
@@ -433,14 +448,25 @@ pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> Str
                 build_prompt(q, exemplars)
             }
         }
+        QaItem::Gpqa(q) => {
+            debug_assert!(
+                exemplars.is_empty(),
+                "GPQA is zero-shot CoT: the MMLU letter-format exemplar slice \n\
+                 must be empty for the Gpqa variant"
+            );
+            gpqa::build_gpqa_prompt(q)
+        }
     }
 }
 
 /// Grade one reply against one question — the dispatch surface's grader.
 ///
-/// MMLU: letter grading via [`parse_letter`] bounded by the question's
-/// choice count (4 — identical to the frozen `parse_answer` path); an
-/// unparseable reply is [`QaGrade::Unparseable`], counted wrong downstream.
+/// MMLU and GPQA: the letter family — [`parse_letter`] bounded by the
+/// question's choice count (both pools are four choices → A–D; identical to
+/// the frozen `parse_answer` path for MMLU); an unparseable reply is
+/// [`QaGrade::Unparseable`], counted wrong downstream. GPQA grades the
+/// recorded post-shuffle `answer` index as a letter — no LLM judge, no
+/// retry.
 ///
 /// The integer contract for the AIME variant (stage 4) is already frozen in
 /// [`parse_integer_answer`] + [`answer_accepted`], which that variant's
@@ -452,20 +478,28 @@ pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> Str
 /// #8 [80, 81]).
 pub fn grade(item: &QaItem, reply: &str) -> QaGrade {
     match item {
-        QaItem::Mmlu(q) => {
-            let expected = QaExpected::Letter(q.answer);
-            match parse_letter(reply, q.choices.len()) {
-                Some(letter) if letter == q.answer => QaGrade::Correct {
-                    parsed: QaParsed::Letter(letter),
-                    expected,
-                },
-                Some(letter) => QaGrade::Wrong {
-                    parsed: QaParsed::Letter(letter),
-                    expected,
-                },
-                None => QaGrade::Unparseable { expected },
-            }
-        }
+        QaItem::Mmlu(q) => grade_letter(q.answer, q.choices.len(), reply),
+        QaItem::Gpqa(q) => grade_letter(q.answer, q.choices.len(), reply),
+    }
+}
+
+/// The letter-family grading the MMLU and GPQA variants share: [`parse_letter`]
+/// bounded by the question's choice count (both pools are four choices →
+/// A–D); an unparseable reply is [`QaGrade::Unparseable`], counted wrong
+/// downstream. A behavior-preserving factoring of the MMLU arm's former
+/// inline match — every MMLU outcome is identical.
+fn grade_letter(answer: u8, n_choices: usize, reply: &str) -> QaGrade {
+    let expected = QaExpected::Letter(answer);
+    match parse_letter(reply, n_choices) {
+        Some(letter) if letter == answer => QaGrade::Correct {
+            parsed: QaParsed::Letter(letter),
+            expected,
+        },
+        Some(letter) => QaGrade::Wrong {
+            parsed: QaParsed::Letter(letter),
+            expected,
+        },
+        None => QaGrade::Unparseable { expected },
     }
 }
 

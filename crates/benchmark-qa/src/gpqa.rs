@@ -71,6 +71,40 @@ impl QaPoolItem for GpqaQuestion {
     }
 }
 
+/// Build the zero-shot chain-of-thought prompt for one GPQA question —
+/// GPQA's own builder (operator decision S2): the frozen MMLU letter format
+/// ([`crate::build_prompt`]) never grows a CoT branch, so GPQA gets its own
+/// deterministic shape instead — and it is ALWAYS zero-shot: no exemplars
+/// ever, no example answers embedded.
+///
+/// The shape (frozen; grading is tuned against it):
+///
+/// 1. an instruction that states the four choices A–D, asks the model to
+///    think through the problem step by step, and names the final-answer
+///    format the grader parses: the letter of the correct choice, on the
+///    final line, in the form `Answer: X`;
+/// 2. the question text, verbatim (embedded newlines and LaTeX preserved —
+///    the converter keeps them);
+/// 3. the four choices, lettered `A.`–`D.` in post-shuffle display order.
+///
+/// [`crate::parse_letter`] with 4 choices extracts the graded letter from
+/// the reply (the `Answer: X` marker, a lone letter on the last non-empty
+/// line, or a letter-led choice); an unparseable reply is graded wrong.
+pub fn build_gpqa_prompt(question: &GpqaQuestion) -> String {
+    let mut prompt = String::with_capacity(question.question.len() + 512);
+    prompt.push_str(
+        "Answer the following multiple choice question. Think through the \
+         problem step by step, then give the letter of the correct choice on \
+         the final line in the form \"Answer: X\", where X is A, B, C, or D.\n\n",
+    );
+    prompt.push_str(&question.question);
+    prompt.push_str("\n\n");
+    for (i, choice) in question.choices.iter().enumerate() {
+        prompt.push_str(&format!("{}. {}\n", (b'A' + i as u8) as char, choice));
+    }
+    prompt
+}
+
 /// The full GPQA Diamond pool, loaded once from the embedded bundle and
 /// guarded (see [`validate`]). The lazy singleton mirrors the MMLU dataset
 /// accessor: parsing happens on first access, never per call.
@@ -341,5 +375,144 @@ mod tests {
         let first = gpqa_questions().as_ptr();
         let second = gpqa_questions().as_ptr();
         assert_eq!(first, second, "gpqa_questions() parses the pool once");
+    }
+
+    // =========================================================================
+    // Prompt builder + grading glue — synthetic fixtures: no embedded data,
+    // no network. These exercise [`build_gpqa_prompt`] and the letter-family
+    // grading of the [`crate::QaItem::Gpqa`] variant.
+    // =========================================================================
+
+    /// A synthetic GPQA question for the prompt/grading tests.
+    fn fixture(answer: u8) -> GpqaQuestion {
+        GpqaQuestion {
+            id: "test_domain-001".to_string(),
+            domain: "Test Domain".to_string(),
+            subdomain: "Test Domain".to_string(),
+            question: "What is the value of X?".to_string(),
+            choices: [
+                "alpha".to_string(),
+                "beta".to_string(),
+                "gamma".to_string(),
+                "delta".to_string(),
+            ],
+            answer,
+        }
+    }
+
+    /// The prompt shape is the frozen zero-shot CoT: the question verbatim,
+    /// the four choices lettered A–D in display order, the step-by-step
+    /// instruction, and the final-letter format the grader parses — and it
+    /// is deterministic (same question, same bytes).
+    #[test]
+    fn gpqa_prompt_states_the_four_lettered_choices_and_the_cot_instruction() {
+        let q = fixture(2);
+        let prompt = build_gpqa_prompt(&q);
+        assert_eq!(prompt, build_gpqa_prompt(&q), "deterministic");
+        // The question text, verbatim.
+        assert!(prompt.contains("What is the value of X?"));
+        // The four choices, lettered A–D in post-shuffle display order.
+        assert!(prompt.contains("A. alpha"));
+        assert!(prompt.contains("B. beta"));
+        assert!(prompt.contains("C. gamma"));
+        assert!(prompt.contains("D. delta"));
+        // The CoT instruction and the final-answer format the grader parses.
+        assert!(prompt.contains("step by step"));
+        assert!(prompt.contains("Answer: X"));
+        assert!(prompt.contains("A, B, C, or D"));
+    }
+
+    /// The prompt is zero-shot: no exemplar header, no example answers — the
+    /// MMLU few-shot preamble never appears, each choice letter occurs
+    /// exactly once, and the dispatch surface routes the GPQA variant to
+    /// this builder with an empty exemplar slice.
+    #[test]
+    fn gpqa_prompt_is_zero_shot_with_no_exemplars() {
+        let q = fixture(0);
+        let prompt = build_gpqa_prompt(&q);
+        assert!(
+            !prompt.contains("with answers"),
+            "no few-shot exemplar header"
+        );
+        for letter in ['A', 'B', 'C', 'D'] {
+            assert_eq!(
+                prompt.matches(&format!("{letter}. ")).count(),
+                1,
+                "exactly one `{letter}. ` choice — no exemplar blocks"
+            );
+        }
+        // The dispatch surface's GPQA arm is this builder, zero-shot.
+        let item = crate::QaItem::Gpqa(q.clone());
+        assert_eq!(crate::qa_build_prompt(&item, 0, &[]), prompt);
+    }
+
+    /// Grading glue: the letter family. The recorded post-shuffle `answer`
+    /// index is the expected letter; a correct letter grades [`QaGrade::Correct`]
+    /// (in every form `parse_letter` accepts), a wrong letter
+    /// [`QaGrade::Wrong`], and a reply with no parseable letter
+    /// [`QaGrade::Unparseable`] — deterministic, no LLM judge, no retry.
+    #[test]
+    fn gpqa_grading_is_the_letter_family() {
+        use crate::{grade, QaExpected, QaGrade, QaItem, QaParsed};
+
+        // Answer index 1 = B: every reply form the prompt asks for grades
+        // correct with the parsed letter recorded.
+        for reply in [
+            "Answer: B",
+            "The answer is (B) because gamma is not X.",
+            "Reasoning first.\nThe answer is B.",
+            "Some reasoning here.\nB",
+        ] {
+            let item = QaItem::Gpqa(fixture(1));
+            assert_eq!(
+                grade(&item, reply),
+                QaGrade::Correct {
+                    parsed: QaParsed::Letter(1),
+                    expected: QaExpected::Letter(1),
+                },
+                "`{reply}` grades correct"
+            );
+        }
+
+        // A letter that parses but is not the expected one: wrong.
+        let item = QaItem::Gpqa(fixture(1));
+        assert_eq!(
+            grade(&item, "Answer: D"),
+            QaGrade::Wrong {
+                parsed: QaParsed::Letter(3),
+                expected: QaExpected::Letter(1),
+            }
+        );
+
+        // No parseable letter: unparseable (counted wrong downstream), and a
+        // letter outside the 0..4 range (E) is rejected, not clamped.
+        for reply in ["I do not know.", "", "The value is complex."] {
+            let item = QaItem::Gpqa(fixture(1));
+            assert_eq!(
+                grade(&item, reply),
+                QaGrade::Unparseable {
+                    expected: QaExpected::Letter(1),
+                },
+                "`{reply}` is unparseable"
+            );
+        }
+        let item = QaItem::Gpqa(fixture(1));
+        assert_eq!(
+            grade(&item, "Answer: E"),
+            QaGrade::Unparseable {
+                expected: QaExpected::Letter(1),
+            },
+            "E is outside the A–D range: rejected, never clamped to D"
+        );
+    }
+
+    /// The dispatch surface's pool accessors (`QaPoolItem` on `QaItem`) read
+    /// through the GPQA variant: id and domain group.
+    #[test]
+    fn qa_item_gpqa_variant_exposes_id_and_domain_group() {
+        use crate::QaPoolItem;
+        let item = crate::QaItem::Gpqa(fixture(0));
+        assert_eq!(item.id(), "test_domain-001");
+        assert_eq!(item.group(), "Test Domain");
     }
 }

@@ -18,6 +18,7 @@ use benchmark_core::mmlu_client::{MmluClient, MmluClientError};
 use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_mmlu::MmluQuestion;
+use benchmark_qa::gpqa::GpqaQuestion;
 use benchmark_types::agent::Agent;
 use benchmark_types::agent::AgentResult;
 use benchmark_types::agent::{PhasedOutcome, VerificationHandle};
@@ -575,10 +576,11 @@ impl BenchmarkExecutor {
     /// The category-parameterized entry point (generalized from
     /// `execute_mmlu`): dispatches on the session's QA category through the
     /// [`QaItem`](benchmark_qa::QaItem) surface. MMLU runs through
-    /// [`Self::execute_qa_mmlu`], whose outcome rules are preserved verbatim;
-    /// GPQA, MMLU-Pro and AIME land with their datasets (plan stages 2–4) and
-    /// fail loudly until then — a session in one of those categories must
-    /// never fall into an agent path it cannot run.
+    /// [`Self::execute_qa_mmlu`] and GPQA through [`Self::execute_qa_gpqa`];
+    /// their outcome rules are the same. MMLU-Pro and AIME land with their
+    /// datasets (plan stages 3–4) and fail loudly until then — a session in
+    /// one of those categories must never fall into an agent path it cannot
+    /// run.
     ///
     /// No agent, no sandbox, and no detached grading task — QA never enters
     /// GRADING. The request goes straight to the inference endpoint; the reply
@@ -605,9 +607,10 @@ impl BenchmarkExecutor {
     ) -> Result<()> {
         match session.category {
             benchmark_types::Category::Mmlu => self.execute_qa_mmlu(session, cancellation).await,
+            benchmark_types::Category::Gpqa => self.execute_qa_gpqa(session, cancellation).await,
             other => {
                 // Their execution paths land with their datasets (plan stages
-                // 2–4): they will read the same dispatch surface and the `qa`
+                // 3–4): they will read the same dispatch surface and the `qa`
                 // timeout budget. Until then, a session in one of those
                 // categories is a protocol error — fail loudly rather than
                 // silently mis-grade or fall into an agent path.
@@ -769,6 +772,170 @@ impl BenchmarkExecutor {
                     let msg = format!("MMLU result could not be saved for {}: {e:#}", question.id);
                     session.set_error_message(&msg);
                     session.emit_output(&format!("MMLU run failed: {msg}\n"));
+                    error!("{msg}");
+                    return Ok(());
+                }
+
+                session.increment_completed();
+                // A graded-wrong answer is a measurement, not a failure: the
+                // session completes either way.
+                session.status = RunStatus::COMPLETED;
+                Ok(())
+            }
+        }
+    }
+
+    /// The GPQA execution path: the same direct chat-completions call, the
+    /// same cancellation/watchdog/timeout path, and the same outcome rules
+    /// as [`Self::execute_qa_mmlu`] — dispatching through the
+    /// [`QaItem`](benchmark_qa::QaItem) surface with the GPQA variant.
+    ///
+    /// The pool is the full embedded 198 (`benchmark_qa::gpqa::gpqa_questions`
+    /// — no stratified sampling: the choice shuffle is frozen at build time
+    /// and pinned by `qa.lock.yaml`, so there is no runtime draw). The
+    /// prompt is the zero-shot CoT of `benchmark_qa::gpqa::build_gpqa_prompt`
+    /// via `qa_build_prompt` — zero exemplars always, and the session's
+    /// `mmlu_shots`/`mmlu_seed` run-parameter fields are NOT read: GPQA
+    /// samples nothing, so the result records `qa_shots = Some(0)` and
+    /// `qa_seed = None` (its shuffle provenance lives in `qa.lock.yaml` and
+    /// the ranking page, never the result file).
+    async fn execute_qa_gpqa(
+        &self,
+        session: &mut BenchmarkSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        // Check for cancellation — the token fires even though this local
+        // session copy never sees the manager's status change.
+        if session.status == RunStatus::CANCELLED || cancellation.is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        let agent_name = session.agent_name.clone();
+        let model = session.model.clone();
+        let question_id = session.exercise_name.clone().unwrap_or_default();
+
+        // GPQA has nothing to call without an endpoint.
+        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+            session.status = RunStatus::FAILED;
+            let msg = "no inference endpoint configured — GPQA runs need \
+                         `inference_endpoint` in config.yaml"
+                .to_string();
+            session.set_error_message(&msg);
+            session.emit_output(&format!("GPQA run failed: {msg}\n"));
+            error!("GPQA run {question_id}: {msg}");
+            return Ok(());
+        };
+
+        // The question pool is the full embedded GPQA Diamond set; an unknown
+        // id is a protocol failure of the queue, not of the model.
+        let question = match benchmark_qa::gpqa::gpqa_questions()
+            .iter()
+            .find(|q| q.id == question_id)
+        {
+            Some(q) => q.clone(),
+            None => {
+                session.status = RunStatus::FAILED;
+                let msg = format!("GPQA question not found in the dataset: {question_id}");
+                session.set_error_message(&msg);
+                session.emit_output(&format!("GPQA run failed: {msg}\n"));
+                error!("{msg}");
+                return Ok(());
+            }
+        };
+
+        // The dispatch surface's GPQA item + prompt: zero-shot CoT through
+        // `qa_build_prompt` (no exemplars ever, no shots parameter — GPQA
+        // samples nothing at runtime).
+        let item = benchmark_qa::QaItem::Gpqa(question.clone());
+        let prompt = benchmark_qa::qa_build_prompt(&item, 0, &[]);
+
+        session.emit_output(&format!(
+            "Running GPQA question {} (zero-shot)\n",
+            question.id
+        ));
+
+        let start = std::time::Instant::now();
+        let start_time = chrono::Utc::now();
+        let reply = client.chat(&model, &prompt, cancellation).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let end_time = chrono::Utc::now();
+
+        match reply {
+            Err(MmluClientError::Cancelled) => {
+                // The token fired mid-request: the tail of `execute` moves the
+                // session to CANCELLED (the token is cancelled by definition).
+                session.emit_output("Benchmark cancelled\n");
+                Ok(())
+            }
+            Err(e) => {
+                // Transport/protocol failure: not graded, nothing saved, the
+                // session ends FAILED with the concrete error.
+                session.status = RunStatus::FAILED;
+                let msg = format!("GPQA request failed for {}: {e}", question.id);
+                session.set_error_message(&msg);
+                session.emit_output(&format!("GPQA run failed: {msg}\n"));
+                error!("{msg}");
+                Ok(())
+            }
+            Ok(reply) => {
+                // Cancellation can fire between the endpoint's successful
+                // answer and grading: a cancelled session must not save a
+                // result. The outer finalize in `execute` moves the session
+                // to CANCELLED (the token is cancelled by definition).
+                if cancellation.is_some_and(|t| t.is_cancelled()) {
+                    session.emit_output("Benchmark cancelled\n");
+                    return Ok(());
+                }
+
+                // Inline grading through the dispatch surface: the letter
+                // family — the recorded post-shuffle answer index as a
+                // letter; an unparseable reply is graded wrong (no LLM
+                // judge, no retry). The raw reply never leaves this function.
+                let grade = benchmark_qa::grade(&item, &reply);
+                let correct = grade.is_correct();
+                let parsed = match grade.parsed() {
+                    Some(benchmark_qa::QaParsed::Letter(letter)) => Some(letter),
+                    _ => None,
+                };
+                let verdict = gpqa_verdict(&question, parsed);
+
+                let result = AgentResult::builder()
+                    .category(benchmark_types::Category::Gpqa)
+                    .exercise_name(question.id.clone())
+                    .language(question.domain.clone())
+                    .success(correct)
+                    .exit_code(i32::from(!correct))
+                    .output(verdict.clone())
+                    .duration_ms(duration_ms)
+                    .start_time(start_time.to_rfc3339())
+                    .end_time(end_time.to_rfc3339())
+                    .model(model.clone())
+                    // GPQA result plumbing: graded inline (correct or wrong
+                    // alike), zero-shot, and no runtime seed — the choice
+                    // shuffle is frozen at build time, so its provenance
+                    // lives in qa.lock.yaml and the ranking page, never the
+                    // result file. qa_year/qa_part are AIME fields: None.
+                    .qa_graded(Some(true))
+                    .qa_shots(Some(0))
+                    .qa_seed(None)
+                    .qa_year(None)
+                    .qa_part(None)
+                    .build();
+
+                session.emit_output(&format!("{verdict}\n"));
+                if let Err(e) =
+                    self.save_single_result(&result, &agent_name, &question.domain, &model)
+                {
+                    // A graded reply that cannot be persisted is a failure,
+                    // not a completed run: the result would be lost while
+                    // the session claimed success. End FAILED with the
+                    // concrete (content-free) error; completed stays put.
+                    session.status = RunStatus::FAILED;
+                    let msg = format!("GPQA result could not be saved for {}: {e:#}", question.id);
+                    session.set_error_message(&msg);
+                    session.emit_output(&format!("GPQA run failed: {msg}\n"));
                     error!("{msg}");
                     return Ok(());
                 }
@@ -1572,6 +1739,29 @@ fn mmlu_verdict(question: &MmluQuestion, parsed: Option<u8>) -> String {
     }
 }
 
+/// The concise grading verdict for one GPQA reply — the same contract
+/// [`mmlu_verdict`] keeps for MMLU: the only GPQA content that may reach
+/// the session output, a result file, or a log. Never contains the raw
+/// model reply or the prompt.
+fn gpqa_verdict(question: &GpqaQuestion, parsed: Option<u8>) -> String {
+    let expected = (b'A' + question.answer) as char;
+    match parsed {
+        Some(letter) if letter == question.answer => {
+            format!("{}: correct ({})", question.id, expected)
+        }
+        Some(letter) => format!(
+            "{}: wrong (answered {}, expected {})",
+            question.id,
+            (b'A' + letter) as char,
+            expected
+        ),
+        None => format!(
+            "{}: unparseable reply, graded wrong (expected {})",
+            question.id, expected
+        ),
+    }
+}
+
 /// Save each result through `save_fn`, returning how many failed to persist.
 /// A persist failure is never silent: each one is logged at error level,
 /// emitted to the session output, and reflected in the session's error
@@ -2057,6 +2247,33 @@ mod tests {
         assert_eq!(
             mmlu_verdict(&question, None),
             "college_biology-0042: unparseable reply, graded wrong (expected B)"
+        );
+    }
+
+    /// The GPQA verdict keeps the same contract as [`mmlu_verdict`]: it
+    /// names the question, the outcome, and the letters — never the reply.
+    #[test]
+    fn gpqa_verdict_covers_correct_wrong_and_unparseable() {
+        let question = GpqaQuestion {
+            id: "organic_chemistry-001".to_string(),
+            domain: "Chemistry".to_string(),
+            subdomain: "Organic Chemistry".to_string(),
+            question: "Question organic_chemistry-001?".to_string(),
+            choices: ["a".into(), "b".into(), "c".into(), "d".into()],
+            answer: 2,
+        };
+
+        assert_eq!(
+            gpqa_verdict(&question, Some(2)),
+            "organic_chemistry-001: correct (C)"
+        );
+        assert_eq!(
+            gpqa_verdict(&question, Some(0)),
+            "organic_chemistry-001: wrong (answered A, expected C)"
+        );
+        assert_eq!(
+            gpqa_verdict(&question, None),
+            "organic_chemistry-001: unparseable reply, graded wrong (expected C)"
         );
     }
 

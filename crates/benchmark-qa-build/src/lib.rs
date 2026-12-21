@@ -25,7 +25,11 @@ pub mod download;
 pub mod gpqa;
 pub mod lock;
 pub mod repin;
-mod rng;
+/// The frozen SplitMix64 copy, public so the runtime crate's test suite can
+/// machine-check the frozen-copy contract (`benchmark-qa`'s
+/// `tests/rng_equivalence.rs`): any drift between the two copies fails a
+/// test, not a review finding.
+pub mod rng;
 pub mod verify;
 
 pub use lock::{
