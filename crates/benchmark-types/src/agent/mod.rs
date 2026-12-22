@@ -567,9 +567,10 @@ pub struct AgentResult {
     /// written before this field existed and on non-AIME results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qa_year: Option<i32>,
-    /// The AIME sitting the problem belongs to (the Roman numeral part, `I`
-    /// or `II`; single-sitting years before 2000 carry no part). `None` on
-    /// results written before this field existed and on non-AIME results.
+    /// The AIME sitting the problem belongs to — `"AIME I"`, `"AIME II"`, or
+    /// `"single_sitting"` for the pre-2000 single-sitting years (the
+    /// `AimePart` label). `None` on results written before this field existed
+    /// and on non-AIME results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qa_part: Option<String>,
 }
