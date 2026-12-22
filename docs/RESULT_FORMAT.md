@@ -62,6 +62,37 @@ rule differs from the Exercism one: the **newest** saved run always wins — reg
 duration — and `attempts` increments on every overwrite, because the ranking reads a question's current state
 from the latest graded run. MMLU is excluded from scoring and compare; it has its own ranking page (`/mmlu`).
 
+The three further QA categories — GPQA Diamond (`category = "gpqa"`), MMLU-Pro (`category = "mmlupro"`)
+and AIME (`category = "aime"`) — each store one result per question under their own namespace:
+
+```
+results/direct-{sanitized-model}/gpqa/result_direct_{domain}_{question_id}.json
+results/direct-{sanitized-model}/mmlupro/result_direct_{category}_{question_id}.json
+results/direct-{sanitized-model}/aime/result_direct_{year}_{problem_id}.json
+```
+
+Like MMLU they bypass agents entirely, so the agent recorded on every item and result is `direct` (the
+directory is `direct-{model}`): questions are answered by direct host-side chat-completions calls — no
+agent CLI, no Docker/sandbox — and graded inline and deterministically (the letter family for GPQA and
+MMLU-Pro, the integer family for AIME; an unparseable reply is graded wrong). As with MMLU, `output`
+carries only the concise grading verdict (`<question_id>: correct (LETTER)` and friends) — neither the
+prompt nor the raw model reply is stored. The per-category `language`/`exerciseName` semantics:
+
+- **GPQA Diamond** (198 questions, multiple-choice A–D): `language` is the question's **domain**
+  (`Biology`, `Chemistry`, `Physics`) and `exerciseName` the question id (e.g. `genetics-001`). The
+  choice order is shuffled once at build time under a frozen seed (pinned in `qa.lock.yaml`), so there
+  is no runtime draw and no seed on the result.
+- **MMLU-Pro** (12,032 questions, 3–10 options over 14 categories): `language` is the question's
+  **category** (e.g. `biology`) and `exerciseName` the `question_id` (e.g. `3017`). The pool is the
+  full pinned test split; nothing is drawn or shuffled at run time.
+- **AIME** (1,020 integer-answer problems, years 1983–2025, AIME I/II sittings): `language` is the
+  **year** (e.g. `2023`) and `exerciseName` the problem id (e.g. `2023-i01`).
+
+The QA categories are excluded from scoring and compare (via `AgentResult::is_qa()`, which covers the
+four QA categories `mmlu`/`gpqa`/`mmlupro`/`aime`); each has its own ranking page (`/gpqa`, `/mmlupro`,
+`/aime`) with Wilson 95% confidence intervals. Their result fields are the additive `qa_*` family
+described under [QA fields](#qa-fields-gpqa-mmlupro-aime).
+
 ### Example
 
 ```
@@ -162,7 +193,7 @@ timestamps) still deserialize unchanged. Nothing here is written on non-MMLU res
 
 | Field | Type | Notes |
 |---|---|---|
-| `category` | string | `"polyglot"` (default) for the Exercism set; also `"aoc2015"`, `"sweb"`, `"mmlu"`. Non-default categories are namespaced under their own subdirectory (see [Categories](#categories)). The parser also accepts the legacy alias `"hendrycks"` for `"mmlu"` |
+| `category` | string | `"polyglot"` (default) for the Exercism set; also `"aoc2015"`, `"sweb"`, `"mmlu"`, `"gpqa"`, `"mmlupro"`, `"aime"`. Non-default categories are namespaced under their own subdirectory (see [Categories](#categories)). The lenient parser also accepts parse-only aliases — `"hendrycks"` for `"mmlu"`, `"gpqa-diamond"` for `"gpqa"`, `"mmlu-pro"`/`"mmlu_pro"` for `"mmlupro"` — which are never the serde wire format |
 | `mmlu_seed` | int or absent | The seed the stratified draw that produced this question was recorded under, so a run is reproducible from the result alone. Absent on every result written before this field existed and on non-MMLU results |
 | `mmlu_shots` | int or absent | Number of few-shot exemplars the prompt carried (`0` zero-shot, `5` five-shot). Absent as above |
 | `mmlu_graded` | bool or absent | Whether this result carries a grading verdict: `true` for a graded answer (correct or graded wrong), `false` for a result explicitly marked ungraded. The MMLU ranking treats `false` as "no verdict" and excludes it; `null`/absent (legacy or non-MMLU) is not retroactively ungraded |
@@ -176,6 +207,31 @@ The verdict is the only MMLU content that may leave the executor: `output` holds
 (`<question_id>: correct (LETTER)`, `<question_id>: wrong (answered X, expected Y)`, or an unparseable-reply
 note), and no prompt or raw model reply is stored as the verdict — not in the result file, the session output,
 or the logs.
+
+### QA fields (gpqa, mmlupro, aime)
+
+The additive counterparts of the MMLU fields for the three further QA categories. Every one is
+`Option<T>` with a serde `default` and `skip_serializing_if = "Option::is_none"`, so result files
+written before them — and every non-QA result — deserialize unchanged. MMLU keeps its own
+`mmlu_graded`/`mmlu_shots`/`mmlu_seed` fields; these are not shared with it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `qa_graded` | bool or absent | Whether this result carries a grading verdict — the additive counterpart of `mmlu_graded`, same semantics: `true` for a graded answer (correct or graded wrong), `false` for a result explicitly marked ungraded (the ranking treats it as "no verdict" and excludes it), absent on non-QA results and on results written before the field existed |
+| `qa_shots` | int or absent | Few-shot exemplars the prompt carried. MMLU-Pro records the shots mode the run used — `0` (zero-shot CoT) or `5` (five-shot CoT with the question's category's validation-split exemplars). GPQA and AIME always sample nothing and record `0` |
+| `qa_seed` | int or absent | The seed a stratified draw was recorded under, the counterpart of `mmlu_seed`. No QA category records one today: nothing is drawn or shuffled at run time (GPQA's choice shuffle is frozen at build time, pinned in `qa.lock.yaml`), so every current result leaves this field absent |
+| `qa_year` | int or absent | AIME only: the competition year the problem belongs to (1983–2025) |
+| `qa_part` | string or absent | AIME only: the sitting the problem belongs to — `"AIME I"` or `"AIME II"` from 2000, `"single_sitting"` for the pre-2000 single-sitting years |
+
+Per category, on a graded result:
+
+| Field | GPQA | MMLU-Pro | AIME |
+|---|---|---|---|
+| `qa_graded` | `true` | `true` | `true` |
+| `qa_shots` | `0` | the run's shots mode (`0` or `5`) | `0` |
+| `qa_seed` | absent | absent | absent |
+| `qa_year` | absent | absent | the problem's year |
+| `qa_part` | absent | absent | `"AIME I"` / `"AIME II"` / `"single_sitting"` |
 
 ### Timing fields
 

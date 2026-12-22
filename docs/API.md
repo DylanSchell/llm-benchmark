@@ -42,6 +42,12 @@ Every route, in router order.
 | GET | `/run-sweb` | `run_sweb_form` | Form to schedule SWE-bench Lite runs |
 | GET | `/mmlu` | `mmlu_dashboard` | MMLU accuracy ranking: models ranked by accuracy over distinct completed questions, Wilson 95% CI, 100-question eligibility floor |
 | GET | `/run/mmlu` | `run_mmlu_form` | Form to schedule MMLU runs |
+| GET | `/gpqa` | `qa_dashboard` | GPQA Diamond accuracy ranking: accuracy over distinct completed questions, Wilson 95% CI, per-domain breakdown (Biology/Chemistry/Physics), 100-question eligibility floor |
+| GET | `/run/gpqa` | `run_gpqa_form` | Form to schedule GPQA runs |
+| GET | `/mmlupro` | `mmlupro_dashboard` | MMLU-Pro accuracy ranking: accuracy over distinct completed questions, Wilson 95% CI, per-category breakdown (14 categories), 100-question eligibility floor |
+| GET | `/run/mmlupro` | `run_mmlupro_form` | Form to schedule MMLU-Pro runs |
+| GET | `/aime` | `aime_dashboard` | AIME accuracy ranking: accuracy over distinct completed problems, Wilson 95% CI overall and per competition year, 100-question eligibility floor |
+| GET | `/run/aime` | `run_aime_form` | Form to schedule AIME runs |
 | GET | `/benchmark/{id}` | `view_benchmark` | Live view of one session, including its SSE stream |
 | GET | `/test` | `test_page` | Test/scratch page |
 | GET | `/results` | `results_page` | Results browser. Paginated (200 rows/page, `?page=`) and sorted server-side (`?sort=timestamp\|agent\|model\|category\|language\|exercise\|duration\|model_time\|tool_time\|grading\|success\|tokens\|tps&order=asc\|desc`); sort and pagination links preserve the active filters |
@@ -167,6 +173,73 @@ are excluded; a model needs `min_questions` (100) distinct completed questions t
 floor it is listed with `eligible: false` and `rank: null` ("insufficient data"). Rank order is accuracy
 descending, then question count descending, then model name. MMLU stays out of `/scoring` and `/compare`.
 
+### QA benchmark categories (GPQA Diamond, MMLU-Pro, AIME)
+
+Three further correctness-only categories join MMLU on the same direct path: **GPQA Diamond** (198
+graduate-level multiple-choice questions, A–D), **MMLU-Pro** (12,032 questions over 14 categories, 3–10
+options) and **AIME 1983–2025** (1,020 competition-math problems with integer answers). Like MMLU they are
+answered by direct host-side chat-completions calls — no agent, no Docker/sandbox — under the synthetic
+`direct` agent (`agent = direct`, results under `results/direct-{model}/{category}/`), graded inline and
+deterministically, and excluded from `/scoring` and `/compare` (the `AgentResult::is_qa()` exclusion, a
+strict superset of MMLU's old one). Their serde category strings are `gpqa` / `mmlupro` / `aime`; the
+lenient parser also accepts the parse-only aliases `gpqa-diamond`, `mmlu-pro` and `mmlu_pro`.
+
+| Method | Path | Handler | Returns |
+|---|---|---|---|
+| GET | `/gpqa` | `qa_dashboard` | GPQA Diamond accuracy ranking page |
+| GET | `/api/gpqa-ranking` | `get_gpqa_ranking` | `GpqaRankingResponse` (below) |
+| GET | `/run/gpqa` | `run_gpqa_form` | GPQA run form (page) |
+| POST | `/api/gpqa/queue/schedule` | `schedule_gpqa` | `{status, count, parallelism, items}` |
+| GET | `/mmlupro` | `mmlupro_dashboard` | MMLU-Pro accuracy ranking page |
+| GET | `/api/mmlupro-ranking` | `get_mmlupro_ranking` | `MmluProRankingResponse` (below) |
+| GET | `/run/mmlupro` | `run_mmlupro_form` | MMLU-Pro run form (page) |
+| POST | `/api/mmlupro/queue/schedule` | `schedule_mmlupro` | `{status, count, shots, parallelism, items}` |
+| GET | `/aime` | `aime_dashboard` | AIME accuracy ranking page |
+| GET | `/api/aime-ranking` | `get_aime_ranking` | `AimeRankingResponse` (below) |
+| GET | `/run/aime` | `run_aime_form` | AIME run form (page) |
+| POST | `/api/aime/queue/schedule` | `schedule_aime` | `{status, count, years, parallelism, items}` |
+
+The schedule endpoints accept a form **or** JSON body with `model` (required — the only question-set
+selector; there is no agent or thinking-level choice), an optional `parallelism` override (blank or absent
+inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped
+semaphore, which may exceed the global limit) and `retry` (`false`, the default, skips questions that
+already have a successful result or a pending queue item; `true` re-runs them). Per category:
+
+- `/api/gpqa/queue/schedule` queues one item per question of the **full** embedded pool (198): no `n`, no
+  shots and no seed — the choice shuffle is frozen at build time (pinned in `qa.lock.yaml`), so the
+  response carries no seed key.
+- `/api/mmlupro/queue/schedule` additionally accepts a `shots` field — exactly `0` (zero-shot CoT) or `5`
+  (five-shot CoT with the question's category's validation-split exemplars); no other value is accepted or
+  clamped, and the default is `5` — and the optional **`?sample_n=N`** query parameter: absent (or blank)
+  schedules the FULL embedded pool (12,032); a whole number `n` schedules a stratified sample of `n`
+  questions spanning the 14 categories at a fixed seed, so the same `sample_n` always draws the same
+  subset (clamped to the pool size). Malformed values get the endpoint's JSON error.
+- `/api/aime/queue/schedule` additionally accepts the optional **`?years=YYYY,YYYY`** query parameter:
+  absent (or blank) schedules the FULL embedded pool (all 1,020 problems, every year 1983–2025); a
+  comma-separated list of 4-digit competition years schedules exactly the problems in those years — a pure
+  membership filter over the pool's deterministic order, no sampling and no seed; a year not in the pool
+  contributes nothing. The response echoes the parsed filter (`years`, `null` = the full pool). The year
+  subset is API-only for now — the run form deliberately has no year selector, mirroring MMLU-Pro's
+  API-only `sample_n`.
+
+As for MMLU, validation errors return `{"status": "error", "error": "…"}` with an HTTP 200, naming the
+field and the accepted values; none of the three success responses carries a `seed` key (no QA category
+has a runtime seed).
+
+The three ranking APIs return `{models, min_questions, ranked_count, insufficient_count}` with the same
+semantics as `/api/mmlu-ranking`: only the category's own results participate; a question a model ran more
+than once counts once and the newest saved run wins; results explicitly marked ungraded (`qa_graded =
+false`) are excluded; a model needs `min_questions` (100) distinct completed questions to be ranked at
+all. Each model row carries `questions`, `correct`, `accuracy`, the Wilson 95% `ci_lower`/`ci_upper`,
+`eligible`, `rank`, and a per-group breakdown: GPQA `domains` (Biology/Chemistry/Physics — point estimates
+only), MMLU-Pro `categories` (the 14 categories, each row with its own Wilson 95% CI) and AIME `years`
+(each year row with its own Wilson 95% CI, since a year holds only 12–30 problems). The pages also carry
+the dataset provenance/attribution notes: GPQA's choice-order provenance (the build-time-frozen shuffle
+seed; the dataset itself is CC-BY-4.0 data, recorded in `qa.lock.yaml`), MMLU-Pro's MIT license with the
+binding **stemez attribution caveat** surfaced distinctly on the page (the stemez bucket — 4,083 of the
+12,032 questions — originates from the STEMZ collection), and AIME's MAA/AoPS copyright (**research/
+internal use only, not for redistribution**).
+
 ### Results
 
 | Method | Path | Handler | Returns |
@@ -193,7 +266,9 @@ descending, then question count descending, then model name. MMLU stays out of `
 | GET | `/api/model-scores` | `get_model_scores` | `{"scores": […], "filters": {…}}` |
 
 Both accept `language`, `agent`, `quick` and `category` filters. `category` is
-`exercism` (default), `aoc2015`, or `sweb`; categories never mix. The expected-set
+`exercism` (default), `aoc2015`, or `sweb`; categories never mix. QA-category results (`mmlu`, `gpqa`,
+`mmlupro`, `aime`) are excluded from every scoring view via `AgentResult::is_qa()` — correctness-only
+benchmarks rank on their own accuracy pages instead. The expected-set
 denominator is per category: the Exercism exercise set, the 25 AoC 2015 days, or the
 323 SWE-bench Lite instances minus the known-broken `pyvista__pyvista-4315` (not graded).
 `quick` is an Exercism subset and is ignored in the other categories. `/api/model-scores` returns models already in

@@ -60,7 +60,9 @@ The runner image is built and versioned independently of the binaries; see
 | `crates/benchmark-exercises-build` | Build-time exercise assembler | fetch, prune, lock, verify |
 | `crates/benchmark-sweb` | Embedded SWE-bench Lite bundle | `EmbeddedSource` (`rust-embed`), `build.rs` |
 | `crates/benchmark-sweb-build` | Build-time SWE-bench Lite assembler | fetch from `TASKS_REF`, lock, verify |
-| `crates/benchmark-mmlu` | Embedded MMLU question pool | frozen `cais/mmlu` test/dev splits (committed JSONL), prompt builder, answer parser, seeded stratified sampler |
+| `crates/benchmark-mmlu` | Embedded MMLU question pool | frozen `cais/mmlu` test/dev splits (committed JSONL); re-exports the generalized QA machinery from `benchmark-qa` unchanged |
+| `crates/benchmark-qa` | Embedded QA dataset bundle + runtime machinery | GPQA/MMLU-Pro/AIME pools (`rust-embed`), `QaItem` dispatch, prompt builders, letter + integer grading, seeded RNG and stratified sampler (generalized out of `benchmark-mmlu`) |
+| `crates/benchmark-qa-build` | Build-time QA dataset sourcing | pin lock model (`qa.lock.yaml`), verified curl downloads, GPQA/MMLU-Pro/AIME converters, sha256 verification, `repin` tool |
 | `benchmark-reporter` | Markdown report generator | `ReportArgs` |
 | `benchmark-token-report` | Token statistics report | `TokenReportArgs` |
 
@@ -82,7 +84,8 @@ AppState (routes/mod.rs)
 └── metrics: Metrics                Prometheus counters (metrics.rs)
 
 models/     session.rs, queue.rs, queue_item.rs, status.rs
-routes/     benchmark.rs, compare.rs, exercise.rs, mmlu.rs, queue.rs, result.rs, results.rs, scoring.rs, sweb.rs
+routes/     benchmark.rs, compare.rs, exercise.rs, mmlu.rs, qa.rs, mmlupro.rs, aime.rs,
+            aoc.rs, queue.rs, result.rs, results.rs, scoring.rs, sweb.rs
 services/   session_manager.rs, benchmark_executor.rs, queue_processor.rs,
             result_service.rs, benchmark_service.rs
 assets.rs   templates + static files embedded with rust-embed
@@ -120,7 +123,7 @@ benchmark-web/src/
   routes/                  # one module per feature area
   services/                # session_manager, benchmark_executor, queue_processor,
                            # result_service/, benchmark_service
-    result_service/        # mod.rs (types + cache), load.rs, query.rs, mmlu.rs,
+    result_service/        # mod.rs (types + cache), load.rs, query.rs, mmlu.rs, qa.rs,
                            # statistics.rs, scoring.rs, trace.rs
   cluster/                 # mod.rs (PodSandbox/Factory), job.rs (Job manifest),
                            # exec.rs (kube exec), tar.rs (workspace sync)
@@ -156,9 +159,20 @@ crates/benchmark-exercises-build/ # fetch + prune + lock + verify
 crates/benchmark-sweb/            # rust-embed over the staged SWE-bench Lite bundle
 crates/benchmark-sweb-build/      # fetch from TASKS_REF + lock + verify
 crates/benchmark-mmlu/            # frozen MMLU test/dev splits — committed JSONL, embedded with include_str!
-  lib.rs                         # question model, prompt builder, answer parser, seeded stratified sampler
+  lib.rs                         # question model; re-exports the generalized QA machinery
+                                  # (SeededRng, stratified_sample, parse_answer, build_prompt, …)
+                                  # from benchmark-qa unchanged
   dataset.rs                     # embedded JSONL loading, pool accessors, few-shot exemplars
   data/                          # test.jsonl / dev.jsonl + manifest.json (sha256 provenance)
+crates/benchmark-qa/              # QA dataset bundle + runtime machinery (GPQA/MMLU-Pro/AIME)
+  lib.rs                         # QaPoolItem/QaItem traits, prompt builders, letter + integer
+                                  # grading, seeded RNG, stratified sampler — generalized out of
+                                  # benchmark-mmlu; MMLU re-exports everything (one-way dependency)
+  gpqa.rs / mmlupro.rs / aime.rs # per-category pools (rust-embed over target/qa-bundle) + prompt renderers
+  build.rs                       # fetch/verify/convert pipeline against qa.lock.yaml, staged under
+                                  # target/qa-bundle (third-party dataset content never committed)
+crates/benchmark-qa-build/        # build-time dataset sourcing: pin lock (qa.lock.yaml), verified
+                                  # curl downloads, per-dataset converters, sha256 verification, repin
 ```
 
 Everything under `target/exercises-bundle/` is generated; third-party exercise content is never
@@ -273,6 +287,49 @@ and produces false positives, so runs must reach the pinned stand-in. `benchmark
 resolves its address once at startup by a host-side DNS lookup of `docker.httpbin.resolve_from`
 (`httpbin.schell.io`) and never hardcodes it; the mapping is a `docker run --add-host <host>:<addr>`
 flag locally and a pod `hostAliases` entry in cluster mode. Injected always (not category-gated).
+
+### QA benchmark categories (GPQA Diamond, MMLU-Pro, AIME)
+
+GPQA Diamond (`Category::Gpqa`, serde `"gpqa"`), MMLU-Pro (`Category::MmluPro`, serde `"mmlupro"`) and
+AIME (`Category::Aime`, serde `"aime"`) are three further correctness-only categories on the same direct
+path as MMLU; the lenient parser also accepts the parse-only aliases `gpqa-diamond`, `mmlu-pro` and
+`mmlu_pro`. Queue items carry `category` and `agent_name = direct` (`QA_AGENT`), and
+`BenchmarkExecutor::execute_qa` dispatches the four QA categories to their own paths
+(`execute_qa_mmlu`/`execute_qa_gpqa`/`execute_qa_mmlupro`/`execute_qa_aime`). Like MMLU they never enter
+`ExerciseRunner`, Docker or the sandbox: each question is answered with a direct, host-side
+`POST {inference_endpoint}/chat/completions` (`benchmark-core/src/mmlu_client.rs` — bounded retries,
+cancellation-aware) built by `MmluClient::from_qa_config`, whose per-request timeout reads
+`qa.request_timeout_secs` (the MMLU path keeps `mmlu.request_timeout_secs`), and graded inline and
+deterministically by `benchmark_qa::grade` — the letter family for GPQA and MMLU-Pro, the integer family
+for AIME (an unparseable reply counts as wrong). Results are saved under `results/direct-{model}/{category}/`
+and carry the additive `qa_*` fields (`docs/RESULT_FORMAT.md`).
+
+The datasets are sourced at **build time**, never committed: `benchmark-qa`'s `build.rs` loads the pin lock
+(`qa.lock.yaml`), fetches each locked artifact with verified `curl` downloads, decrypts/converts it (GPQA:
+the password-protected ZipCrypto `dataset.zip` → CSV → frozen-shuffle JSONL; MMLU-Pro: the pinned parquet
+splits → test-pool + validation-exemplar JSONL; AIME: the pinned parquet → pool JSONL, 15 truncated rows
+excluded per the lock), sha256-verifies every stage against the lock, and stages the result under
+`target/qa-bundle`, which `rust-embed` embeds (one bundle, three pools). A build never rewrites the lock:
+pin drift is a hard error carrying a re-pin instruction, and only the `repin` binary
+(`cargo run -p benchmark-qa-build --bin repin`) writes it, after every pin verifies.
+
+The runtime machinery lives in `benchmark-qa`, generalized out of `benchmark-mmlu` (seeded RNG,
+stratified sampler, letter/integer parsers, prompt builders, and the category-parameterized `QaItem` +
+`qa_build_prompt` + `grade` dispatch surface). The dependency is **one-way: `benchmark-mmlu` →
+`benchmark-qa`** — the MMLU crate re-exports the moved items unchanged, so every existing MMLU call site
+keeps working, and `benchmark-qa` depends on neither `benchmark-mmlu` nor any web/execution crate.
+
+Scheduling differs per category (all through the batch-scoped concurrency lane MMLU introduced): GPQA
+queues the full embedded 198 (no sampling — the choice shuffle is frozen at build time); MMLU-Pro queues
+the full embedded 12,032 by default, with an optional stratified subset via `?sample_n=N` at a fixed seed
+and a 0/5-shot CoT mode; AIME queues the full embedded 1,020, with an optional pure membership filter on
+the competition year via `?years=YYYY,YYYY` (no sampling, no seed).
+
+The three categories stay out of the other measurement views exactly like MMLU — `/scoring` and `/compare`
+exclude all four QA categories through `AgentResult::is_qa()` — and each ranks on its own page (`/gpqa`,
+`/mmlupro`, `/aime`), served by the generic QA ranking (`result_service/qa.rs`): accuracy over distinct
+completed questions, newest saved run wins, Wilson 95% CIs and a 100-question eligibility floor, with
+per-group breakdowns (GPQA domains, MMLU-Pro categories, AIME years).
 
 ### Endpoint resolution
 

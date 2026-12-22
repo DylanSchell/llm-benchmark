@@ -408,6 +408,28 @@ and is never queued or scored — so loading and sampling the questions needs no
 - **Out of the other views:** MMLU is correctness-only and stays out of `/scoring` and `/compare`, which keep
   their speed/token and side-by-side measurements.
 
+### QA benchmark categories (GPQA Diamond, MMLU-Pro, AIME)
+
+Three further **correctness-only** accuracy benchmarks run on the same direct path as MMLU — direct,
+host-side chat-completions calls under the synthetic `direct` agent, no agent CLI and no Docker — and are
+graded inline and deterministically (an unparseable reply counts as wrong):
+
+- **GPQA Diamond** (`category = "gpqa"`): 198 graduate-level multiple-choice questions (A–D) across
+  Biology, Chemistry and Physics; the choice shuffle is frozen at build time. Dashboard ranking page
+  **`/gpqa`**, run form **`/run/gpqa`**.
+- **MMLU-Pro** (`category = "mmlupro"`): 12,032 questions over 14 categories with 3–10 options, run in
+  zero-shot or five-shot CoT mode (the run form picks). Dashboard ranking page **`/mmlupro`**, run form
+  **`/run/mmlupro`**; an optional stratified subset (`?sample_n=N`) is schedulable via the API.
+- **AIME 1983–2025** (`category = "aime"`): 1,020 competition-math problems with integer answers (MAA
+  material — research/internal use only). Dashboard ranking page **`/aime`**, run form **`/run/aime`**;
+  an optional year subset (`?years=YYYY,YYYY`) is schedulable via the API.
+
+Results are isolated under `results/direct-{model}/gpqa/`, `results/direct-{model}/mmlupro/` and
+`results/direct-{model}/aime/`. Each category ranks on its own accuracy page — Wilson 95% confidence
+intervals, a 100-question eligibility floor — and stays out of `/scoring` and `/compare`. Like MMLU they
+need `inference_endpoint` (plus `api_key` when the server checks it); their per-request timeout is
+`qa.request_timeout_secs` (default 300), separate from `mmlu.request_timeout_secs`.
+
 ---
 
 ## Configuration Reference
@@ -422,6 +444,7 @@ and is never queued or scored — so loading and sampling the questions needs no
 | `api_key` | string | — | Bearer token sent to `inference_endpoint` |
 | `model_load_timeout_secs` | int | `600` | How long to wait for the model under test to be loaded before an exercise starts (minimum 120). See [Keeping the model loaded](#keeping-the-model-loaded) |
 | `mmlu.request_timeout_secs` | int | `300` | Timeout in seconds for a single MMLU chat-completions request. MMLU runs are host-side, seconds-scale calls, so they get their own budget instead of `docker.timeout` |
+| `qa.request_timeout_secs` | int | `300` | Timeout in seconds for a single chat-completions request for the QA categories (gpqa, mmlupro, aime) — separate from `mmlu.request_timeout_secs` |
 | `docker.image` | string | `ghcr.io/dylanschell/llm-benchmark-runner:latest` | Runner image |
 | `docker.work_dir` | string | `/workspace` | Working directory inside the container |
 | `docker.timeout` | int | `300` | Per-exercise container timeout in seconds (minimum 10). Does **not** include pulling the image |

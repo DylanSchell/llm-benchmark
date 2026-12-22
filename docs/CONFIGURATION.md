@@ -264,7 +264,10 @@ be its HTTPS address (e.g. `https://llama-swap.schell.io/v1`) — plain HTTP mus
 
 The three QA categories beyond MMLU run through the same direct chat-completions path, but with their
 own timeout budget: AIME CoT replies on reasoning models can run long, so the knob exists per the
-"never hardcode a configured value" rule. `mmlu.request_timeout_secs` stays MMLU-only; the endpoint is
+"never hardcode a configured value" rule. It is the **live** knob for those categories: their execution
+paths build their client via `MmluClient::from_qa_config`, which reads `qa.request_timeout_secs` —
+raising or lowering it in `config.yaml` changes the per-request timeout for gpqa/mmlupro/aime runs.
+`mmlu.request_timeout_secs` stays MMLU-only (the MMLU path keeps reading it); the endpoint is
 `inference_endpoint` (+ `api_key`) as for MMLU.
 
 ### `output`
