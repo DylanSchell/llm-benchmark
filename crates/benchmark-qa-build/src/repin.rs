@@ -15,6 +15,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+use crate::aime;
 use crate::download::fetch_artifact;
 use crate::gpqa;
 use crate::lock::{DatasetLock, QaLock, LOCK_VERSION};
@@ -24,11 +25,13 @@ use crate::verify::{verify_sha256, verify_sha256_and_bytes};
 /// The pipeline tallies [`stage_dataset`] returns, generalized across datasets:
 ///
 /// * `questions` — the primary embedded-pool size (gpqa: 198; mmlupro: the test
-///   split's 12,032);
+///   split's 12,032; aime: the 1,020 shipped after the truncation exclusion);
 /// * `groups` — group tallies folded into the lock's `groups` (gpqa:
-///   `domains`/`subdomains`; mmlupro: `categories`/`sources`);
+///   `domains`/`subdomains`; mmlupro: `categories`/`sources`; aime:
+///   `years`/`parts`/`excluded`);
 /// * `counts` — extra whole-dataset counts folded into the lock's `counts`
-///   (mmlupro: `validation_questions`, `validation_parquet_bytes`).
+///   (mmlupro: `validation_questions`, `validation_parquet_bytes`; aime:
+///   `raw_rows`, `excluded_rows`).
 #[derive(Debug, Clone, Default)]
 pub struct StageStats {
     /// Primary question count (the embedded pool size).
@@ -53,6 +56,7 @@ pub fn stage_dataset(
     match name {
         gpqa::DATASET => stage_gpqa(entry, cache_root, bundle_root, offline),
         mmlupro::DATASET => stage_mmlupro(entry, cache_root, bundle_root, offline),
+        aime::DATASET => stage_aime(entry, cache_root, bundle_root, offline),
         other => bail!(
             "no sourcing pipeline is registered for dataset `{other}`; add one in \
              benchmark-qa-build before pinning it in qa.lock.yaml"
@@ -224,6 +228,67 @@ fn stage_mmlupro(
 
     Ok(StageStats {
         questions: test_stats.questions,
+        groups,
+        counts,
+    })
+}
+
+/// Sources the AIME dataset end-to-end: fetch + verify the train parquet
+/// (layer 1), decode + convert (layer 2 — the 15-row truncation exclusion,
+/// part normalization, id assignment, trim policy), and verify the staged
+/// JSONL. Returns the tallies for the lock (shipped/raw/excluded counts,
+/// per-year and per-part coverage, the exclusion list keyed by id).
+fn stage_aime(
+    entry: &DatasetLock,
+    cache_root: &Path,
+    bundle_root: &Path,
+    offline: bool,
+) -> Result<StageStats> {
+    let converter = entry
+        .converter
+        .as_ref()
+        .context("aime lock entry is missing the `converter` block")?;
+    if converter.version != 1 {
+        bail!(
+            "aime lock entry pins converter version {}, but this build implements version 1",
+            converter.version
+        );
+    }
+
+    let cache_dir = cache_root.join(aime::DATASET);
+    let bundle_dir = bundle_root.join(aime::DATASET);
+    fs::create_dir_all(&cache_dir).with_context(|| format!("creating {}", cache_dir.display()))?;
+    fs::create_dir_all(&bundle_dir)
+        .with_context(|| format!("creating {}", bundle_dir.display()))?;
+
+    // Layer 1: fetch + verify the parquet (the artifact pin).
+    let url = aime::artifact_url(&entry.source, &entry.artifact.path)?;
+    let fetched = fetch_artifact(&url, &cache_dir, aime::CACHE_NAME, offline)
+        .with_context(|| format!("fetching aime artifact {}", entry.artifact.path))?;
+    verify_sha256_and_bytes(
+        &fetched.path,
+        &entry.artifact.sha256,
+        entry.artifact.bytes,
+        &format!("aime parquet `{}`", entry.artifact.path),
+    )?;
+
+    // Layer 2: decode + convert, then verify the staged JSONL.
+    let rows = aime::decode_parquet(&fetched.path).context("decoding aime parquet")?;
+    let jsonl_path = bundle_dir.join(aime::JSONL_STAGE_NAME);
+    let stats = aime::convert(&rows, &jsonl_path).context("converting aime parquet to JSONL")?;
+    let jsonl_pin = aime::staged_pin(entry, "jsonl")?;
+    verify_sha256(&jsonl_path, &jsonl_pin.sha256, "aime converted JSONL")?;
+
+    let mut groups = BTreeMap::new();
+    groups.insert("years".to_string(), stats.years);
+    groups.insert("parts".to_string(), stats.parts);
+    groups.insert("excluded".to_string(), stats.excluded);
+    let mut counts = BTreeMap::new();
+    counts.insert("raw_rows".to_string(), stats.raw_rows);
+    counts.insert("excluded_rows".to_string(), stats.excluded_rows);
+
+    Ok(StageStats {
+        questions: stats.questions,
         groups,
         counts,
     })

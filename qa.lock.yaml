@@ -7,6 +7,95 @@
 # with a re-pin instruction on drift. The lock is never rewritten automatically.
 version: 1
 datasets:
+  aime:
+    source:
+      repo: https://huggingface.co/datasets/Pandores/aime-1983-2025
+      revision: 8836c8d579b5b303336c0ce12b91288ee2a8b0cf
+    artifact:
+      path: data/train-00000-of-00001.parquet
+      sha256: 046308535b5fc06b501bd3311c7c5080eaaef00239e7069bb0181b73b88b2d63
+      bytes: 4755884
+    staged:
+      jsonl:
+        path: aime.jsonl
+        sha256: 029ea95d1766262d799b2085da9c2f594dd7691f6a9ef43f46ab4509030da563
+    counts:
+      excluded_rows: 15
+      questions: 1020
+      raw_rows: 1035
+    groups:
+      excluded:
+        1984-15: 1
+        1986-04: 1
+        1989-03: 1
+        1989-10: 1
+        1989-14: 1
+        1990-04: 1
+        1991-07: 1
+        1994-13: 1
+        2000-ii07: 1
+        2000-ii15: 1
+        2008-ii15: 1
+        2010-ii08: 1
+        2013-i02: 1
+        2023-i15: 1
+        2024-ii09: 1
+      parts:
+        AIME I: 388
+        AIME II: 385
+        single_sitting: 247
+      years:
+        '1983': 15
+        '1984': 14
+        '1985': 15
+        '1986': 14
+        '1987': 15
+        '1988': 15
+        '1989': 12
+        '1990': 14
+        '1991': 14
+        '1992': 15
+        '1993': 15
+        '1994': 14
+        '1995': 15
+        '1996': 15
+        '1997': 15
+        '1998': 15
+        '1999': 15
+        '2000': 28
+        '2001': 30
+        '2002': 30
+        '2003': 30
+        '2004': 30
+        '2005': 30
+        '2006': 30
+        '2007': 30
+        '2008': 29
+        '2009': 30
+        '2010': 29
+        '2011': 30
+        '2012': 30
+        '2013': 29
+        '2014': 30
+        '2015': 30
+        '2016': 30
+        '2017': 30
+        '2018': 30
+        '2019': 30
+        '2020': 30
+        '2021': 30
+        '2022': 30
+        '2023': 29
+        '2024': 29
+        '2025': 30
+    license:
+      code: none
+      data: none
+      attribution: 'AIME problems are property of the Mathematical Association of America (MAA); there is no open license. The pinned dataset (Pandores/aime-1983-2025) declares NO license tag; its card states the content derives from the AoPS Wiki "AIME Problems and Solutions" page and directs readers to check the AoPS Wiki official terms; AoPS states the problems are copyrighted © by MAA. Research/internal use only; not for redistribution. 15 truncated statements excluded per operator decision (2026-12-21); the exclusion list pins under groups.excluded, keyed by the id the row would have had; shipped denominator 1,020 of 1,035 raw rows. Conversion trims the trailing "==Video Solution" marker (2024 AIME I #5) and trailing whitespace (50 rows); the 51 rows with intact [asy] figure code are preserved verbatim.'
+    id_scheme: '{year}-{index:02} pre-2000 single-sitting; {year}-i{index:02} (AIME I) / {year}-ii{index:02} (AIME II) from 2000'
+    converter:
+      version: 1
+      shuffle_seed: 20261221
   gpqa:
     source:
       repo: https://github.com/idavidrein/gpqa

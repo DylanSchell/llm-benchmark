@@ -2,9 +2,8 @@
 //!
 //! This crate is the build-time half of the QA categories: it owns the pin
 //! lock (`qa.lock.yaml`), the verified download path (curl, sha256, fail on
-//! drift), the per-dataset converters (GPQA first; MMLU-Pro and AIME follow
-//! in later stages), and the `repin` tool that regenerates the lock
-//! deterministically from verified inputs.
+//! drift), the per-dataset converters (GPQA, MMLU-Pro, AIME), and the `repin`
+//! tool that regenerates the lock deterministically from verified inputs.
 //!
 //! # Design rules
 //!
@@ -21,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod aime;
 pub mod download;
 pub mod gpqa;
 pub mod lock;

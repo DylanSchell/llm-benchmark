@@ -11,8 +11,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::builder::{Int64Builder, ListBuilder, StringBuilder};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use benchmark_qa_build::aime::{self, EXCLUSIONS as AIME_EXCLUSIONS};
 use benchmark_qa_build::download::fetch_artifact;
 use benchmark_qa_build::gpqa::{self, convert_gpqa_csv, slugify};
 use benchmark_qa_build::lock::{
@@ -1227,4 +1228,430 @@ fn mmlupro_offline_cold_cache_fails_loudly_and_never_fetches() {
         files.is_empty(),
         "offline cold cache must never write a fetched or partial file: {files:?}"
     );
+}
+
+// =============================================================================
+// AIME: the pin gate, tamper-forced and offline (Task 12a)
+//
+// These mirror the MMLU-Pro pipeline tests above for the AIME stage
+// (`stage_aime`): synthesize an AIME-shaped parquet (the eight-column schema,
+// INCLUDING every row of the pinned 15-entry truncation-exclusion list — the
+// converter fails when an exclusion key vanishes) plus a few shipped rows,
+// derive the lock's layer-2 pins with the REAL converter, then force drift and
+// assert the gate fails loudly. The committed `qa.lock.yaml` is NEVER touched:
+// every fixture is a temp-copy/fixture lock, and the tamper assertions
+// double-check the failed run never rewrote the lock file.
+// =============================================================================
+
+/// One synthetic AIME parquet fixture row: (year, part, index, problem,
+/// answer, all_answers); the problem type is generic over the string shape so
+/// fixtures can mix literals and formatted strings.
+type AimeFixtureRow<'a, P> = (i64, Option<&'a str>, i64, P, i64, Vec<i64>);
+
+/// Synthesize an AIME-shaped parquet file (the eight-column schema, pinned
+/// column order) so the decode + convert + verify path is exercised
+/// hermetically. `part`/`note` are options so null-shape fixtures can be built.
+fn write_aime_parquet<P: AsRef<str>>(path: &Path, rows: &[AimeFixtureRow<'_, P>]) {
+    let year = Int64Array::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
+    let index = Int64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>());
+    let part = StringArray::from(rows.iter().map(|r| r.1).collect::<Vec<_>>());
+    let problem = StringArray::from(rows.iter().map(|r| r.3.as_ref()).collect::<Vec<_>>());
+    let mut sol_lb = ListBuilder::new(StringBuilder::new());
+    let mut aa_lb = ListBuilder::new(Int64Builder::new());
+    for r in rows {
+        // The converter never reads `solutions`; one entry per row keeps the
+        // fixture shape-true.
+        sol_lb.values().append_value("solution");
+        sol_lb.append(true);
+        for a in &r.5 {
+            aa_lb.values().append_value(*a);
+        }
+        aa_lb.append(true);
+    }
+    let solutions = sol_lb.finish();
+    let answer = Int64Array::from(rows.iter().map(|r| r.4).collect::<Vec<_>>());
+    let all_answers = aa_lb.finish();
+    let note = StringArray::from(
+        rows.iter()
+            .map(|_| Option::<&str>::None)
+            .collect::<Vec<_>>(),
+    );
+
+    let batch = RecordBatch::try_from_iter(vec![
+        ("year", Arc::new(year) as ArrayRef),
+        ("index", Arc::new(index) as ArrayRef),
+        ("part", Arc::new(part) as ArrayRef),
+        ("problem", Arc::new(problem) as ArrayRef),
+        ("solutions", Arc::new(solutions) as ArrayRef),
+        ("answer", Arc::new(answer) as ArrayRef),
+        ("all_answers", Arc::new(all_answers) as ArrayRef),
+        ("note", Arc::new(note) as ArrayRef),
+    ])
+    .expect("fixture RecordBatch builds");
+    let file = fs::File::create(path).expect("create fixture parquet");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("ArrowWriter opens");
+    writer.write(&batch).expect("write fixture batch");
+    writer.close().expect("close fixture parquet");
+}
+
+/// A complete AIME sourcing fixture: the parquet carries EVERY row of the
+/// pinned truncation-exclusion list (the converter requires each to match
+/// exactly one row) plus five shipped rows covering the id-scheme branches,
+/// the multi-answer acceptance, the video-tail trim and the trailing-newline
+/// trim. Layer-2 pins are derived with the REAL converter, exactly as a
+/// verified pipeline would.
+struct AimeFixture {
+    _tmp: tempfile::TempDir,
+    cache_root: PathBuf,
+    bundle_root: PathBuf,
+    lock_path: PathBuf,
+    lock: QaLock,
+    shipped: u64,
+}
+
+fn aime_fixture() -> AimeFixture {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // The 15 excluded rows, generated from the pinned exclusion list.
+    let mut rows: Vec<AimeFixtureRow<'static, String>> = AIME_EXCLUSIONS
+        .iter()
+        .map(|(year, part, index)| {
+            (
+                *year,
+                Some(*part),
+                *index,
+                format!("Truncated problem {year} {part} #{index}"),
+                42,
+                vec![42],
+            )
+        })
+        .collect();
+    // Five shipped rows: single-sitting, AIME I, the multi-answer problem,
+    // the video-tail shape, and the trailing-newline shape.
+    rows.push((
+        1983,
+        Some("AIME"),
+        1,
+        "Single-sitting problem".into(),
+        5,
+        vec![5],
+    ));
+    rows.push((
+        2025,
+        Some("AIME I"),
+        7,
+        "First sitting problem".into(),
+        12,
+        vec![12],
+    ));
+    rows.push((
+        2022,
+        Some("AIME II"),
+        8,
+        "Multi-answer problem".into(),
+        80,
+        vec![80, 81],
+    ));
+    rows.push((
+        2024,
+        Some("AIME I"),
+        5,
+        "Draw the figure. [asy] draw((0,0)--(1,1)); [/asy] ==Video Solution".into(),
+        3,
+        vec![3],
+    ));
+    rows.push((
+        2013,
+        Some("AIME I"),
+        14,
+        "Find $p+q+r+s$.\n".into(),
+        9,
+        vec![9],
+    ));
+
+    let cache_root = tmp.path().join("cache");
+    let bundle_root = tmp.path().join("bundle");
+    let cache_dir = cache_root.join(aime::DATASET);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let parquet = cache_dir.join(aime::CACHE_NAME);
+    write_aime_parquet(&parquet, &rows);
+
+    // Derive the layer-2 pin with the real decoder + converter, so the fixture
+    // lock is exactly what a verified pipeline would produce.
+    let decoded = aime::decode_parquet(&parquet).unwrap();
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let jsonl = scratch.join(aime::JSONL_STAGE_NAME);
+    let stats = aime::convert(&decoded, &jsonl).unwrap();
+    let jsonl_bytes = fs::read(&jsonl).unwrap();
+    assert_eq!(stats.raw_rows, 20);
+    assert_eq!(stats.excluded_rows, 15);
+    assert_eq!(stats.questions, 5);
+
+    let lock = QaLock {
+        version: benchmark_qa_build::lock::LOCK_VERSION,
+        datasets: BTreeMap::from([(
+            aime::DATASET.to_string(),
+            DatasetLock {
+                source: SourceLock {
+                    repo: aime::REPO.to_string(),
+                    revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                },
+                artifact: ArtifactLock {
+                    path: aime::PARQUET_PATH.to_string(),
+                    sha256: sha256_file(&parquet).unwrap(),
+                    bytes: fs::metadata(&parquet).unwrap().len(),
+                },
+                staged: BTreeMap::from([(
+                    "jsonl".to_string(),
+                    StagedFile {
+                        path: aime::JSONL_STAGE_NAME.to_string(),
+                        sha256: sha256_hex(&jsonl_bytes),
+                    },
+                )]),
+                counts: BTreeMap::from([
+                    ("questions".to_string(), stats.questions),
+                    ("raw_rows".to_string(), stats.raw_rows),
+                    ("excluded_rows".to_string(), stats.excluded_rows),
+                ]),
+                groups: BTreeMap::from([
+                    ("years".to_string(), stats.years),
+                    ("parts".to_string(), stats.parts),
+                    ("excluded".to_string(), stats.excluded),
+                ]),
+                license: LicenseLock {
+                    code: "none".to_string(),
+                    data: "none".to_string(),
+                    attribution: "AIME fixture (problems (c) MAA)".to_string(),
+                },
+                id_scheme: "{year}-{index:02} | {year}-i{index:02} | {year}-ii{index:02}"
+                    .to_string(),
+                converter: Some(ConverterLock {
+                    version: 1,
+                    shuffle_seed: SEED,
+                }),
+            },
+        )]),
+    };
+
+    let lock_path = tmp.path().join("qa.lock.yaml");
+    fs::write(&lock_path, lock.to_yaml().unwrap()).unwrap();
+
+    AimeFixture {
+        _tmp: tmp,
+        cache_root,
+        bundle_root,
+        lock_path,
+        lock,
+        shipped: stats.questions,
+    }
+}
+
+fn aime_repin_opts(fx: &AimeFixture) -> RepinOptions {
+    RepinOptions {
+        lock_path: fx.lock_path.clone(),
+        cache_root: fx.cache_root.clone(),
+        bundle_root: fx.bundle_root.clone(),
+        offline: true,
+    }
+}
+
+/// Baseline + OFFLINE warm-cache gate: `stage_dataset` on the aime entry with
+/// a warm cache and `offline = true` succeeds (the offline build path), and
+/// `repin` over the fixture is byte-stable and lands the converted JSONL in
+/// the bundle matching its pin.
+#[test]
+fn aime_offline_warm_cache_stages_successfully_and_repin_is_byte_stable() {
+    let fx = aime_fixture();
+
+    // Offline warm-cache pipeline: exit-0 equivalent, with the conversion
+    // tallies the lock records (20 raw -> 15 excluded -> 5 shipped).
+    let entry = fx.lock.datasets["aime"].clone();
+    let stats = stage_dataset("aime", &entry, &fx.cache_root, &fx.bundle_root, true).unwrap();
+    assert_eq!(stats.questions, fx.shipped);
+    assert_eq!(stats.counts["raw_rows"], 20);
+    assert_eq!(stats.counts["excluded_rows"], 15);
+    assert_eq!(stats.groups["excluded"].len(), 15);
+
+    // repin offline over unchanged inputs: byte-identical lock, both runs.
+    repin(&aime_repin_opts(&fx)).unwrap();
+    let after_first = fs::read(&fx.lock_path).unwrap();
+    repin(&aime_repin_opts(&fx)).unwrap();
+    let after_second = fs::read(&fx.lock_path).unwrap();
+    assert_eq!(
+        after_first, after_second,
+        "repin over unchanged inputs must be byte-identical"
+    );
+    assert_eq!(
+        QaLock::parse(std::str::from_utf8(&after_first).unwrap()).unwrap(),
+        fx.lock,
+        "repin must preserve pins and recompute identical tallies"
+    );
+
+    // The converted artifact landed in the bundle and matches its pin, with
+    // the shipped rows carrying the pinned record shape (year as String,
+    // single-sitting part null, multi-answer list intact).
+    let jsonl = fx
+        .bundle_root
+        .join(aime::DATASET)
+        .join(aime::JSONL_STAGE_NAME);
+    verify_sha256(
+        &jsonl,
+        &fx.lock.datasets["aime"].staged["jsonl"].sha256,
+        "aime converted JSONL",
+    )
+    .unwrap();
+    let records: Vec<serde_json::Value> = fs::read_to_string(&jsonl)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 5);
+    let by_id = |id: &str| {
+        records
+            .iter()
+            .find(|r| r["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("record `{id}` missing"))
+    };
+    assert!(by_id("1983-01")["part"].is_null());
+    assert_eq!(by_id("1983-01")["year"].as_str(), Some("1983"));
+    assert_eq!(by_id("2025-i07")["part"].as_str(), Some("AIME I"));
+    assert_eq!(
+        by_id("2022-ii08")["accepted_answers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        by_id("2024-i05")["problem"].as_str().unwrap(),
+        "Draw the figure. [asy] draw((0,0)--(1,1)); [/asy]"
+    );
+    assert_eq!(
+        by_id("2013-i14")["problem"].as_str().unwrap(),
+        "Find $p+q+r+s$."
+    );
+}
+
+/// The AIME mirror of the MMLU-Pro tamper gate: corrupt the layer-1 parquet
+/// sha in a temp lock COPY and assert the gate fails loudly with a re-pin
+/// instruction and NEVER silently uses drifted data — nor rewrites the lock.
+#[test]
+fn aime_tampered_parquet_pin_fails_and_leaves_lock_untouched() {
+    let fx = aime_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let sha = &mut tampered.datasets.get_mut("aime").unwrap().artifact.sha256;
+    flip_hex_digit(sha);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+    let tampered_bytes = fs::read(&fx.lock_path).unwrap();
+
+    let err = repin(&aime_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("repin"),
+        "tamper must fail with a re-pin instruction: {message}"
+    );
+    assert!(
+        message.contains("expected sha256"),
+        "tamper must report the digests: {message}"
+    );
+    assert!(
+        message.contains("aime parquet"),
+        "tamper must name the drifted artifact: {message}"
+    );
+    assert_eq!(
+        fs::read(&fx.lock_path).unwrap(),
+        tampered_bytes,
+        "a failed verification must never rewrite the lock"
+    );
+}
+
+/// Corrupt the layer-2 pin (the staged JSONL sha) in the fixture lock: the
+/// gate must still fail loudly — the converted output is re-derived and
+/// verified against the lock on EVERY build, so a tampered staged pin cannot
+/// pass.
+#[test]
+fn aime_tampered_jsonl_pin_fails_loudly() {
+    let fx = aime_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let sha = &mut tampered
+        .datasets
+        .get_mut("aime")
+        .unwrap()
+        .staged
+        .get_mut("jsonl")
+        .unwrap()
+        .sha256;
+    flip_hex_digit(sha);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+    let tampered_bytes = fs::read(&fx.lock_path).unwrap();
+
+    let err = repin(&aime_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("aime converted JSONL"),
+        "layer-2 tamper must name the drifted stage: {message}"
+    );
+    assert!(
+        message.contains("repin"),
+        "layer-2 tamper must carry a re-pin instruction: {message}"
+    );
+    assert_eq!(
+        fs::read(&fx.lock_path).unwrap(),
+        tampered_bytes,
+        "a failed verification must never rewrite the lock"
+    );
+}
+
+/// OFFLINE cold-cache gate: with `offline = true` and an EMPTY cache, the
+/// aime pipeline must fail loudly naming the offline env var — never silently
+/// fetch. The fixture repo points at a never-resolving dataset path so that,
+/// even if the offline gate regressed, no real data could be fetched.
+#[test]
+fn aime_offline_cold_cache_fails_loudly_and_never_fetches() {
+    let fx = aime_fixture();
+
+    let mut cold = fx.lock.clone();
+    cold.datasets.get_mut("aime").unwrap().source.repo =
+        "https://huggingface.co/datasets/fixture-never-real/aime".to_string();
+    let cold_lock_path = fx._tmp.path().join("cold.lock.yaml");
+    fs::write(&cold_lock_path, cold.to_yaml().unwrap()).unwrap();
+    let cold_cache = fx._tmp.path().join("cold-cache");
+
+    let entry = cold.datasets["aime"].clone();
+    let err = stage_dataset("aime", &entry, &cold_cache, &fx.bundle_root, true).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("LLM_BENCHMARK_QA_OFFLINE"),
+        "cold-cache offline must name the offline env var: {message}"
+    );
+    assert!(
+        message.contains("missing from the cache"),
+        "cold-cache offline must say the cache is empty: {message}"
+    );
+
+    // No silent fetch: nothing landed in the cache (no artifact, no `.part`).
+    let mut files = Vec::new();
+    walk_files(&cold_cache, &mut files);
+    assert!(
+        files.is_empty(),
+        "offline cold cache must never write a fetched or partial file: {files:?}"
+    );
+}
+
+/// Recursive file walk shared by the cold-cache gates.
+fn walk_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_files(&path, files);
+            } else {
+                files.push(path);
+            }
+        }
+    }
 }
