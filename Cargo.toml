@@ -120,6 +120,13 @@ md-5 = "0.10"
 # specifier for.
 zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
 csv = "1.4"
+# MMLU-Pro parquet sourcing (build-time). MINIMAL feature set, reading only: `arrow` enables the
+# parquet→arrow RecordBatch reader and `snap` is the SNAPPY decompressor (the pinned MMLU-Pro
+# parquet column chunks are all SNAPPY — verified at the pin gate). It pulls the arrow-array stack
+# transitively; `arrow-array` is declared directly only to name RecordBatch/array types (parquet
+# does not re-export them). The arrow stack's release-build cost is the CP3 measurement item.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+arrow-array = { version = "60", default-features = false }
 
 # Embedded exercise bundle
 rust-embed = "8"

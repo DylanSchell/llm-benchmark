@@ -9,15 +9,35 @@
 //! verified conversion, and rewrites the lock deterministically. Re-running
 //! it over unchanged inputs is byte-identical.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
 use crate::download::fetch_artifact;
-use crate::gpqa::{self, GpqaStats};
+use crate::gpqa;
 use crate::lock::{DatasetLock, QaLock, LOCK_VERSION};
+use crate::mmlupro;
 use crate::verify::{verify_sha256, verify_sha256_and_bytes};
+
+/// The pipeline tallies [`stage_dataset`] returns, generalized across datasets:
+///
+/// * `questions` — the primary embedded-pool size (gpqa: 198; mmlupro: the test
+///   split's 12,032);
+/// * `groups` — group tallies folded into the lock's `groups` (gpqa:
+///   `domains`/`subdomains`; mmlupro: `categories`/`sources`);
+/// * `counts` — extra whole-dataset counts folded into the lock's `counts`
+///   (mmlupro: `validation_questions`, `validation_parquet_bytes`).
+#[derive(Debug, Clone, Default)]
+pub struct StageStats {
+    /// Primary question count (the embedded pool size).
+    pub questions: u64,
+    /// Group tallies: group kind -> member name -> count.
+    pub groups: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Extra whole-dataset counts folded into the lock's `counts`.
+    pub counts: BTreeMap<String, u64>,
+}
 
 /// Sources one dataset end-to-end and verifies every pin against `entry`.
 ///
@@ -29,9 +49,10 @@ pub fn stage_dataset(
     cache_root: &Path,
     bundle_root: &Path,
     offline: bool,
-) -> Result<GpqaStats> {
+) -> Result<StageStats> {
     match name {
         gpqa::DATASET => stage_gpqa(entry, cache_root, bundle_root, offline),
+        mmlupro::DATASET => stage_mmlupro(entry, cache_root, bundle_root, offline),
         other => bail!(
             "no sourcing pipeline is registered for dataset `{other}`; add one in \
              benchmark-qa-build before pinning it in qa.lock.yaml"
@@ -44,7 +65,7 @@ fn stage_gpqa(
     cache_root: &Path,
     bundle_root: &Path,
     offline: bool,
-) -> Result<GpqaStats> {
+) -> Result<StageStats> {
     let converter = entry
         .converter
         .as_ref()
@@ -92,7 +113,120 @@ fn stage_gpqa(
         .context("converting gpqa CSV to JSONL")?;
     verify_sha256(&jsonl_path, &jsonl_pin.sha256, "gpqa converted JSONL")?;
 
-    Ok(stats)
+    Ok(StageStats {
+        questions: stats.questions,
+        groups: BTreeMap::from([
+            ("domains".to_string(), stats.domains),
+            ("subdomains".to_string(), stats.subdomains),
+        ]),
+        counts: BTreeMap::new(),
+    })
+}
+
+/// Sources the MMLU-Pro dataset end-to-end: fetch + verify BOTH parquet splits
+/// (layer 1), decode each, convert to the test-pool and validation-exemplar
+/// JSONL (layer 2), and verify both outputs. Returns the tallies for the lock.
+fn stage_mmlupro(
+    entry: &DatasetLock,
+    cache_root: &Path,
+    bundle_root: &Path,
+    offline: bool,
+) -> Result<StageStats> {
+    let converter = entry
+        .converter
+        .as_ref()
+        .context("mmlupro lock entry is missing the `converter` block")?;
+    if converter.version != 1 {
+        bail!(
+            "mmlupro lock entry pins converter version {}, but this build implements version 1",
+            converter.version
+        );
+    }
+
+    let cache_dir = cache_root.join(mmlupro::DATASET);
+    let bundle_dir = bundle_root.join(mmlupro::DATASET);
+    fs::create_dir_all(&cache_dir).with_context(|| format!("creating {}", cache_dir.display()))?;
+    fs::create_dir_all(&bundle_dir)
+        .with_context(|| format!("creating {}", bundle_dir.display()))?;
+
+    // Layer 1: fetch + verify the test parquet (the primary artifact pin).
+    let test_url = mmlupro::artifact_url(&entry.source, &entry.artifact.path)?;
+    let test_fetched = fetch_artifact(&test_url, &cache_dir, mmlupro::TEST_CACHE_NAME, offline)
+        .with_context(|| format!("fetching mmlupro test parquet {}", entry.artifact.path))?;
+    verify_sha256_and_bytes(
+        &test_fetched.path,
+        &entry.artifact.sha256,
+        entry.artifact.bytes,
+        &format!("mmlupro test parquet `{}`", entry.artifact.path),
+    )?;
+
+    // Layer 1: fetch + verify the validation parquet. Its sha256 is a staged pin
+    // and its byte count is pinned in `counts.validation_parquet_bytes` (the
+    // frozen `StagedFile` carries no bytes field, so the byte pin lives there).
+    let val_pin = mmlupro::staged_pin(entry, "validation_parquet")?;
+    let val_url = mmlupro::artifact_url(&entry.source, &val_pin.path)?;
+    let val_fetched = fetch_artifact(
+        &val_url,
+        &cache_dir,
+        mmlupro::VALIDATION_CACHE_NAME,
+        offline,
+    )
+    .with_context(|| format!("fetching mmlupro validation parquet {}", val_pin.path))?;
+    verify_sha256(
+        &val_fetched.path,
+        &val_pin.sha256,
+        "mmlupro validation parquet",
+    )?;
+    let val_bytes = fs::metadata(&val_fetched.path)
+        .with_context(|| format!("reading metadata of {}", val_fetched.path.display()))?
+        .len();
+    if let Some(pinned) = entry.counts.get("validation_parquet_bytes") {
+        if *pinned != val_bytes {
+            bail!(
+                "mmlupro validation parquet byte-count drift: the lock pins {pinned} bytes, \
+                 found {val_bytes}. This is drift: builds must fail and the lock is never \
+                 rewritten automatically. Re-pin deliberately with `cargo run -p \
+                 benchmark-qa-build --bin repin` after reviewing the upstream change."
+            );
+        }
+    }
+
+    // Layer 2: decode + convert BOTH splits, then verify both outputs. Both are
+    // produced before either is verified so a first-pin run surfaces both staged
+    // digests at once.
+    let test_rows =
+        mmlupro::decode_parquet(&test_fetched.path).context("decoding mmlupro test parquet")?;
+    let test_jsonl_path = bundle_dir.join(mmlupro::TEST_JSONL_NAME);
+    let test_stats = mmlupro::convert_test(&test_rows, &test_jsonl_path)
+        .context("converting mmlupro test split")?;
+
+    let val_rows = mmlupro::decode_parquet(&val_fetched.path)
+        .context("decoding mmlupro validation parquet")?;
+    let val_jsonl_path = bundle_dir.join(mmlupro::VALIDATION_JSONL_NAME);
+    let val_count = mmlupro::convert_validation(&val_rows, &val_jsonl_path)
+        .context("converting mmlupro validation split")?;
+
+    let test_pin = mmlupro::staged_pin(entry, "test_jsonl")?;
+    verify_sha256(&test_jsonl_path, &test_pin.sha256, "mmlupro test JSONL")?;
+    let val_jsonl_pin = mmlupro::staged_pin(entry, "validation_jsonl")?;
+    verify_sha256(
+        &val_jsonl_path,
+        &val_jsonl_pin.sha256,
+        "mmlupro validation JSONL",
+    )?;
+
+    let mut groups = BTreeMap::new();
+    groups.insert("categories".to_string(), test_stats.categories);
+    groups.insert("sources".to_string(), test_stats.sources);
+    let mut counts = BTreeMap::new();
+    counts.insert("validation_questions".to_string(), val_count);
+    counts.insert("validation_parquet_bytes".to_string(), val_bytes);
+
+    Ok(StageStats {
+        questions: test_stats.questions,
+        groups,
+        counts,
+    })
 }
 
 /// The decrypted CSV in the cache is reusable only when it was extracted from
@@ -180,10 +314,12 @@ pub fn repin(opts: &RepinOptions) -> Result<()> {
         record
             .counts
             .insert("questions".to_string(), stats.questions);
-        record.groups.insert("domains".to_string(), stats.domains);
-        record
-            .groups
-            .insert("subdomains".to_string(), stats.subdomains);
+        for (key, value) in stats.counts {
+            record.counts.insert(key, value);
+        }
+        for (kind, members) in stats.groups {
+            record.groups.insert(kind, members);
+        }
     }
 
     lock.save(&opts.lock_path)?;

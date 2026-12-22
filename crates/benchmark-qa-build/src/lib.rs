@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 pub mod download;
 pub mod gpqa;
 pub mod lock;
+pub mod mmlupro;
 pub mod repin;
 /// The frozen SplitMix64 copy, public so the runtime crate's test suite can
 /// machine-check the frozen-copy contract (`benchmark-qa`'s

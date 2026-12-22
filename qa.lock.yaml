@@ -51,3 +51,54 @@ datasets:
     converter:
       version: 1
       shuffle_seed: 20261221
+  mmlupro:
+    source:
+      repo: https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro
+      revision: b189ec765aa7ed75c8acfea42df31fdae71f97be
+    artifact:
+      path: data/test-00000-of-00001.parquet
+      sha256: 0e24a191921c2f453518a537a8b2117bd137e7714d4ef1565e9ba06c1ecb9ad8
+      bytes: 4144185
+    staged:
+      test_jsonl:
+        path: mmlupro-test.jsonl
+        sha256: 2c9cd5171d8db7b357ac6a7fae41e19d3e093b4aa7e7463f7e13af9372b0c6c7
+      validation_jsonl:
+        path: mmlupro-validation.jsonl
+        sha256: 1697362101c10368eec430e0b6fffeb2a69ee63692cf3667ebb320f3a6313acb
+      validation_parquet:
+        path: data/validation-00000-of-00001.parquet
+        sha256: 139423c23722e480c807ac4a191409a710cfce4eba744c1d641cf88e730e2078
+    counts:
+      questions: 12032
+      validation_parquet_bytes: 42857
+      validation_questions: 70
+    groups:
+      categories:
+        biology: 717
+        business: 789
+        chemistry: 1132
+        computer science: 410
+        economics: 844
+        engineering: 969
+        health: 818
+        history: 381
+        law: 1101
+        math: 1351
+        other: 924
+        philosophy: 499
+        physics: 1299
+        psychology: 798
+      sources:
+        ori_mmlu: 6810
+        scibench: 541
+        stemez: 4083
+        theoremQA: 598
+    license:
+      code: MIT
+      data: MIT
+      attribution: 'MMLU-Pro (c) TIGER-Lab. Data license MIT per the HF dataset card (the pinned distribution channel). Provenance caveat: the upstream GitHub repo (TIGER-AI-Lab/MMLU-Pro, code and data) is Apache-2.0 - a channel inconsistency, recorded not resolved. Per-source attribution buckets are recorded under groups.sources (test pool: ori_mmlu 6810, stemez 4083, theoremQA 598, scibench 541). stemez caveat (binding for the ranking page): the stemez bucket (4083 test questions) originates from the STEMZ collection and its provenance must be surfaced distinctly from the MIT card claim. Open upstream threads, recorded not fixed: #57 (GPT-4-augmented options can also be correct, e.g. qid 7045/7114/9169/3165+), #55, #54.'
+    id_scheme: '{question_id}'
+    converter:
+      version: 1
+      shuffle_seed: 20261221

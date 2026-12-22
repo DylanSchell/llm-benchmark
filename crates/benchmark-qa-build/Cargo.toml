@@ -15,6 +15,11 @@ serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 csv = { workspace = true }
 zip = { workspace = true }
+# MMLU-Pro parquet sourcing (build-time, reading only). `parquet` with the `arrow`+`snap`
+# features decodes the SNAPPY-compressed parquet splits; `arrow-array` names the RecordBatch
+# and array types the decoder yields. See the workspace manifest for the CP3 note.
+parquet = { workspace = true }
+arrow-array = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
