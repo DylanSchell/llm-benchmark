@@ -256,9 +256,11 @@ ID schemes (frozen on first ship — recorded in the lock so they can be re-deri
   preserved in the lock for traceability. `language` field = `High-level domain`
   (Chemistry/Physics/Biology) so the dashboard groups by domain.
 - MMLU-Pro: `{category-slug}-{question_id}` (e.g. `math-4211`); `language` = category (14).
-- AIME: `{year}-{index:02}` before 2000 (e.g. `1983-01`); `{year}-i-{index:02}` /
-  `{year}-ii-{index:02}` from 2000 (e.g. `2025-i-07`). `language` = year string; the ranking
-  groups by year.
+- AIME: `{year}-{index:02}` before 2000 (e.g. `1983-01`); `{year}-i{index:02}` /
+  `{year}-ii{index:02}` from 2000 (e.g. `2025-i07`). `language` = year string; the ranking
+  groups by year. (Undashed part segment — reconciled 2026-12-22 to match the plan and the
+  `id_scheme` recorded in `qa.lock.yaml`, the operational record; the earlier dashed sketch
+  was a drafting artifact and nothing had shipped, so nothing was re-derived.)
 
 ### Build-time sourcing (`benchmark-qa-build`, mirroring `benchmark-exercises-build`)
 
