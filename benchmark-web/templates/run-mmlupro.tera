@@ -1,0 +1,93 @@
+{% extends "layout.tera" %}
+
+{% block content %}
+<h2 style="margin-bottom: 1.5rem;">Run MMLU-Pro Benchmark</h2>
+
+<p style="margin-bottom: 1rem; color: #666;">
+    Runs the MMLU-Pro multiple-choice benchmark directly against the model under test —
+    no agent, no sandbox. Each question is a single chain-of-thought chat-completions call; the
+    reply is graded against the frozen answer key by letter (an unparseable reply counts as wrong).
+    Results are stored in the MMLU-Pro category and ranked on the <a href="/mmlupro">MMLU-Pro ranking page</a>.
+</p>
+
+<div class="card">
+    <form id="mmlupro-form" style="max-width: 600px;">
+        <div class="form-group">
+            <label for="model">Model *</label>
+            <select id="model" name="model" required>
+                <option value="">Select a model</option>
+                {% for model in models %}
+                <option value="{{ model }}">{{ model }}</option>
+                {% endfor %}
+            </select>
+            <small style="color: #666; display: block; margin-top: 0.25rem;">The model under test — MMLU-Pro runs have no agent selector</small>
+        </div>
+
+        <div class="form-group">
+            <label for="shots">Few-shot exemplars</label>
+            <select id="shots" name="shots">
+                <option value="5" selected>5-shot — product default (operator decision)</option>
+                <option value="0">0-shot — zero-shot</option>
+            </select>
+            <small style="color: #666;">5-shot CoT prefixes the question with the category's five validation-split worked exemplars; 0-shot CoT sends none. The exemplars come from the embedded validation split — they are prompt input only and are never queued or scored.</small>
+        </div>
+
+        <div class="form-group">
+            <label>Question pool</label>
+            <p style="margin: 0.25rem 0 0; color: #666;">
+                The full embedded pool of <strong>{{ question_pool_size }} questions</strong> —
+                no sampling (there is no N field: every run answers every question). There is no seed field:
+                MMLU-Pro samples nothing at runtime and the answer key is frozen in the dataset
+                (pinned in <code>qa.lock.yaml</code>).
+            </p>
+        </div>
+
+        <div class="form-group">
+            <label for="parallelism">Parallelism (optional)</label>
+            <input type="number" id="parallelism" name="parallelism" value="" min="1" max="64" step="1" placeholder="blank = global queue limit">
+            <small style="color: #666;">Concurrent questions for this run only (1&ndash;64). May exceed the global queue parallelism; blank inherits it.</small>
+        </div>
+
+        <div class="form-group" style="margin-top: 1rem;">
+            <div style="display: flex; align-items: baseline; line-height: 1.4; white-space: nowrap;">
+                <span style="width: 1.5rem; text-align: center; flex-shrink: 0;"><input type="checkbox" id="retry" name="retry"></span>
+                Retry — re-run even previously completed questions
+            </div>
+        </div>
+
+        <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">
+            <button type="submit" class="btn btn-primary">Start MMLU-Pro Benchmark</button>
+        </div>
+    </form>
+</div>
+
+<script>
+    document.getElementById('mmlupro-form').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        const model = document.getElementById('model').value;
+        const shots = document.getElementById('shots').value;
+        const parallelism = document.getElementById('parallelism').value.trim();
+        const retry = document.getElementById('retry').checked;
+
+        if (!model) { alert('Please select a model'); return; }
+        if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
+            alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
+            return;
+        }
+
+        const params = new URLSearchParams();
+        params.append('model', model);
+        params.append('shots', shots);
+        if (parallelism) params.append('parallelism', parallelism);
+        params.append('retry', retry.toString());
+
+        const resp = await fetch('/api/mmlupro/queue/schedule', { method: 'POST', body: params });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.status === 'error') {
+            alert('Failed to schedule MMLU-Pro run: ' + (data.error || resp.status));
+            return;
+        }
+        window.location.href = '/';
+    });
+</script>
+{% endblock %}

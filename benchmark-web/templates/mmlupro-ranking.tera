@@ -1,0 +1,203 @@
+{% extends "layout.tera" %}
+
+{% block title %}MMLU-Pro Accuracy Ranking - Benchmark Results{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h2 style="margin-bottom: 1.5rem;">MMLU-Pro Accuracy Ranking</h2>
+
+    <!-- Methodology Info -->
+    <div class="card" style="margin-bottom: 1.5rem; background: #e8f4f8; border-left: 4px solid #3498db;">
+        <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Methodology</h3>
+        <p style="margin-bottom: 0.5rem; color: #555;">
+            Models are ranked by <strong>accuracy over distinct completed MMLU-Pro questions</strong> (correct answers /
+            questions answered). MMLU-Pro is a correctness benchmark, so speed and token metrics play no part here &mdash;
+            see <a href="/scoring">Scoring</a> for those, and <a href="/compare">Compare</a> for side-by-side runs.
+            MMLU-Pro results are excluded from both views.
+        </p>
+        <ul style="margin-left: 1.5rem; color: #555;">
+            <li><strong>N</strong> counts distinct questions; a question re-run counts once (the latest run decides)</li>
+            <li>The <strong>95% CI</strong> is a Wilson score interval, so small samples are shown with appropriately wide bounds</li>
+            <li>A model needs at least <strong>{{ min_questions }} distinct completed questions</strong> to be ranked;
+                below that it is listed with its numbers but marked <em>insufficient data</em> and given no rank</li>
+            <li>The run covers the <strong>full embedded pool of {{ pool_categories | length }} categories /
+                {{ pool_total }} questions</strong>:
+                {% for c in pool_categories %}{{ c.category }} {{ c.questions }}{% if not loop.last %} / {% endif %}{% endfor %}
+                &mdash; no sampling, every question in every run</li>
+        </ul>
+        <!-- Shots-mode note: MMLU-Pro runs are 0-shot or 5-shot CoT (the run
+             form's selector; 5-shot is the product default). The ranking
+             aggregates whatever completed runs exist: the newest run per
+             question wins, so a re-run in the other mode replaces the older
+             verdict. -->
+        <p style="margin-top: 0.5rem; color: #555;">
+            Each question is a single chain-of-thought chat-completions call in the run's shots mode &mdash;
+            <strong>0-shot or 5-shot CoT</strong> (the <a href="/run/mmlupro">run form</a>'s selector; 5-shot is the
+            product default). A model's record is the newest completed run per question, so re-running a question in
+            the other mode replaces its earlier verdict.
+        </p>
+    </div>
+
+    <!-- Data & Source Attribution. Recorded provenance, mirrored from
+         qa.lock.yaml (mmlupro license.attribution) and docs/specs/qa-benchmarks.md
+         (MMLU-Pro provenance section); the counts below are computed from the
+         embedded dataset at request time and match the lock's groups.sources.
+         Update the texts together with the lock if it is ever repinned. -->
+    <div class="card" style="margin-bottom: 1.5rem; background: #fdf6ec; border-left: 4px solid #e67e22;">
+        <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Data &amp; Source Attribution</h3>
+        <p style="margin-bottom: 0.75rem; color: #555;">
+            <strong>MMLU-Pro (c) TIGER-Lab.</strong> Data license MIT per the HF dataset card (the pinned
+            distribution channel). Provenance caveat: the upstream GitHub repo (TIGER-AI-Lab/MMLU-Pro, code and
+            data) is <strong>Apache-2.0</strong> &mdash; a channel inconsistency, recorded not resolved.
+        </p>
+        <p style="margin-bottom: 0.5rem; color: #555;">
+            Per-source composition of the {{ pool_total }}-question test pool (computed from the embedded dataset;
+            the same counts are recorded in <code>qa.lock.yaml</code>, <code>groups.sources</code>):
+        </p>
+        <table style="width: auto; margin-bottom: 1rem;">
+            <thead>
+                <tr><th>Source</th><th style="text-align: right;">Questions</th><th style="text-align: right;">Share of pool</th></tr>
+            </thead>
+            <tbody>
+            {% for s in pool_sources %}
+                <tr>
+                    <td style="font-weight: 500;">{{ s.source }}</td>
+                    <td style="text-align: right;">{{ s.questions }}</td>
+                    <td style="text-align: right;">{{ (s.share * 10000 | round / 100) }}%</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        <!-- Stemez caveat — BINDING operator decision, recorded in two places.
+             1. qa.lock.yaml (mmlupro license.attribution), verbatim: "stemez
+             caveat (binding for the ranking page): the stemez bucket (4083
+             test questions) originates from the STEMZ collection and its
+             provenance must be surfaced distinctly from the MIT card claim."
+             2. docs/specs/qa-benchmarks.md (MMLU-Pro provenance): the stemez
+             rows come from stemEZ.com — a commercial subscription site whose
+             footer asserts "All Rights Reserved" with no open license; the
+             only support is the paper's single uncited "Open-Licensed"
+             sentence; no per-row licensing metadata; Engineering is ~93%
+             stemez. Operator decision 2026-12-21: embed all + per-source
+             attribution + this ranking-page caveat. None of the figures below
+             may be softened. -->
+        <div style="background: #fcf8e3; border-left: 3px solid #f0ad4e; padding: 0.75rem 1rem; color: #8a6d3b;">
+            <strong>stemez caveat (binding for the ranking page):</strong>
+            <em>"the stemez bucket (4083 test questions) originates from the STEMZ collection and its
+            provenance must be surfaced distinctly from the MIT card claim."</em>
+            &mdash; <code>qa.lock.yaml</code>, mmlupro <code>license.attribution</code>
+            <p style="margin-top: 0.5rem; margin-bottom: 0;">
+                The stemez rows (4083 of the {{ pool_total }}-question pool &mdash; <strong>33.93%</strong>) come from
+                <strong>stemEZ.com, a commercial subscription site whose footer asserts "All Rights
+                Reserved" with no open license</strong>; the only support for an open license is the paper's
+                single uncited "Open-Licensed" sentence. There is no per-row licensing metadata, and the
+                <strong>Engineering category is ~93% stemez</strong>. The HF dataset card's MIT claim covers the
+                pinned distribution channel; the stemez bucket's provenance is distinct from it &mdash; it is not
+                MIT-licensed data. (Provenance recorded in <code>docs/specs/qa-benchmarks.md</code>, MMLU-Pro
+                section; operator decision 2026-12-21: embed all + per-source attribution + this caveat.)
+            </p>
+        </div>
+    </div>
+
+    <!-- Summary -->
+    <div class="stats-grid" style="margin-bottom: 1.5rem;">
+        <div class="stat-card">
+            <div class="stat-value">{{ ranked_count }}</div>
+            <div class="stat-label">Ranked models</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-value">{{ insufficient_count }}</div>
+            <div class="stat-label">Below eligibility floor ({{ min_questions }} questions)</div>
+        </div>
+    </div>
+
+    <!-- Ranking Table -->
+    <div class="card" style="margin-bottom: 1.5rem;">
+        <h3 style="margin-bottom: 1rem;">Model Rankings (accuracy, descending)</h3>
+        <style>
+            .mmlupro-table { width: 100%; border-collapse: collapse; }
+            .mmlupro-table th { text-align: left; padding: 0.75rem; background: #f5f5f5; border-bottom: 2px solid #ddd; font-weight: bold; }
+            .mmlupro-table td { padding: 0.75rem; border-bottom: 1px solid #eee; }
+            .mmlupro-table tr:hover { background: #f9f9f9; }
+            .mmlupro-rank { font-size: 1.25rem; font-weight: bold; color: #3498db; text-align: center; }
+            .acc-bar { height: 8px; background: #ecf0f1; border-radius: 4px; overflow: hidden; margin-top: 0.25rem; }
+            .acc-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, #3498db, #2ecc71); }
+            .insufficient-badge { display: inline-block; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.7rem; font-weight: bold; background: #fdebd0; color: #b9770e; }
+            tr.insufficient-row { background: #fffdf7; color: #7f8c8d; }
+            details.mmlupro-breakdown { margin-top: 0.35rem; }
+            details.mmlupro-breakdown summary { cursor: pointer; font-size: 0.8rem; color: #3498db; }
+            details.mmlupro-breakdown table { margin-top: 0.35rem; width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+            details.mmlupro-breakdown th, details.mmlupro-breakdown td { padding: 0.3rem 0.5rem; border-bottom: 1px solid #eee; text-align: left; }
+        </style>
+        <table class="mmlupro-table">
+            <thead>
+                <tr>
+                    <th style="width: 60px;">Rank</th>
+                    <th>Model</th>
+                    <th style="width: 180px;" title="Correct answers divided by distinct completed questions.">Accuracy</th>
+                    <th style="width: 140px;" title="Wilson 95% confidence interval for the accuracy.">95% CI</th>
+                    <th style="width: 90px;" title="Distinct completed questions (N).">N</th>
+                    <th style="width: 90px;">Correct</th>
+                    <th style="width: 160px;">Status</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for m in models %}
+                <tr class="{% if not m.eligible %}insufficient-row{% endif %}">
+                    <td class="mmlupro-rank">
+                        {% if m.rank %}{{ m.rank }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td style="font-weight: 500;">{{ m.model }}</td>
+                    <td>
+                        <div style="font-weight: bold; color: #2c3e50;">{{ (m.accuracy * 1000 | round / 10) }}%</div>
+                        <div class="acc-bar">
+                            <div class="acc-fill" style="width: {{ (m.accuracy * 100) | round }}%;"></div>
+                        </div>
+                    </td>
+                    <td style="color: #555;" title="Wilson score interval, 95% confidence.">
+                        {{ (m.ci_lower * 1000 | round / 10) }}% &ndash; {{ (m.ci_upper * 1000 | round / 10) }}%
+                    </td>
+                    <td style="text-align: right;">{{ m.questions }}</td>
+                    <td style="text-align: right;">{{ m.correct }}</td>
+                    <td>
+                        {% if m.eligible %}
+                            <span style="color: #27ae60; font-weight: bold;">ranked</span>
+                        {% else %}
+                            <span class="insufficient-badge" title="Fewer than {{ min_questions }} distinct completed questions: numbers shown, but no rank is claimed.">insufficient data</span>
+                        {% endif %}
+                        {% if m.categories | length > 0 %}
+                        <details class="mmlupro-breakdown">
+                            <summary>Category breakdown ({{ m.categories | length }})</summary>
+                            <table>
+                                <thead>
+                                    <tr><th>Category</th><th>Accuracy</th><th>95% CI</th><th>Questions</th><th>Correct</th></tr>
+                                </thead>
+                                <tbody>
+                                {% for c in m.categories %}
+                                    <tr>
+                                        <td>{{ c.category }}</td>
+                                        <td>{{ (c.accuracy * 1000 | round / 10) }}%</td>
+                                        <td>{{ (c.ci_lower * 1000 | round / 10) }}% &ndash; {{ (c.ci_upper * 1000 | round / 10) }}%</td>
+                                        <td style="text-align: right;">{{ c.questions }}</td>
+                                        <td style="text-align: right;">{{ c.correct }}</td>
+                                    </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </details>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            {% if models | length == 0 %}
+                <tr>
+                    <td colspan="7" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                        No MMLU-Pro results yet. Run the MMLU-Pro benchmark to see the ranking.
+                    </td>
+                </tr>
+            {% endif %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

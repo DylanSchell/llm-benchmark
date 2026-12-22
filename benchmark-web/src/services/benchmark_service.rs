@@ -444,6 +444,17 @@ impl BenchmarkService {
         self.result_service.qa_ranking(Category::Gpqa)
     }
 
+    /// Get the MMLU-Pro accuracy ranking: models ranked by correctness over
+    /// distinct completed MMLU-Pro questions, with the eligibility floor
+    /// applied and the per-category breakdown the `/mmlupro` page shows.
+    /// MMLU-Pro has no speed/token scoring; this is its only ranking view.
+    /// The aggregation is the generic QA ranking reached with
+    /// `Category::MmluPro` (the same service the MMLU and GPQA rankings use
+    /// with `Category::Mmlu` and `Category::Gpqa`).
+    pub fn get_mmlupro_ranking(&self) -> crate::services::result_service::qa::QaRanking {
+        self.result_service.qa_ranking(Category::MmluPro)
+    }
+
     /// Get aggregated model scores for one category.
     ///
     /// The success-rate denominator is the complete expected set of the

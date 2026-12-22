@@ -6,6 +6,7 @@ pub mod benchmark;
 pub mod compare;
 pub mod exercise;
 pub mod mmlu;
+pub mod mmlupro;
 pub mod qa;
 pub mod queue;
 pub mod result;
@@ -21,6 +22,7 @@ use benchmark::register as register_benchmark;
 use compare::register as register_compare;
 use exercise::register as register_exercise;
 use mmlu::register as register_mmlu;
+use mmlupro::register as register_mmlupro;
 use qa::register as register_qa;
 use queue::register as register_queue;
 use result::register as register_result;
@@ -158,6 +160,7 @@ pub fn build_router(state: AppState, templates: TemplateEngine) -> Router<()> {
         .merge(register_compare(Router::new()))
         .merge(register_exercise(Router::new()))
         .merge(register_mmlu(Router::new()))
+        .merge(register_mmlupro(Router::new()))
         .merge(register_qa(Router::new()))
         .merge(register_queue(Router::new()))
         .merge(register_result(Router::new()))
