@@ -1,0 +1,23 @@
+{
+  "attempts": 1,
+  "cachedInputTokens": 0,
+  "category": "gpqa",
+  "containerId": "",
+  "duration": 15.031,
+  "endTime": "2026-12-21T21:21:00.311989+00:00",
+  "exerciseName": "genetics-001",
+  "exitCode": 0,
+  "input_tokens": 0,
+  "language": "Biology",
+  "model": "splash-qwen4-35b",
+  "model_time_ms": 0,
+  "output": "",
+  "output_tokens": 0,
+  "qa_graded": true,
+  "qa_shots": 0,
+  "startTime": "2026-12-21T21:20:45.280924+00:00",
+  "success": true,
+  "tool_time_ms": 0,
+  "trace": null,
+  "uncachedInputTokens": 0
+}

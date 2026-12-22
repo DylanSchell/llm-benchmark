@@ -1321,4 +1321,173 @@ mod tests {
         assert_eq!(result.tool_time_ms, 90);
         assert!(result.trace.is_none());
     }
+
+    /// REAL GPQA result files from the CP2 live validation run (copied
+    /// verbatim from `~/Developer/benchmark-results/direct-splash-qwen4-35b/gpqa`):
+    /// one successful and one failed question. `output` is empty in both —
+    /// the runner records the grading verdict in the `qa_*` fields, never the
+    /// prompt or the raw model reply. The QA fields carry exactly what the
+    /// executor stamped: `qa_graded = Some(true)` and `qa_shots = Some(0)`;
+    /// `qa_seed`, `qa_year`, and `qa_part` are absent from the files (GPQA
+    /// samples nothing and has no year/part) and must stay `None`. The repo's
+    /// real-file rule for schema changes (same pattern as
+    /// `real_category_namespaced_result_deserializes_without_qa_fields`).
+    #[test]
+    fn real_gpqa_results_deserialize_with_qa_fields() {
+        // Success case: result_direct_Biology_genetics-001.json.
+        let json = include_str!("fixtures/qa_result_gpqa_biology_genetics-001.json");
+        let result: AgentResult =
+            serde_json::from_str(json).expect("real GPQA result must deserialize");
+        assert_eq!(result.category, crate::Category::Gpqa);
+        assert!(result.is_qa());
+        assert_eq!(result.exercise_name, "genetics-001");
+        assert_eq!(
+            result.language, "Biology",
+            "GPQA language carries the domain"
+        );
+        assert!(result.success);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            result.output, "",
+            "output must be verdict-only, never prompt or raw reply"
+        );
+        assert_eq!(result.qa_graded, Some(true));
+        assert_eq!(result.qa_shots, Some(0));
+        assert_eq!(result.qa_seed, None, "GPQA records no sampling seed");
+        assert_eq!(result.qa_year, None);
+        assert_eq!(result.qa_part, None);
+
+        // Failure case: result_direct_Biology_genetics-002.json — a graded
+        // wrong answer still carries a verdict.
+        let json = include_str!("fixtures/qa_result_gpqa_biology_genetics-002.json");
+        let failed: AgentResult =
+            serde_json::from_str(json).expect("real GPQA failure result must deserialize");
+        assert_eq!(failed.category, crate::Category::Gpqa);
+        assert!(!failed.success);
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.attempts, 2);
+        assert_eq!(failed.output, "");
+        assert_eq!(
+            failed.qa_graded,
+            Some(true),
+            "graded wrong still carries a verdict"
+        );
+        assert_eq!(failed.qa_shots, Some(0));
+        assert_eq!(failed.qa_seed, None);
+        assert_eq!(failed.qa_year, None);
+        assert_eq!(failed.qa_part, None);
+
+        // Both files' QA fields survive a serialize → deserialize round trip.
+        for original in [&result, &failed] {
+            let wire = serde_json::to_string(original).unwrap();
+            let back: AgentResult = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.qa_graded, original.qa_graded);
+            assert_eq!(back.qa_shots, original.qa_shots);
+            assert_eq!(back.qa_seed, original.qa_seed);
+            assert_eq!(back.qa_year, original.qa_year);
+            assert_eq!(back.qa_part, original.qa_part);
+        }
+    }
+
+    /// REAL MMLU-Pro result file from the CP3 live validation run (copied
+    /// verbatim from
+    /// `~/Developer/benchmark-results/direct-desktop-splash-qwen4-35b/mmlupro`).
+    /// `output` is empty — verdict-only, never prompt or raw reply. The QA
+    /// fields carry what the executor stamped: `qa_graded = Some(true)` and
+    /// `qa_shots = Some(5)` (five-shot CoT). No seed was recorded for this
+    /// run, and year/part do not apply to MMLU-Pro, so `qa_seed`, `qa_year`,
+    /// and `qa_part` are absent from the file and must stay `None`.
+    #[test]
+    fn real_mmlupro_result_deserializes_with_qa_fields() {
+        let json = include_str!("fixtures/qa_result_mmlupro_biology_3017.json");
+        let result: AgentResult =
+            serde_json::from_str(json).expect("real MMLU-Pro result must deserialize");
+        assert_eq!(result.category, crate::Category::MmluPro);
+        assert!(result.is_qa());
+        assert_eq!(result.exercise_name, "3017");
+        assert_eq!(
+            result.language, "biology",
+            "MMLU-Pro language carries the subject"
+        );
+        assert!(result.success);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            result.output, "",
+            "output must be verdict-only, never prompt or raw reply"
+        );
+        assert_eq!(result.qa_graded, Some(true));
+        assert_eq!(
+            result.qa_shots,
+            Some(5),
+            "the run carried five-shot CoT exemplars"
+        );
+        assert_eq!(result.qa_seed, None, "this run recorded no sampling seed");
+        assert_eq!(result.qa_year, None);
+        assert_eq!(result.qa_part, None);
+
+        // The QA fields survive a serialize → deserialize round trip.
+        let wire = serde_json::to_string(&result).unwrap();
+        let back: AgentResult = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.qa_graded, Some(true));
+        assert_eq!(back.qa_shots, Some(5));
+        assert_eq!(back.qa_seed, None);
+        assert_eq!(back.qa_year, None);
+        assert_eq!(back.qa_part, None);
+    }
+
+    /// REAL AIME result files from the CP4 live validation run (copied
+    /// verbatim from
+    /// `~/Developer/benchmark-results/direct-desktop-splash-qwen4-35b/aime`):
+    /// one AIME I and one AIME II problem. `output` holds only the short
+    /// grading verdict (the accepted answer — never the prompt or the raw
+    /// model reply). AIME is the only category that populates `qa_year` and
+    /// `qa_part`; `language` carries the year string.
+    #[test]
+    fn real_aime_results_deserialize_with_qa_fields() {
+        // AIME I: result_direct_2023_2023-i01.json.
+        let json = include_str!("fixtures/qa_result_aime_2023_i01.json");
+        let first: AgentResult =
+            serde_json::from_str(json).expect("real AIME result must deserialize");
+        assert_eq!(first.category, crate::Category::Aime);
+        assert!(first.is_qa());
+        assert_eq!(first.exercise_name, "2023-i01");
+        assert_eq!(first.language, "2023", "AIME language carries the year");
+        assert!(first.success);
+        assert_eq!(first.exit_code, 0);
+        assert_eq!(
+            first.output, "2023-i01: correct (191)",
+            "output is the short verdict string only"
+        );
+        assert_eq!(first.qa_graded, Some(true));
+        assert_eq!(first.qa_shots, Some(0));
+        assert_eq!(first.qa_seed, None, "AIME records no sampling seed");
+        assert_eq!(first.qa_year, Some(2023));
+        assert_eq!(first.qa_part.as_deref(), Some("AIME I"));
+
+        // AIME II: result_direct_2023_2023-ii01.json.
+        let json = include_str!("fixtures/qa_result_aime_2023_ii01.json");
+        let second: AgentResult =
+            serde_json::from_str(json).expect("real AIME II result must deserialize");
+        assert_eq!(second.category, crate::Category::Aime);
+        assert_eq!(second.exercise_name, "2023-ii01");
+        assert_eq!(second.language, "2023");
+        assert!(second.success);
+        assert_eq!(second.output, "2023-ii01: correct (220)");
+        assert_eq!(second.qa_graded, Some(true));
+        assert_eq!(second.qa_shots, Some(0));
+        assert_eq!(second.qa_seed, None);
+        assert_eq!(second.qa_year, Some(2023));
+        assert_eq!(second.qa_part.as_deref(), Some("AIME II"));
+
+        // Both files' QA fields survive a serialize → deserialize round trip.
+        for original in [&first, &second] {
+            let wire = serde_json::to_string(original).unwrap();
+            let back: AgentResult = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.qa_graded, original.qa_graded);
+            assert_eq!(back.qa_shots, original.qa_shots);
+            assert_eq!(back.qa_seed, original.qa_seed);
+            assert_eq!(back.qa_year, original.qa_year);
+            assert_eq!(back.qa_part, original.qa_part);
+        }
+    }
 }

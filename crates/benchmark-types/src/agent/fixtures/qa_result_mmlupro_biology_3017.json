@@ -1,0 +1,23 @@
+{
+  "attempts": 1,
+  "cachedInputTokens": 0,
+  "category": "mmlupro",
+  "containerId": "",
+  "duration": 17.392,
+  "endTime": "2026-12-22T07:40:12.543184+00:00",
+  "exerciseName": "3017",
+  "exitCode": 0,
+  "input_tokens": 0,
+  "language": "biology",
+  "model": "desktop/splash-qwen4-35b",
+  "model_time_ms": 0,
+  "output": "",
+  "output_tokens": 0,
+  "qa_graded": true,
+  "qa_shots": 5,
+  "startTime": "2026-12-22T07:39:55.150677+00:00",
+  "success": true,
+  "tool_time_ms": 0,
+  "trace": null,
+  "uncachedInputTokens": 0
+}
