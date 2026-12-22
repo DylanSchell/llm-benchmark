@@ -29,9 +29,15 @@ use crate::QaPoolItem;
 /// lives), so this points at `<repo>/target/qa-bundle`.
 ///
 /// `debug-embed` is enabled so debug/test builds use the embedded data too.
+///
+/// This embeds the WHOLE bundle folder, so every QA category reads its staged
+/// JSONL through this one struct (GPQA: `gpqa/gpqa.jsonl`; MMLU-Pro:
+/// `mmlupro/mmlupro-test.jsonl`, `mmlupro/mmlupro-validation.jsonl`) — one
+/// copy of the bundle in the binary, not one per category. Hence `pub(crate)`:
+/// [`crate::mmlupro`] shares it.
 #[derive(Embed)]
 #[folder = "../../target/qa-bundle"]
-struct QaBundle;
+pub(crate) struct QaBundle;
 
 /// The embedded, converted GPQA Diamond JSONL inside the bundle.
 const POOL_FILE: &str = "gpqa/gpqa.jsonl";
