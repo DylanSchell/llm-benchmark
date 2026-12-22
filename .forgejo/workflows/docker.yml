@@ -92,6 +92,11 @@ jobs:
       # load-bearing: Cargo.toml sets default-members = ["."], so a bare `cargo build` would leave
       # benchmark-cli, benchmark-reporter and benchmark-token-report unbuilt.
       - name: Build the Linux binary
+        # Same small arm64 boards as the ci.yml build job: cap rustc parallelism so the
+        # release compile cannot OOM the pod. The release profile is already debuginfo-free,
+        # so -j is the only lever here. Mirrors CARGO_BUILD_JOBS in ci.yml.
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           set -euo pipefail
           cargo build --release --workspace --locked
