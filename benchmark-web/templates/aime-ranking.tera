@@ -1,0 +1,220 @@
+{% extends "layout.tera" %}
+
+{% block title %}AIME Accuracy Ranking - Benchmark Results{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h2 style="margin-bottom: 1.5rem;">AIME Accuracy Ranking</h2>
+
+    <!-- Methodology Info -->
+    <div class="card" style="margin-bottom: 1.5rem; background: #e8f4f8; border-left: 4px solid #3498db;">
+        <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Methodology</h3>
+        <p style="margin-bottom: 0.5rem; color: #555;">
+            Models are ranked by <strong>accuracy over distinct completed AIME problems</strong> (correct answers /
+            problems answered). AIME is a correctness benchmark, so speed and token metrics play no part here &mdash;
+            see <a href="/scoring">Scoring</a> for those, and <a href="/compare">Compare</a> for side-by-side runs.
+            AIME results are excluded from both views.
+        </p>
+        <ul style="margin-left: 1.5rem; color: #555;">
+            <li><strong>N</strong> counts distinct problems; a problem re-run counts once (the latest run decides)</li>
+            <li>The <strong>95% CI</strong> is a Wilson score interval, so small samples are shown with appropriately wide bounds</li>
+            <li>A model needs at least <strong>{{ min_questions }} distinct completed problems</strong> to be ranked;
+                below that it is listed with its numbers but marked <em>insufficient data</em> and given no rank</li>
+            <li>The run covers the <strong>full embedded pool of {{ pool_years | length }} competition years /
+                {{ pool_total }} problems</strong>:
+                {% for y in pool_years %}{{ y.year }} {{ y.questions }}{% if not loop.last %} / {% endif %}{% endfor %}
+                &mdash; no sampling; a year subset is an API query parameter (<code>years</code>) on the schedule
+                endpoint, never a runtime draw</li>
+        </ul>
+        <!-- Zero-shot note: AIME is ALWAYS zero-shot CoT (no shots selector exists —
+             unlike MMLU-Pro). Grading is the integer family: membership in the
+             problem's frozen accepted-answer set (0-999). -->
+        <p style="margin-top: 0.5rem; color: #555;">
+            Each problem is a single <strong>zero-shot</strong> chain-of-thought chat-completions call &mdash; AIME has
+            no few-shot mode &mdash; and the reply is graded by integer membership against the problem's frozen
+            accepted-answer set (integers 0&ndash;999; an unparseable reply counts as wrong). A model's record is the
+            newest completed run per problem, so re-running a problem replaces its earlier verdict.
+        </p>
+        <!-- Contamination-vintage footnote: GPQA's contamination footnote, adapted
+             for AIME — the problems span competition years 1983-2025, and the older
+             ones are decades old and widely circulated, so the vintage is a property
+             of the embedded pool (pinned in qa.lock.yaml) that the operator must be
+             able to judge. The per-year table below is the measurement (spec risk 5:
+             "Mitigation is measurement, not prevention"). -->
+        <p style="margin-top: 0.5rem; color: #8a6d3b; background: #fcf8e3; border-left: 3px solid #f0ad4e; padding: 0.5rem 0.75rem;">
+            <strong>Contamination caveat:</strong> AIME problems span competition years 1983&ndash;2025 (the pinned
+            pool's vintage): older competition problems are widely circulated and may appear in model training data
+            &mdash; scores may reflect contamination, most plausibly for the older years. The per-year table below
+            makes the contamination age visible, so the vintage can be judged year by year.
+        </p>
+    </div>
+
+    <!-- Data & Source Attribution. Recorded provenance, mirrored from
+         qa.lock.yaml (aime license.attribution) and docs/specs/qa-benchmarks.md
+         (AIME pin-gate verification): MAA copyright via the AoPS Wiki, no open
+         license, research/internal use only; the 1,035 -> 1,020 exclusion and
+         the conversion trims. Update the texts together with the lock if it is
+         ever repinned. -->
+    <div class="card" style="margin-bottom: 1.5rem; background: #fdf6ec; border-left: 4px solid #e67e22;">
+        <h3 style="margin-bottom: 0.75rem; color: #2c3e50;">Data &amp; Source Attribution</h3>
+        <p style="margin-bottom: 0.75rem; color: #555;">
+            <strong>AIME problems are property of the Mathematical Association of America (MAA); there is no open
+            license.</strong> The pinned dataset (Pandores/aime-1983-2025, pinned in <code>qa.lock.yaml</code>)
+            declares NO license tag; its card states the content derives from the AoPS Wiki "AIME Problems and
+            Solutions" page and directs readers to check the AoPS Wiki official terms; AoPS states the problems are
+            copyrighted &copy; by MAA. <strong>Research/internal use only; not for redistribution.</strong>
+        </p>
+        <p style="margin-bottom: 0.5rem; color: #555;">
+            The pinned source carries 1,035 verified rows; <strong>15 truncated statements are excluded</strong> per
+            operator decision (2026-12-21; the lock's <code>groups.excluded</code>), so the shipped denominator is
+            <strong>{{ pool_total }} of 1,035 raw rows</strong>. Conversion trims the trailing "==Video Solution"
+            marker and trailing whitespace; the 51 rows with intact <code>[asy]</code> figure code are preserved
+            verbatim. The pool was verified 1,035/1,035 against the official AoPS record at pin time (no
+            cancelled-sitting gaps; one multi-answer problem, 2022 AIME II #8, accepts both 80 and 81).
+        </p>
+    </div>
+
+    <!-- Summary -->
+    <div class="stats-grid" style="margin-bottom: 1.5rem;">
+        <div class="stat-card">
+            <div class="stat-value">{{ ranked_count }}</div>
+            <div class="stat-label">Ranked models</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-value">{{ insufficient_count }}</div>
+            <div class="stat-label">Below eligibility floor ({{ min_questions }} problems)</div>
+        </div>
+    </div>
+
+    <!-- Per-year table — LEADING (spec decision 16): the per-year lead makes
+         contamination age the first thing seen. One card per model, overall
+         accuracy line + the expanded per-year table (year, accuracy, Wilson
+         95% CI, questions, correct) — a year holds only 12-30 problems, so
+         every year row carries its own CI (the MMLU-Pro per-category
+         rationale, one-to-one). Models below the eligibility floor are shown
+         here too, badged "insufficient data". -->
+    {% if models | length > 0 %}
+    <div class="card" style="margin-bottom: 1.5rem;">
+        <h3 style="margin-bottom: 0.5rem;">Per-year accuracy</h3>
+        <p style="margin-bottom: 1rem; color: #555; font-size: 0.9rem;">
+            Competition years, oldest first &mdash; the pool's {{ pool_years | length }} years. Judge recent years as
+            the cleaner signal; older problems are more likely to have been seen in training data (see the
+            contamination caveat above).
+        </p>
+        <style>
+            .aime-years-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 0.5rem; }
+            .aime-years-table th { text-align: left; padding: 0.4rem 0.6rem; background: #f5f5f5; border-bottom: 2px solid #ddd; font-weight: bold; }
+            .aime-years-table td { padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
+            .aime-model-card { border-left: 4px solid #3498db; }
+            .aime-model-card h4 { margin-bottom: 0.25rem; color: #2c3e50; }
+            .aime-rank-badge { display: inline-block; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.7rem; font-weight: bold; background: #d5f5e3; color: #1e8449; margin-left: 0.5rem; vertical-align: middle; }
+            .insufficient-badge { display: inline-block; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.7rem; font-weight: bold; background: #fdebd0; color: #b9770e; margin-left: 0.5rem; vertical-align: middle; }
+        </style>
+        {% for m in models %}
+        <div class="card aime-model-card" style="margin-bottom: 1rem; padding: 0.75rem 1rem;">
+            <h4>
+                {{ m.model }}
+                {% if m.rank %}<span class="aime-rank-badge">rank {{ m.rank }}</span>
+                {% else %}<span class="insufficient-badge" title="Fewer than {{ min_questions }} distinct completed problems: numbers shown, but no rank is claimed.">insufficient data</span>{% endif %}
+            </h4>
+            <p style="color: #555; font-size: 0.9rem; margin-bottom: 0.25rem;">
+                Overall: <strong>{{ (m.accuracy * 1000 | round / 10) }}%</strong>
+                (95% CI {{ (m.ci_lower * 1000 | round / 10) }}% &ndash; {{ (m.ci_upper * 1000 | round / 10) }}%)
+                over {{ m.questions }} problems, {{ m.correct }} correct
+            </p>
+            {% if m.years | length > 0 %}
+            <table class="aime-years-table">
+                <thead>
+                    <tr>
+                        <th>Year</th>
+                        <th title="Correct answers divided by distinct completed problems in the year.">Accuracy</th>
+                        <th title="Wilson 95% confidence interval for the year's accuracy.">95% CI</th>
+                        <th style="text-align: right;" title="Distinct completed problems in the year.">Questions</th>
+                        <th style="text-align: right;">Correct</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for y in m.years %}
+                    <tr>
+                        <td style="font-weight: 500;">{{ y.year }}</td>
+                        <td>{{ (y.accuracy * 1000 | round / 10) }}%</td>
+                        <td>{{ (y.ci_lower * 1000 | round / 10) }}% &ndash; {{ (y.ci_upper * 1000 | round / 10) }}%</td>
+                        <td style="text-align: right;">{{ y.questions }}</td>
+                        <td style="text-align: right;">{{ y.correct }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Model Rankings — the MMLU-Pro ranking structure mirrored exactly
+         (rank, model, overall accuracy + bar, Wilson 95% CI, N, correct,
+         status): the overall-accuracy view, ranked. The per-year detail
+         lives in the leading section above. -->
+    <div class="card" style="margin-bottom: 1.5rem;">
+        <h3 style="margin-bottom: 1rem;">Model Rankings (overall accuracy, descending)</h3>
+        <style>
+            .aime-table { width: 100%; border-collapse: collapse; }
+            .aime-table th { text-align: left; padding: 0.75rem; background: #f5f5f5; border-bottom: 2px solid #ddd; font-weight: bold; }
+            .aime-table td { padding: 0.75rem; border-bottom: 1px solid #eee; }
+            .aime-table tr:hover { background: #f9f9f9; }
+            .aime-rank { font-size: 1.25rem; font-weight: bold; color: #3498db; text-align: center; }
+            .acc-bar { height: 8px; background: #ecf0f1; border-radius: 4px; overflow: hidden; margin-top: 0.25rem; }
+            .acc-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, #3498db, #2ecc71); }
+            tr.insufficient-row { background: #fffdf7; color: #7f8c8d; }
+        </style>
+        <table class="aime-table">
+            <thead>
+                <tr>
+                    <th style="width: 60px;">Rank</th>
+                    <th>Model</th>
+                    <th style="width: 180px;" title="Correct answers divided by distinct completed problems.">Accuracy</th>
+                    <th style="width: 140px;" title="Wilson 95% confidence interval for the accuracy.">95% CI</th>
+                    <th style="width: 90px;" title="Distinct completed problems (N).">N</th>
+                    <th style="width: 90px;">Correct</th>
+                    <th style="width: 160px;">Status</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for m in models %}
+                <tr class="{% if not m.eligible %}insufficient-row{% endif %}">
+                    <td class="aime-rank">
+                        {% if m.rank %}{{ m.rank }}{% else %}&mdash;{% endif %}
+                    </td>
+                    <td style="font-weight: 500;">{{ m.model }}</td>
+                    <td>
+                        <div style="font-weight: bold; color: #2c3e50;">{{ (m.accuracy * 1000 | round / 10) }}%</div>
+                        <div class="acc-bar">
+                            <div class="acc-fill" style="width: {{ (m.accuracy * 100) | round }}%;"></div>
+                        </div>
+                    </td>
+                    <td style="color: #555;" title="Wilson score interval, 95% confidence.">
+                        {{ (m.ci_lower * 1000 | round / 10) }}% &ndash; {{ (m.ci_upper * 1000 | round / 10) }}%
+                    </td>
+                    <td style="text-align: right;">{{ m.questions }}</td>
+                    <td style="text-align: right;">{{ m.correct }}</td>
+                    <td>
+                        {% if m.eligible %}
+                            <span style="color: #27ae60; font-weight: bold;">ranked</span>
+                        {% else %}
+                            <span class="insufficient-badge" title="Fewer than {{ min_questions }} distinct completed problems: numbers shown, but no rank is claimed.">insufficient data</span>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            {% if models | length == 0 %}
+                <tr>
+                    <td colspan="7" style="text-align: center; color: #7f8c8d; padding: 2rem;">
+                        No AIME results yet. Run the AIME benchmark to see the ranking.
+                    </td>
+                </tr>
+            {% endif %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

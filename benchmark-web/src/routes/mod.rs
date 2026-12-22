@@ -1,6 +1,7 @@
 //! Routes for benchmark-web.
 //! All REST API endpoints matching the Java API exactly.
 
+pub mod aime;
 pub mod aoc;
 pub mod benchmark;
 pub mod compare;
@@ -15,6 +16,7 @@ pub mod scoring;
 pub mod sweb;
 
 use crate::assets::Templates;
+use aime::register as register_aime;
 use aoc::register as register_aoc;
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -161,6 +163,7 @@ pub fn build_router(state: AppState, templates: TemplateEngine) -> Router<()> {
         .merge(register_exercise(Router::new()))
         .merge(register_mmlu(Router::new()))
         .merge(register_mmlupro(Router::new()))
+        .merge(register_aime(Router::new()))
         .merge(register_qa(Router::new()))
         .merge(register_queue(Router::new()))
         .merge(register_result(Router::new()))

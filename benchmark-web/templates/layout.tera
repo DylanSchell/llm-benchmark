@@ -72,12 +72,14 @@
                 <a href="/run/mmlu">Run MMLU</a>
                 <a href="/run/gpqa">Run GPQA</a>
                 <a href="/run/mmlupro">Run MMLU-Pro</a>
+                <a href="/run/aime">Run AIME</a>
                 <a href="/results">Results</a>
                 <a href="/compare">Compare</a>
                 <a href="/scoring">Scoring</a>
                 <a href="/mmlu">MMLU Ranking</a>
                 <a href="/gpqa">GPQA Ranking</a>
                 <a href="/mmlupro">MMLU-Pro Ranking</a>
+                <a href="/aime">AIME Ranking</a>
             </nav>
         </div>
     </header>

@@ -546,6 +546,20 @@ impl BenchmarkService {
         self.result_service.qa_ranking(Category::MmluPro)
     }
 
+    /// Get the AIME accuracy ranking: models ranked by correctness over
+    /// distinct completed AIME problems, with the eligibility floor applied
+    /// and the per-year breakdown the `/aime` page shows (the page leads
+    /// with the per-year table — spec decision 16 — so the contamination
+    /// age is the first thing seen). AIME has no speed/token scoring; this
+    /// is its only ranking view. The aggregation is the generic QA ranking
+    /// reached with `Category::Aime` (the same service the MMLU, GPQA and
+    /// MMLU-Pro rankings use); the group is the problem's competition year
+    /// (`AimeQuestion`'s `QaPoolItem::group`, recorded as the result's
+    /// `language`).
+    pub fn get_aime_ranking(&self) -> crate::services::result_service::qa::QaRanking {
+        self.result_service.qa_ranking(Category::Aime)
+    }
+
     /// Get aggregated model scores for one category.
     ///
     /// The success-rate denominator is the complete expected set of the
