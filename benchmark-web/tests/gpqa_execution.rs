@@ -17,8 +17,8 @@
 //!   against an in-process mock OpenAI-compatible endpoint (no real model
 //!   server) — a graded answer saves a result and completes, a graded-wrong
 //!   answer is the measurement, an unparseable reply is graded wrong, an
-//!   unknown id fails without calling the endpoint, and the categories
-//!   without an execution path still fail loudly;
+//!   unknown id fails without calling the endpoint, and every QA category
+//!   routes to its execution arm, never the agent path;
 //! - result-field plumbing: `qa_graded = Some(true)`, `qa_shots = Some(0)`,
 //!   `qa_seed`/`qa_year`/`qa_part` unset (the additive-only wire format
 //!   skips them);
@@ -606,38 +606,74 @@ async fn gpqa_unknown_question_fails_without_calling_the_endpoint() {
     assert_eq!(saved_count, 0, "nothing is saved for an unknown question");
 }
 
-/// Dispatch precision: the categories without an execution path yet
-/// (AIME, stage 4) still fail loudly — the GPQA arm did not swallow the
-/// fallback, and no session in an unrunnable category falls into an agent
-/// path. (This test used `Category::MmluPro` while MMLU-Pro had no execution
-/// path; Task 10c gave MMLU-Pro one — see `mmlupro_execution.rs` — so the
-/// fallback is now proven with AIME.)
+/// Dispatch precision — the no-fallthrough contract, restructured.
+///
+/// History: this test used to prove a QA category WITHOUT an execution path
+/// fails loudly. It used `Category::MmluPro` while MMLU-Pro had no execution
+/// path; Task 10c gave MMLU-Pro one (see `mmlupro_execution.rs`) and repointed
+/// the test at `Category::Aime`; Task 13a gave AIME one (see
+/// `aime_execution.rs`). After 13a EVERY QA category (`mmlu`/`gpqa`/
+/// `mmlupro`/`aime`) has an execution path, so there is no real pathless QA
+/// category left to point at, and the original premise is falsified.
+///
+/// The contract it protected is preserved and strengthened here: a QA session
+/// must never silently fall into an agent path it cannot run. Every QA category
+/// routes to its own `execute_qa_*` arm — proven by giving each category an
+/// unknown id and asserting the category-specific "question not found" error
+/// (only that category's QA arm produces it; the agent path would never, and
+/// the pathless fallback would produce a different error). `execute` gates on
+/// `Category::is_qa` BEFORE agent construction, so a QA session can never
+/// reach the ClaudeAgent fallback; the executor's `execute_qa` fallback arm
+/// remains the guard for any FUTURE category added to `is_qa` without an arm.
 #[tokio::test]
-async fn categories_without_an_execution_path_still_fail_loudly() {
+async fn every_qa_category_routes_to_its_execution_path_never_the_agent_path() {
     let (endpoint, mock) = spawn_mock(vec![MockReply::ok("Answer: A")]).await;
     let harness = harness(&endpoint).await;
-    let sm = SessionManager::new();
-    let session = sm
-        .create_session(
-            "direct".to_string(),
-            vec!["Physics".to_string()],
-            MODEL.to_string(),
-            None,
-            Some("whatever-001".to_string()),
-            false,
-            300_000,
-        )
-        .with_category_value(Category::Aime);
 
-    let final_session = run(&harness, &sm, session).await;
+    // (category, the error substring only that category's QA arm produces).
+    let cases: [(Category, &str); 4] = [
+        (Category::Mmlu, "MMLU question not found in the dataset"),
+        (Category::Gpqa, "GPQA question not found in the dataset"),
+        (
+            Category::MmluPro,
+            "MMLU-Pro question not found in the dataset",
+        ),
+        (Category::Aime, "AIME question not found in the dataset"),
+    ];
 
-    assert_eq!(final_session.status, RunStatus::FAILED);
-    let output = final_session.get_accumulated_output();
-    assert!(
-        output.contains("no QA execution path for category aime yet"),
-        "the loud failure: {output}"
+    for (category, expected) in cases {
+        let sm = SessionManager::new();
+        let session = sm
+            .create_session(
+                "direct".to_string(),
+                vec!["unknown".to_string()],
+                MODEL.to_string(),
+                None,
+                Some("unknown-question-999".to_string()),
+                false,
+                300_000,
+            )
+            .with_category_value(category);
+
+        let final_session = run(&harness, &sm, session).await;
+
+        assert_eq!(final_session.status, RunStatus::FAILED, "{category}");
+        let output = final_session.get_accumulated_output();
+        assert!(
+            output.contains(expected),
+            "{category}: the category-specific QA not-found error, got: {output}"
+        );
+        assert!(
+            !output.contains("no QA execution path"),
+            "{category}: must route to its arm, not the pathless fallback"
+        );
+    }
+
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        0,
+        "an unknown id fails before any request, in every QA arm"
     );
-    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
 }
 
 // =============================================================================

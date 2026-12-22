@@ -18,6 +18,7 @@ use benchmark_core::mmlu_client::{MmluClient, MmluClientError};
 use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_mmlu::MmluQuestion;
+use benchmark_qa::aime::AimeQuestion;
 use benchmark_qa::gpqa::GpqaQuestion;
 use benchmark_qa::mmlupro::MmluProQuestion;
 use benchmark_types::agent::Agent;
@@ -461,11 +462,10 @@ impl BenchmarkExecutor {
                 agent_name, languages, model, thinking_level, exercise_name
             );
 
-            // QA runs (MMLU, GPQA and MMLU-Pro today; AIME as its dataset
-            // lands) are answered by a direct chat-completions call — no agent, no
-            // sandbox, no detached grading. Dispatch before agent construction
-            // so a `direct` QA session can never fall into the ClaudeAgent
-            // fallback below.
+            // QA runs (MMLU, GPQA, MMLU-Pro and AIME) are answered by a direct
+            // chat-completions call — no agent, no sandbox, no detached
+            // grading. Dispatch before agent construction so a `direct` QA
+            // session can never fall into the ClaudeAgent fallback below.
             if session.category.is_qa() {
                 self.execute_qa(session, cancellation_token.as_ref())
                     .await?;
@@ -577,11 +577,13 @@ impl BenchmarkExecutor {
     /// The category-parameterized entry point (generalized from
     /// `execute_mmlu`): dispatches on the session's QA category through the
     /// [`QaItem`](benchmark_qa::QaItem) surface. MMLU runs through
-    /// [`Self::execute_qa_mmlu`], GPQA through [`Self::execute_qa_gpqa`], and
-    /// MMLU-Pro through [`Self::execute_qa_mmlupro`]; their outcome rules are
-    /// the same. AIME lands with its dataset (plan stage 4) and fails loudly
-    /// until then — a session in a category without an execution path must
-    /// never fall into an agent path it cannot run.
+    /// [`Self::execute_qa_mmlu`], GPQA through [`Self::execute_qa_gpqa`],
+    /// MMLU-Pro through [`Self::execute_qa_mmlupro`], and AIME through
+    /// [`Self::execute_qa_aime`]; their outcome rules are the same. Every QA
+    /// category has an execution path — a session in a category WITHOUT one
+    /// must never fall into an agent path it cannot run, so the fallback arm
+    /// fails loudly (there is no pathless QA category left today; the arm is
+    /// the guard for any future one).
     ///
     /// No agent, no sandbox, and no detached grading task — QA never enters
     /// GRADING. The request goes straight to the inference endpoint; the reply
@@ -612,14 +614,17 @@ impl BenchmarkExecutor {
             benchmark_types::Category::MmluPro => {
                 self.execute_qa_mmlupro(session, cancellation).await
             }
+            benchmark_types::Category::Aime => self.execute_qa_aime(session, cancellation).await,
             other => {
-                // AIME's execution path lands with its dataset (plan stage
-                // 4): it will read the same dispatch surface and the `qa`
-                // timeout budget. Until then, a session in a category without
-                // an execution path is a protocol error — fail loudly rather
-                // than silently mis-grade or fall into an agent path.
+                // Every QA category has an execution path today. This arm is
+                // the guard for a future category added to `Category` without
+                // one: a session in a category without an execution path is a
+                // protocol error — fail loudly rather than silently mis-grade
+                // or fall into an agent path. (`Category::is_qa` is the
+                // membership the QA routes schedule against; a non-QA category
+                // never reaches this dispatch.)
                 session.status = RunStatus::FAILED;
-                let msg = format!("no QA execution path for category {other} yet");
+                let msg = format!("no QA execution path for category {other}");
                 session.set_error_message(&msg);
                 session.emit_output(&format!("QA run failed: {msg}\n"));
                 error!("{msg}");
@@ -1117,6 +1122,208 @@ impl BenchmarkExecutor {
                     );
                     session.set_error_message(&msg);
                     session.emit_output(&format!("MMLU-Pro run failed: {msg}\n"));
+                    error!("{msg}");
+                    return Ok(());
+                }
+
+                session.increment_completed();
+                // A graded-wrong answer is a measurement, not a failure: the
+                // session completes either way.
+                session.status = RunStatus::COMPLETED;
+                Ok(())
+            }
+        }
+    }
+
+    /// The AIME execution path: the same direct chat-completions call, the
+    /// same cancellation/watchdog/timeout path, and the same outcome rules
+    /// as [`Self::execute_qa_mmlupro`] — dispatching through the
+    /// [`QaItem`](benchmark_qa::QaItem) surface with the AIME variant.
+    ///
+    /// The pool is the full embedded 1,020 (`benchmark_qa::aime::aime_questions`
+    /// — the pinned problem set, no runtime draw: the accepted-answer sets are
+    /// frozen in the dataset, so nothing is sampled or shuffled at run time;
+    /// the year-subset selection is the scheduler's job, not the executor's).
+    /// The prompt is the zero-shot CoT of `benchmark_qa::aime::build_aime_prompt`
+    /// via `qa_build_prompt` — AIME is ALWAYS zero-shot, so the session's
+    /// `mmlu_shots`/`mmlu_seed` run-parameter fields are NOT read: the result
+    /// records `qa_shots = Some(0)` and `qa_seed = None` (AIME samples nothing).
+    ///
+    /// Grading is the integer family through `qa_build_prompt`'s sibling
+    /// `grade`: `parse_integer_answer` extracts the value (boxed-first,
+    /// the last valid `answer` marker, the last non-empty line; out-of-range
+    /// candidates are unparseable, never clamped) and correctness is
+    /// `answer_accepted` set membership in the problem's `accepted_answers`
+    /// (the multi-answer problem 2022 AIME II #8 accepts both 80 and 81).
+    /// An unparseable reply is graded wrong.
+    ///
+    /// Result plumbing: `qa_graded = Some(true)`, `qa_year = Some(parsed
+    /// i32)` (the year bridge — `AimeQuestion.year` is a 4-digit String,
+    /// review decision N1; the frozen result schema's `qa_year` is `Option<i32>`),
+    /// `qa_part = Some(AimePart::label())` (the sitting's group label, the
+    /// `qa.lock.yaml` `groups.parts` key). `language` is the year — the
+    /// `QaPoolItem::group` every QA category namespaces by.
+    async fn execute_qa_aime(
+        &self,
+        session: &mut BenchmarkSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        // Check for cancellation — the token fires even though this local
+        // session copy never sees the manager's status change.
+        if session.status == RunStatus::CANCELLED || cancellation.is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        let agent_name = session.agent_name.clone();
+        let model = session.model.clone();
+        let question_id = session.exercise_name.clone().unwrap_or_default();
+
+        // AIME has nothing to call without an endpoint.
+        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+            session.status = RunStatus::FAILED;
+            let msg = "no inference endpoint configured — AIME runs need \
+                         `inference_endpoint` in config.yaml"
+                .to_string();
+            session.set_error_message(&msg);
+            session.emit_output(&format!("AIME run failed: {msg}\n"));
+            error!("AIME run {question_id}: {msg}");
+            return Ok(());
+        };
+
+        // The question pool is the full embedded AIME set; an unknown id is a
+        // protocol failure of the queue, not of the model.
+        let question = match benchmark_qa::aime::aime_questions()
+            .iter()
+            .find(|q| q.id == question_id)
+        {
+            Some(q) => q.clone(),
+            None => {
+                session.status = RunStatus::FAILED;
+                let msg = format!("AIME question not found in the dataset: {question_id}");
+                session.set_error_message(&msg);
+                session.emit_output(&format!("AIME run failed: {msg}\n"));
+                error!("{msg}");
+                return Ok(());
+            }
+        };
+
+        // The year bridge: the result schema's `qa_year` is `Option<i32>`
+        // (Task 3, frozen), but `AimeQuestion.year` is a STRING (review
+        // decision N1). Parse the validated 4-digit year across the type
+        // bridge. The pool's load guard pins `year` to 4 ascii digits, so
+        // this cannot fail — but a malformed year would be a protocol failure
+        // of the dataset, not of the model, and fails loudly rather than
+        // guessing a value.
+        let qa_year: i32 = match question.year.parse() {
+            Ok(year) => year,
+            Err(e) => {
+                session.status = RunStatus::FAILED;
+                let msg = format!(
+                    "AIME question {}: year `{}` is not a valid i32: {e}",
+                    question.id, question.year
+                );
+                session.set_error_message(&msg);
+                session.emit_output(&format!("AIME run failed: {msg}\n"));
+                error!("{msg}");
+                return Ok(());
+            }
+        };
+
+        // The dispatch surface's AIME item + prompt: zero-shot CoT through
+        // `qa_build_prompt` (no exemplars ever, no shots parameter — AIME
+        // samples nothing at runtime, so the session's `mmlu_shots`/`mmlu_seed`
+        // run-parameter fields are never read).
+        let item = benchmark_qa::QaItem::Aime(question.clone());
+        let prompt = benchmark_qa::qa_build_prompt(&item, 0, &[]);
+
+        session.emit_output(&format!(
+            "Running AIME question {} (zero-shot)\n",
+            question.id
+        ));
+
+        let start = std::time::Instant::now();
+        let start_time = chrono::Utc::now();
+        let reply = client.chat(&model, &prompt, cancellation).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let end_time = chrono::Utc::now();
+
+        match reply {
+            Err(MmluClientError::Cancelled) => {
+                // The token fired mid-request: the tail of `execute` moves the
+                // session to CANCELLED (the token is cancelled by definition).
+                session.emit_output("Benchmark cancelled\n");
+                Ok(())
+            }
+            Err(e) => {
+                // Transport/protocol failure: not graded, nothing saved, the
+                // session ends FAILED with the concrete error.
+                session.status = RunStatus::FAILED;
+                let msg = format!("AIME request failed for {}: {e}", question.id);
+                session.set_error_message(&msg);
+                session.emit_output(&format!("AIME run failed: {msg}\n"));
+                error!("{msg}");
+                Ok(())
+            }
+            Ok(reply) => {
+                // Cancellation can fire between the endpoint's successful
+                // answer and grading: a cancelled session must not save a
+                // result. The outer finalize in `execute` moves the session
+                // to CANCELLED (the token is cancelled by definition).
+                if cancellation.is_some_and(|t| t.is_cancelled()) {
+                    session.emit_output("Benchmark cancelled\n");
+                    return Ok(());
+                }
+
+                // Inline grading through the dispatch surface: the integer
+                // family — `parse_integer_answer` + `answer_accepted` set
+                // membership; an unparseable reply is graded wrong (no LLM
+                // judge, no retry). The raw reply never leaves this function.
+                let grade = benchmark_qa::grade(&item, &reply);
+                let correct = grade.is_correct();
+                let parsed = match grade.parsed() {
+                    Some(benchmark_qa::QaParsed::Integer(value)) => Some(value),
+                    _ => None,
+                };
+                let verdict = aime_verdict(&question, parsed);
+
+                let result = AgentResult::builder()
+                    .category(benchmark_types::Category::Aime)
+                    .exercise_name(question.id.clone())
+                    .language(question.year.clone())
+                    .success(correct)
+                    .exit_code(i32::from(!correct))
+                    .output(verdict.clone())
+                    .duration_ms(duration_ms)
+                    .start_time(start_time.to_rfc3339())
+                    .end_time(end_time.to_rfc3339())
+                    .model(model.clone())
+                    // AIME result plumbing: graded inline (correct or wrong
+                    // alike), always zero-shot, and no runtime seed — the
+                    // accepted-answer sets are frozen in the dataset, so
+                    // nothing is drawn or shuffled at run time. The year and
+                    // sitting are AIME's own fields: `qa_year` is the parsed
+                    // 4-digit year, `qa_part` the sitting's group label.
+                    .qa_graded(Some(true))
+                    .qa_shots(Some(0))
+                    .qa_seed(None)
+                    .qa_year(Some(qa_year))
+                    .qa_part(Some(question.part.label().to_string()))
+                    .build();
+
+                session.emit_output(&format!("{verdict}\n"));
+                if let Err(e) =
+                    self.save_single_result(&result, &agent_name, &question.year, &model)
+                {
+                    // A graded reply that cannot be persisted is a failure,
+                    // not a completed run: the result would be lost while
+                    // the session claimed success. End FAILED with the
+                    // concrete (content-free) error; completed stays put.
+                    session.status = RunStatus::FAILED;
+                    let msg = format!("AIME result could not be saved for {}: {e:#}", question.id);
+                    session.set_error_message(&msg);
+                    session.emit_output(&format!("AIME run failed: {msg}\n"));
                     error!("{msg}");
                     return Ok(());
                 }
@@ -1968,6 +2175,47 @@ fn mmlupro_verdict(question: &MmluProQuestion, parsed: Option<u8>) -> String {
     }
 }
 
+/// The concise grading verdict for one AIME reply — the same contract
+/// [`mmlu_verdict`], [`gpqa_verdict`] and [`mmlupro_verdict`] keep for their
+/// categories: the only AIME content that may reach the session output, a
+/// result file, or a log. Never contains the raw model reply or the prompt.
+///
+/// The integer family differs from the letter family in one visible way: a
+/// multi-answer problem (2022 AIME II #8 accepts [80, 81]) grades correct on
+/// EITHER accepted value, and `QaGrade::Correct` records the value the reply
+/// PARSED to. So a correct verdict names the PARSED value (81 when the model
+/// answered 81), while the expected value named on a wrong/unparseable verdict
+/// is the canonical FIRST accepted answer (`QaExpected::Integer` carries one
+/// value — upstream order is preserved, so the first is the canonical one).
+/// Correctness is re-derived here with [`benchmark_qa::answer_accepted`], the
+/// exact membership test `grade`'s integer arm uses, so it can never disagree
+/// with the grade the executor recorded.
+fn aime_verdict(question: &AimeQuestion, parsed: Option<u16>) -> String {
+    let accepted = &question.accepted_answers;
+    // The canonical expected value: the first accepted answer (upstream order
+    // preserved). The pool's load guard pins `accepted_answers` non-empty, so
+    // the `expect` is unreachable for any question from `aime_questions()`.
+    let expected = accepted
+        .first()
+        .copied()
+        .expect("AIME questions carry a non-empty accepted_answers set (load-time guard)");
+    match parsed {
+        // Correct: name the PARSED value — on a multi-answer problem it may be
+        // a non-first accepted value (e.g. 81 on 2022 AIME II #8).
+        Some(value) if benchmark_qa::answer_accepted(value, accepted) => {
+            format!("{}: correct ({})", question.id, value)
+        }
+        Some(value) => format!(
+            "{}: wrong (answered {}, expected {})",
+            question.id, value, expected
+        ),
+        None => format!(
+            "{}: unparseable reply, graded wrong (expected {})",
+            question.id, expected
+        ),
+    }
+}
+
 /// Save each result through `save_fn`, returning how many failed to persist.
 /// A persist failure is never silent: each one is logged at error level,
 /// emitted to the session output, and reflected in the session's error
@@ -2507,6 +2755,59 @@ mod tests {
         assert_eq!(
             mmlupro_verdict(&question, None),
             "4211: unparseable reply, graded wrong (expected C)"
+        );
+    }
+
+    /// The AIME verdict keeps the same contract as the letter-family verdicts
+    /// ([`mmlu_verdict`], [`gpqa_verdict`], [`mmlupro_verdict`]): it names the
+    /// question, the outcome, and the values — never the reply. The integer
+    /// family's one twist: a CORRECT verdict names the PARSED value (a
+    /// multi-answer problem may parse to a non-first accepted value, e.g. 81
+    /// on 2022 AIME II #8), while the expected value named on a wrong or
+    /// unparseable verdict is the canonical FIRST accepted answer.
+    #[test]
+    fn aime_verdict_covers_correct_wrong_and_unparseable() {
+        // Single-answer problem: accepted {463}.
+        let single = AimeQuestion {
+            id: "2025-i07".to_string(),
+            year: "2025".to_string(),
+            part: benchmark_qa::aime::AimePart::AimeI,
+            index: 7,
+            problem: "Question 2025-i07?".to_string(),
+            accepted_answers: vec![463],
+        };
+
+        assert_eq!(aime_verdict(&single, Some(463)), "2025-i07: correct (463)");
+        assert_eq!(
+            aime_verdict(&single, Some(462)),
+            "2025-i07: wrong (answered 462, expected 463)"
+        );
+        assert_eq!(
+            aime_verdict(&single, None),
+            "2025-i07: unparseable reply, graded wrong (expected 463)"
+        );
+
+        // Multi-answer problem: accepted {80, 81} (2022 AIME II #8). A correct
+        // verdict names the PARSED value — 81 when the reply parsed to 81 —
+        // while the expected value is the canonical first accepted answer, 80.
+        let multi = AimeQuestion {
+            id: "2022-ii08".to_string(),
+            year: "2022".to_string(),
+            part: benchmark_qa::aime::AimePart::AimeII,
+            index: 8,
+            problem: "Question 2022-ii08?".to_string(),
+            accepted_answers: vec![80, 81],
+        };
+
+        assert_eq!(aime_verdict(&multi, Some(80)), "2022-ii08: correct (80)");
+        assert_eq!(aime_verdict(&multi, Some(81)), "2022-ii08: correct (81)");
+        assert_eq!(
+            aime_verdict(&multi, Some(82)),
+            "2022-ii08: wrong (answered 82, expected 80)"
+        );
+        assert_eq!(
+            aime_verdict(&multi, None),
+            "2022-ii08: unparseable reply, graded wrong (expected 80)"
         );
     }
 

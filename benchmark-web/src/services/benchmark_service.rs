@@ -282,6 +282,63 @@ impl BenchmarkService {
         )
     }
 
+    /// Schedule an AIME run: the FULL embedded pool (1,020 problems), one
+    /// queue item each — or a deterministic YEAR SUBSET of it.
+    ///
+    /// `years = None` schedules the FULL embedded pool (all 1,020), one queue
+    /// item each. `years = Some(list)` filters the pool to the problems whose
+    /// year is in `list` — a pure membership filter that preserves the pool's
+    /// deterministic order (the pool loads once, ordered by year, then
+    /// sitting, then index), so the same subset always yields the same items.
+    /// A year not present in the pool contributes nothing. There is NO
+    /// sampling and NO seed either way: the subset is deterministic pool
+    /// selection, not a draw.
+    ///
+    /// AIME is zero-shot: there is no shots/seed run parameter. The
+    /// scheduler's seed parameter is the frozen queue-format field and the
+    /// recorded value is a placeholder the AIME executor ignores (saved
+    /// results record `qa_seed = None`); `shots` is recorded as 0 (zero-shot)
+    /// on every item. Queue items carry the problem id (e.g. `2025-i07`) as
+    /// the exercise; the executor looks up the
+    /// [`AimeQuestion`](benchmark_qa::aime::AimeQuestion) by id.
+    ///
+    /// **Year-subset representation (the contract Task 13b's form sends):**
+    /// `Option<Vec<String>>` of competition years — the same 4-digit strings
+    /// `AimeQuestion.year` carries (review decision N1). `None` = the full
+    /// pool; `Some(years)` = the problems in those years (e.g.
+    /// `Some(vec!["2024".into(), "2025".into()])`). The filter is pure set
+    /// membership, so the list's order and any duplicates are irrelevant; the
+    /// scheduled items stay in pool order.
+    pub fn schedule_aime(
+        &self,
+        model: String,
+        retry: bool,
+        parallelism: Option<u8>,
+        years: Option<Vec<String>>,
+    ) -> Vec<BenchmarkQueueItem> {
+        let pool = benchmark_qa::aime::aime_questions();
+        let questions: Vec<QaItem> = match years {
+            // Year subset: pure membership filter over the pool's
+            // deterministic order. A year not in the pool matches nothing.
+            Some(years) => pool
+                .iter()
+                .filter(|q| years.iter().any(|y| y == &q.year))
+                .map(|q| QaItem::Aime(q.clone()))
+                .collect(),
+            // None: the FULL embedded pool — all 1,020.
+            None => pool.iter().map(|q| QaItem::Aime(q.clone())).collect(),
+        };
+        self.queue_processor.schedule_qa(
+            Category::Aime,
+            questions,
+            model,
+            0, // zero-shot: AIME has no few-shot mode
+            0, // placeholder: AIME has no runtime seed (the pool is deterministic)
+            retry,
+            parallelism,
+        )
+    }
+
     /// Cancel a queue item.
     pub async fn cancel_queue_item(&self, item_id: &str) -> bool {
         self.queue_processor.cancel_queue_item(item_id).await
