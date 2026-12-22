@@ -607,9 +607,11 @@ async fn gpqa_unknown_question_fails_without_calling_the_endpoint() {
 }
 
 /// Dispatch precision: the categories without an execution path yet
-/// (MMLU-Pro, stage 3) still fail loudly — the GPQA arm did not swallow the
+/// (AIME, stage 4) still fail loudly — the GPQA arm did not swallow the
 /// fallback, and no session in an unrunnable category falls into an agent
-/// path.
+/// path. (This test used `Category::MmluPro` while MMLU-Pro had no execution
+/// path; Task 10c gave MMLU-Pro one — see `mmlupro_execution.rs` — so the
+/// fallback is now proven with AIME.)
 #[tokio::test]
 async fn categories_without_an_execution_path_still_fail_loudly() {
     let (endpoint, mock) = spawn_mock(vec![MockReply::ok("Answer: A")]).await;
@@ -625,14 +627,14 @@ async fn categories_without_an_execution_path_still_fail_loudly() {
             false,
             300_000,
         )
-        .with_category_value(Category::MmluPro);
+        .with_category_value(Category::Aime);
 
     let final_session = run(&harness, &sm, session).await;
 
     assert_eq!(final_session.status, RunStatus::FAILED);
     let output = final_session.get_accumulated_output();
     assert!(
-        output.contains("no QA execution path for category mmlupro yet"),
+        output.contains("no QA execution path for category aime yet"),
         "the loud failure: {output}"
     );
     assert_eq!(mock.calls.load(Ordering::SeqCst), 0);

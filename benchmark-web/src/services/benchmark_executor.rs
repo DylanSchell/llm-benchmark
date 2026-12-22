@@ -19,6 +19,7 @@ use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_mmlu::MmluQuestion;
 use benchmark_qa::gpqa::GpqaQuestion;
+use benchmark_qa::mmlupro::MmluProQuestion;
 use benchmark_types::agent::Agent;
 use benchmark_types::agent::AgentResult;
 use benchmark_types::agent::{PhasedOutcome, VerificationHandle};
@@ -460,8 +461,8 @@ impl BenchmarkExecutor {
                 agent_name, languages, model, thinking_level, exercise_name
             );
 
-            // QA runs (MMLU today; GPQA/MMLU-Pro/AIME as their datasets land)
-            // are answered by a direct chat-completions call — no agent, no
+            // QA runs (MMLU, GPQA and MMLU-Pro today; AIME as its dataset
+            // lands) are answered by a direct chat-completions call — no agent, no
             // sandbox, no detached grading. Dispatch before agent construction
             // so a `direct` QA session can never fall into the ClaudeAgent
             // fallback below.
@@ -576,11 +577,11 @@ impl BenchmarkExecutor {
     /// The category-parameterized entry point (generalized from
     /// `execute_mmlu`): dispatches on the session's QA category through the
     /// [`QaItem`](benchmark_qa::QaItem) surface. MMLU runs through
-    /// [`Self::execute_qa_mmlu`] and GPQA through [`Self::execute_qa_gpqa`];
-    /// their outcome rules are the same. MMLU-Pro and AIME land with their
-    /// datasets (plan stages 3–4) and fail loudly until then — a session in
-    /// one of those categories must never fall into an agent path it cannot
-    /// run.
+    /// [`Self::execute_qa_mmlu`], GPQA through [`Self::execute_qa_gpqa`], and
+    /// MMLU-Pro through [`Self::execute_qa_mmlupro`]; their outcome rules are
+    /// the same. AIME lands with its dataset (plan stage 4) and fails loudly
+    /// until then — a session in a category without an execution path must
+    /// never fall into an agent path it cannot run.
     ///
     /// No agent, no sandbox, and no detached grading task — QA never enters
     /// GRADING. The request goes straight to the inference endpoint; the reply
@@ -608,12 +609,15 @@ impl BenchmarkExecutor {
         match session.category {
             benchmark_types::Category::Mmlu => self.execute_qa_mmlu(session, cancellation).await,
             benchmark_types::Category::Gpqa => self.execute_qa_gpqa(session, cancellation).await,
+            benchmark_types::Category::MmluPro => {
+                self.execute_qa_mmlupro(session, cancellation).await
+            }
             other => {
-                // Their execution paths land with their datasets (plan stages
-                // 3–4): they will read the same dispatch surface and the `qa`
-                // timeout budget. Until then, a session in one of those
-                // categories is a protocol error — fail loudly rather than
-                // silently mis-grade or fall into an agent path.
+                // AIME's execution path lands with its dataset (plan stage
+                // 4): it will read the same dispatch surface and the `qa`
+                // timeout budget. Until then, a session in a category without
+                // an execution path is a protocol error — fail loudly rather
+                // than silently mis-grade or fall into an agent path.
                 session.status = RunStatus::FAILED;
                 let msg = format!("no QA execution path for category {other} yet");
                 session.set_error_message(&msg);
@@ -936,6 +940,183 @@ impl BenchmarkExecutor {
                     let msg = format!("GPQA result could not be saved for {}: {e:#}", question.id);
                     session.set_error_message(&msg);
                     session.emit_output(&format!("GPQA run failed: {msg}\n"));
+                    error!("{msg}");
+                    return Ok(());
+                }
+
+                session.increment_completed();
+                // A graded-wrong answer is a measurement, not a failure: the
+                // session completes either way.
+                session.status = RunStatus::COMPLETED;
+                Ok(())
+            }
+        }
+    }
+
+    /// The MMLU-Pro execution path: the same direct chat-completions call,
+    /// the same cancellation/watchdog/timeout path, and the same outcome rules
+    /// as [`Self::execute_qa_gpqa`] — dispatching through the
+    /// [`QaItem`](benchmark_qa::QaItem) surface with the MMLU-Pro variant.
+    ///
+    /// The pool is the full embedded 12,032
+    /// (`benchmark_qa::mmlupro::mmlupro_questions` — the pinned test split,
+    /// no runtime draw: the answer letters are frozen in the dataset, so
+    /// nothing is sampled or shuffled at run time). The prompt is the 0-shot /
+    /// 5-shot CoT of `benchmark_qa::mmlupro` via `qa_build_prompt`: the
+    /// session's `mmlu_shots` run parameter (the frozen queue-format field
+    /// name, shared by every QA category) selects the renderer — 0 =
+    /// zero-shot CoT, 5 = five-shot CoT with the category's validation-split
+    /// exemplars, which the dispatch surface draws from the embedded
+    /// validation split itself. `mmlu_seed` is NOT read: MMLU-Pro samples
+    /// nothing, so the result records `qa_shots = Some(shots)` (the mode run)
+    /// and `qa_seed = None` (no runtime seed exists).
+    async fn execute_qa_mmlupro(
+        &self,
+        session: &mut BenchmarkSession,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
+        // Check for cancellation — the token fires even though this local
+        // session copy never sees the manager's status change.
+        if session.status == RunStatus::CANCELLED || cancellation.is_some_and(|t| t.is_cancelled())
+        {
+            session.emit_output("Benchmark cancelled\n");
+            return Ok(());
+        }
+
+        let agent_name = session.agent_name.clone();
+        let model = session.model.clone();
+        let question_id = session.exercise_name.clone().unwrap_or_default();
+
+        // MMLU-Pro has nothing to call without an endpoint.
+        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+            session.status = RunStatus::FAILED;
+            let msg = "no inference endpoint configured — MMLU-Pro runs need \
+                         `inference_endpoint` in config.yaml"
+                .to_string();
+            session.set_error_message(&msg);
+            session.emit_output(&format!("MMLU-Pro run failed: {msg}\n"));
+            error!("MMLU-Pro run {question_id}: {msg}");
+            return Ok(());
+        };
+
+        // The question pool is the full embedded MMLU-Pro test set; an
+        // unknown id is a protocol failure of the queue, not of the model.
+        let question = match benchmark_qa::mmlupro::mmlupro_questions()
+            .iter()
+            .find(|q| q.question_id == question_id)
+        {
+            Some(q) => q.clone(),
+            None => {
+                session.status = RunStatus::FAILED;
+                let msg = format!("MMLU-Pro question not found in the dataset: {question_id}");
+                session.set_error_message(&msg);
+                session.emit_output(&format!("MMLU-Pro run failed: {msg}\n"));
+                error!("{msg}");
+                return Ok(());
+            }
+        };
+
+        // The few-shot mode is the session's run parameter (the queue item's
+        // `mmlu_shots` field — the frozen queue format keeps the `mmlu_`
+        // names for every QA category): 0 = zero-shot CoT, 5 = five-shot CoT.
+        let shots = session.mmlu_shots.unwrap_or(0);
+
+        // The dispatch surface's MMLU-Pro item + prompt: `qa_build_prompt`
+        // routes the variant to the 0-shot / 5-shot CoT renderer and draws
+        // the exemplars from the embedded validation split by category —
+        // the exemplar slice stays empty (the surface's debug assertion
+        // enforces it).
+        let item = benchmark_qa::QaItem::Mmlupro(question.clone());
+        let prompt = benchmark_qa::qa_build_prompt(&item, shots, &[]);
+
+        session.emit_output(&format!(
+            "Running MMLU-Pro question {} ({} shot)\n",
+            question.question_id, shots
+        ));
+
+        let start = std::time::Instant::now();
+        let start_time = chrono::Utc::now();
+        let reply = client.chat(&model, &prompt, cancellation).await;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let end_time = chrono::Utc::now();
+
+        match reply {
+            Err(MmluClientError::Cancelled) => {
+                // The token fired mid-request: the tail of `execute` moves the
+                // session to CANCELLED (the token is cancelled by definition).
+                session.emit_output("Benchmark cancelled\n");
+                Ok(())
+            }
+            Err(e) => {
+                // Transport/protocol failure: not graded, nothing saved, the
+                // session ends FAILED with the concrete error.
+                session.status = RunStatus::FAILED;
+                let msg = format!("MMLU-Pro request failed for {}: {e}", question.question_id);
+                session.set_error_message(&msg);
+                session.emit_output(&format!("MMLU-Pro run failed: {msg}\n"));
+                error!("{msg}");
+                Ok(())
+            }
+            Ok(reply) => {
+                // Cancellation can fire between the endpoint's successful
+                // answer and grading: a cancelled session must not save a
+                // result. The outer finalize in `execute` moves the session
+                // to CANCELLED (the token is cancelled by definition).
+                if cancellation.is_some_and(|t| t.is_cancelled()) {
+                    session.emit_output("Benchmark cancelled\n");
+                    return Ok(());
+                }
+
+                // Inline grading through the dispatch surface: the letter
+                // family bounded by the question's choice count (3–10 →
+                // A–J); an unparseable reply is graded wrong (no LLM judge,
+                // no retry). The raw reply never leaves this function.
+                let grade = benchmark_qa::grade(&item, &reply);
+                let correct = grade.is_correct();
+                let parsed = match grade.parsed() {
+                    Some(benchmark_qa::QaParsed::Letter(letter)) => Some(letter),
+                    _ => None,
+                };
+                let verdict = mmlupro_verdict(&question, parsed);
+
+                let result = AgentResult::builder()
+                    .category(benchmark_types::Category::MmluPro)
+                    .exercise_name(question.question_id.clone())
+                    .language(question.category.clone())
+                    .success(correct)
+                    .exit_code(i32::from(!correct))
+                    .output(verdict.clone())
+                    .duration_ms(duration_ms)
+                    .start_time(start_time.to_rfc3339())
+                    .end_time(end_time.to_rfc3339())
+                    .model(model.clone())
+                    // MMLU-Pro result plumbing: graded inline (correct or
+                    // wrong alike), the shots mode recorded on the result,
+                    // and no runtime seed — the answer letters are frozen in
+                    // the dataset, so nothing is drawn or shuffled at run
+                    // time. qa_year/qa_part are AIME fields: None.
+                    .qa_graded(Some(true))
+                    .qa_shots(Some(shots))
+                    .qa_seed(None)
+                    .qa_year(None)
+                    .qa_part(None)
+                    .build();
+
+                session.emit_output(&format!("{verdict}\n"));
+                if let Err(e) =
+                    self.save_single_result(&result, &agent_name, &question.category, &model)
+                {
+                    // A graded reply that cannot be persisted is a failure,
+                    // not a completed run: the result would be lost while
+                    // the session claimed success. End FAILED with the
+                    // concrete (content-free) error; completed stays put.
+                    session.status = RunStatus::FAILED;
+                    let msg = format!(
+                        "MMLU-Pro result could not be saved for {}: {e:#}",
+                        question.question_id
+                    );
+                    session.set_error_message(&msg);
+                    session.emit_output(&format!("MMLU-Pro run failed: {msg}\n"));
                     error!("{msg}");
                     return Ok(());
                 }
@@ -1762,6 +1943,31 @@ fn gpqa_verdict(question: &GpqaQuestion, parsed: Option<u8>) -> String {
     }
 }
 
+/// The concise grading verdict for one MMLU-Pro reply — the same contract
+/// [`mmlu_verdict`] and [`gpqa_verdict`] keep for their categories: the only
+/// MMLU-Pro content that may reach the session output, a result file, or a
+/// log. Never contains the raw model reply or the prompt. The expected letter
+/// is derived from the graded `answer_index` (the pool's load guard pins it
+/// equal to the record's `answer` letter).
+fn mmlupro_verdict(question: &MmluProQuestion, parsed: Option<u8>) -> String {
+    let expected = (b'A' + question.answer_index) as char;
+    match parsed {
+        Some(letter) if letter == question.answer_index => {
+            format!("{}: correct ({})", question.question_id, expected)
+        }
+        Some(letter) => format!(
+            "{}: wrong (answered {}, expected {})",
+            question.question_id,
+            (b'A' + letter) as char,
+            expected
+        ),
+        None => format!(
+            "{}: unparseable reply, graded wrong (expected {})",
+            question.question_id, expected
+        ),
+    }
+}
+
 /// Save each result through `save_fn`, returning how many failed to persist.
 /// A persist failure is never silent: each one is logged at error level,
 /// emitted to the session output, and reflected in the session's error
@@ -2274,6 +2480,33 @@ mod tests {
         assert_eq!(
             gpqa_verdict(&question, None),
             "organic_chemistry-001: unparseable reply, graded wrong (expected C)"
+        );
+    }
+
+    /// The MMLU-Pro verdict keeps the same contract as [`mmlu_verdict`] and
+    /// [`gpqa_verdict`]: it names the question, the outcome, and the letters —
+    /// never the reply. The expected letter is derived from `answer_index`
+    /// (a ten-option question reaches J).
+    #[test]
+    fn mmlupro_verdict_covers_correct_wrong_and_unparseable() {
+        let question = MmluProQuestion {
+            question_id: "4211".to_string(),
+            question: "Question 4211?".to_string(),
+            options: (0..10).map(|i| format!("opt{i}")).collect(),
+            answer: "C".to_string(),
+            answer_index: 2,
+            category: "physics".to_string(),
+            src: "ori_mmlu-physics".to_string(),
+        };
+
+        assert_eq!(mmlupro_verdict(&question, Some(2)), "4211: correct (C)");
+        assert_eq!(
+            mmlupro_verdict(&question, Some(9)),
+            "4211: wrong (answered J, expected C)"
+        );
+        assert_eq!(
+            mmlupro_verdict(&question, None),
+            "4211: unparseable reply, graded wrong (expected C)"
         );
     }
 

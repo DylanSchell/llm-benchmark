@@ -211,6 +211,43 @@ impl BenchmarkService {
         )
     }
 
+    /// Schedule an MMLU-Pro run: the FULL embedded pool (12,032 questions),
+    /// one queue item each — no stratified sampling (the test split is the
+    /// pinned, full pool: the answer letters are frozen in the dataset, so
+    /// nothing is drawn or shuffled at run time), and no runtime seed: the
+    /// scheduler's seed parameter is the frozen queue-format field and the
+    /// recorded value is a placeholder the MMLU-Pro executor ignores (saved
+    /// results record `qa_seed = None`).
+    ///
+    /// `shots` is the run's few-shot mode — 0 (zero-shot CoT) or 5 (five-shot
+    /// CoT with the category's validation-split exemplars): it is recorded on
+    /// every queue item (and therefore on every saved result's `qa_shots`)
+    /// and read back by the executor to pick the prompt renderer. The product
+    /// default — which mode the run form pre-selects — is deliberately NOT
+    /// decided here; `shots` is a required parameter (the run-form wiring is
+    /// the web task's call).
+    pub fn schedule_mmlupro(
+        &self,
+        model: String,
+        shots: u8,
+        retry: bool,
+        parallelism: Option<u8>,
+    ) -> Vec<BenchmarkQueueItem> {
+        let questions: Vec<QaItem> = benchmark_qa::mmlupro::mmlupro_questions()
+            .iter()
+            .map(|q| QaItem::Mmlupro(q.clone()))
+            .collect();
+        self.queue_processor.schedule_qa(
+            Category::MmluPro,
+            questions,
+            model,
+            shots,
+            0, // placeholder: MMLU-Pro has no runtime seed (answers are frozen)
+            retry,
+            parallelism,
+        )
+    }
+
     /// Cancel a queue item.
     pub async fn cancel_queue_item(&self, item_id: &str) -> bool {
         self.queue_processor.cancel_queue_item(item_id).await
