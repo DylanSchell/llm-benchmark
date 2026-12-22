@@ -826,7 +826,7 @@ impl BenchmarkExecutor {
         let question_id = session.exercise_name.clone().unwrap_or_default();
 
         // GPQA has nothing to call without an endpoint.
-        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+        let Some(client) = MmluClient::from_qa_config(&self.config_ref) else {
             session.status = RunStatus::FAILED;
             let msg = "no inference endpoint configured — GPQA runs need \
                          `inference_endpoint` in config.yaml"
@@ -993,7 +993,7 @@ impl BenchmarkExecutor {
         let question_id = session.exercise_name.clone().unwrap_or_default();
 
         // MMLU-Pro has nothing to call without an endpoint.
-        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+        let Some(client) = MmluClient::from_qa_config(&self.config_ref) else {
             session.status = RunStatus::FAILED;
             let msg = "no inference endpoint configured — MMLU-Pro runs need \
                          `inference_endpoint` in config.yaml"
@@ -1181,7 +1181,7 @@ impl BenchmarkExecutor {
         let question_id = session.exercise_name.clone().unwrap_or_default();
 
         // AIME has nothing to call without an endpoint.
-        let Some(client) = MmluClient::from_config(&self.config_ref) else {
+        let Some(client) = MmluClient::from_qa_config(&self.config_ref) else {
             session.status = RunStatus::FAILED;
             let msg = "no inference endpoint configured — AIME runs need \
                          `inference_endpoint` in config.yaml"

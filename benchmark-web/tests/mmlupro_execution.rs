@@ -155,7 +155,7 @@ async fn harness(endpoint: &str) -> Harness {
     std::fs::write(
         &config_path,
         format!(
-            "inference_endpoint: \"{endpoint}\"\ndocker:\n  httpbin:\n    enabled: false\nmmlu:\n  request_timeout_secs: 10\n"
+            "inference_endpoint: \"{endpoint}\"\ndocker:\n  httpbin:\n    enabled: false\nqa:\n  request_timeout_secs: 10\n"
         ),
     )
     .expect("write test config");
@@ -234,7 +234,7 @@ async fn queue_processor(endpoint: &str, results_dir: &std::path::Path) -> Queue
     std::fs::write(
         &config_path,
         format!(
-            "inference_endpoint: \"{endpoint}\"\ndocker:\n  httpbin:\n    enabled: false\nmmlu:\n  request_timeout_secs: 10\n"
+            "inference_endpoint: \"{endpoint}\"\ndocker:\n  httpbin:\n    enabled: false\nqa:\n  request_timeout_secs: 10\n"
         ),
     )
     .expect("write test config");

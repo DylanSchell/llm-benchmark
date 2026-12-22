@@ -7,8 +7,11 @@
 //!
 //! The client is deliberately small and leak-free:
 //!
-//! - It reads the endpoint, API key and request timeout from [`Config`]
-//!   (`inference_endpoint`, `api_key`, `mmlu.request_timeout_secs`).
+//! - It reads the endpoint and API key from [`Config`]
+//!   (`inference_endpoint`, `api_key`) and its request timeout from the knob
+//!   of the path that builds it: [`MmluClient::from_config`] reads
+//!   `mmlu.request_timeout_secs` (MMLU runs), [`MmluClient::from_qa_config`]
+//!   reads `qa.request_timeout_secs` (the GPQA/MMLU-Pro/AIME runs).
 //! - Requests are cancellation-token-aware: the token is checked before every
 //!   attempt and raced against the in-flight send and the response body read,
 //!   so a cancelled session aborts the HTTP request — including a 200 whose
@@ -84,6 +87,12 @@ impl std::error::Error for MmluClientError {}
 pub struct MmluClient {
     endpoint: String,
     api_key: Option<String>,
+    /// The per-request timeout this client was built with. reqwest does not
+    /// expose its configured timeout, so it is kept here to make the resolved
+    /// value observable (and assertable in tests). Read only by tests, hence
+    /// the allow.
+    #[allow(dead_code)]
+    request_timeout: Duration,
     client: reqwest::Client,
 }
 
@@ -103,19 +112,40 @@ impl MmluClient {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(str::to_string),
+            request_timeout,
             client,
         }
     }
 
-    /// Build the client from the benchmark config. `None` when no inference
-    /// endpoint is configured and none was detected at startup — MMLU runs
-    /// have nothing to call then.
+    /// Build the MMLU client from the benchmark config. `None` when no
+    /// inference endpoint is configured and none was detected at startup —
+    /// MMLU runs have nothing to call then. The per-request timeout comes
+    /// from `mmlu.request_timeout_secs`.
     pub fn from_config(config: &Config) -> Option<Self> {
+        Self::from_config_with_timeout(
+            config,
+            Duration::from_secs(config.mmlu.request_timeout_secs),
+        )
+    }
+
+    /// Build the client for the QA categories other than MMLU (GPQA,
+    /// MMLU-Pro, AIME) from the benchmark config. `None` when no inference
+    /// endpoint is configured and none was detected at startup. The
+    /// per-request timeout comes from `qa.request_timeout_secs` — a budget of
+    /// its own, since AIME CoT replies on reasoning models can run long.
+    pub fn from_qa_config(config: &Config) -> Option<Self> {
+        Self::from_config_with_timeout(config, Duration::from_secs(config.qa.request_timeout_secs))
+    }
+
+    /// Shared endpoint/API-key handling for the two config constructors:
+    /// `None` when no inference endpoint is configured, otherwise a client
+    /// bounded by `request_timeout`.
+    fn from_config_with_timeout(config: &Config, request_timeout: Duration) -> Option<Self> {
         let endpoint = config.inference_endpoint.as_deref()?;
         Some(Self::new(
             endpoint,
             config.api_key.as_deref(),
-            Duration::from_secs(config.mmlu.request_timeout_secs),
+            request_timeout,
         ))
     }
 
@@ -716,6 +746,41 @@ mod tests {
         config.api_key = Some("  ".to_string());
         let client = MmluClient::from_config(&config).unwrap();
         assert_eq!(client.api_key, None);
+    }
+
+    #[test]
+    fn from_qa_config_reads_the_qa_knob_and_from_config_reads_the_mmlu_knob() {
+        let mut config = Config::default();
+        assert!(
+            MmluClient::from_qa_config(&config).is_none(),
+            "no endpoint configured: nothing to call"
+        );
+
+        config.inference_endpoint = Some("http://localhost:8080/v1".to_string());
+        config.api_key = Some("k".to_string());
+        // The two knobs deliberately differ, so a client built from either
+        // constructor pins which one was read: `from_qa_config` must yield
+        // the `qa` value, `from_config` the `mmlu` value.
+        config.qa.request_timeout_secs = 42;
+        config.mmlu.request_timeout_secs = 99;
+
+        let qa = MmluClient::from_qa_config(&config).expect("endpoint configured");
+        assert_eq!(qa.endpoint, "http://localhost:8080/v1");
+        assert_eq!(qa.api_key.as_deref(), Some("k"));
+        assert_eq!(
+            qa.request_timeout,
+            Duration::from_secs(42),
+            "from_qa_config must read qa.request_timeout_secs"
+        );
+
+        let mmlu = MmluClient::from_config(&config).expect("endpoint configured");
+        assert_eq!(mmlu.endpoint, "http://localhost:8080/v1");
+        assert_eq!(mmlu.api_key.as_deref(), Some("k"));
+        assert_eq!(
+            mmlu.request_timeout,
+            Duration::from_secs(99),
+            "from_config must keep reading mmlu.request_timeout_secs"
+        );
     }
 
     #[test]
