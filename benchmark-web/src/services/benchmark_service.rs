@@ -15,6 +15,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
 
+/// The fixed seed for the optional MMLU-Pro stratified subset draw
+/// (`schedule_mmlupro`'s `sample_n`). MMLU-Pro has no runtime seed (the
+/// answer letters are frozen in the dataset), so the optional validation
+/// subset is pinned to a fixed seed instead: the same `sample_n` always
+/// draws the same subset — reproducible across runs and processes, and the
+/// guarantee the CP3 validation runs rely on.
+const MMLUPRO_SUBSET_SEED: u64 = 20_261_222;
+
 /// Facade service for benchmark operations.
 /// Coordinates between SessionManager, QueueProcessor, and ResultService.
 #[derive(Clone)]
@@ -211,13 +219,23 @@ impl BenchmarkService {
         )
     }
 
-    /// Schedule an MMLU-Pro run: the FULL embedded pool (12,032 questions),
+    /// Schedule an MMLU-Pro run, with an optional stratified subset size.
+    ///
+    /// `sample_n = None` schedules the FULL embedded pool (12,032 questions),
     /// one queue item each — no stratified sampling (the test split is the
     /// pinned, full pool: the answer letters are frozen in the dataset, so
-    /// nothing is drawn or shuffled at run time), and no runtime seed: the
-    /// scheduler's seed parameter is the frozen queue-format field and the
-    /// recorded value is a placeholder the MMLU-Pro executor ignores (saved
-    /// results record `qa_seed = None`).
+    /// nothing is drawn or shuffled at run time). `sample_n = Some(n)` draws
+    /// a stratified subset of `n` questions instead — the CP3 validation
+    /// enabler — through benchmark-qa's stratified sampler
+    /// ([`benchmark_qa::stratified_sample`]), stratified by the question's
+    /// category (`MmluProQuestion`'s `QaPoolItem::group`), at the fixed
+    /// [`MMLUPRO_SUBSET_SEED`]: the same `sample_n` always draws the same
+    /// subset, and `n` is clamped to the pool size per the sampler's
+    /// contract (n ≥ pool size → the full pool).
+    ///
+    /// There is no runtime seed either way: the scheduler's seed parameter is
+    /// the frozen queue-format field and the recorded value is a placeholder
+    /// the MMLU-Pro executor ignores (saved results record `qa_seed = None`).
     ///
     /// `shots` is the run's few-shot mode — 0 (zero-shot CoT) or 5 (five-shot
     /// CoT with the category's validation-split exemplars): it is recorded on
@@ -232,11 +250,27 @@ impl BenchmarkService {
         shots: u8,
         retry: bool,
         parallelism: Option<u8>,
+        sample_n: Option<usize>,
     ) -> Vec<BenchmarkQueueItem> {
-        let questions: Vec<QaItem> = benchmark_qa::mmlupro::mmlupro_questions()
-            .iter()
-            .map(|q| QaItem::Mmlupro(q.clone()))
-            .collect();
+        let questions: Vec<QaItem> = match sample_n {
+            // Stratified subset (CP3 validation): benchmark-qa's sampler,
+            // grouped by the question's category, fixed seed for
+            // determinism. The sampler clamps n to the pool size and its
+            // allocation always sums to exactly min(n, pool).
+            Some(n) => benchmark_qa::stratified_sample(
+                benchmark_qa::mmlupro::mmlupro_questions(),
+                n,
+                MMLUPRO_SUBSET_SEED,
+            )
+            .into_iter()
+            .map(QaItem::Mmlupro)
+            .collect(),
+            // None: the FULL embedded pool — the previous behavior, exactly.
+            None => benchmark_qa::mmlupro::mmlupro_questions()
+                .iter()
+                .map(|q| QaItem::Mmlupro(q.clone()))
+                .collect(),
+        };
         self.queue_processor.schedule_qa(
             Category::MmluPro,
             questions,

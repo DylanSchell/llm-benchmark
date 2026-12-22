@@ -15,9 +15,11 @@
 //!
 //! The run side schedules `Category::MmluPro` queue items that the executor
 //! answers with direct chat-completions calls — no agent, no sandbox. Unlike
-//! MMLU there is no N and no seed: the pool is the full embedded 12,032
-//! questions (the answer letters are frozen in the dataset, so nothing is
-//! drawn or shuffled at run time). The form's selectors are the model, the
+//! MMLU there is no N and no runtime seed: the pool is the full embedded
+//! 12,032 questions by default (the answer letters are frozen in the dataset,
+//! so nothing is drawn or shuffled at run time), with an optional stratified
+//! subset size (`?sample_n=…` query parameter — the CP3 validation enabler;
+//! see [`schedule_mmlupro`]). The form's selectors are the model, the
 //! shots mode (0-shot / 5-shot CoT — the operator decision pre-selects
 //! 5-shot), the per-run parallelism override and retry. See
 //! `services::benchmark_executor::BenchmarkExecutor::execute_qa_mmlupro`.
@@ -26,6 +28,7 @@ use super::queue::FlexibleForm;
 use super::{AppState, TemplateEngine};
 use crate::services::queue_processor::MMLU_MAX_PARALLELISM;
 use crate::services::result_service::qa::{self, QaRanking};
+use axum::extract::Query;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -264,10 +267,12 @@ pub async fn run_mmlupro_form(
 /// Form payload for `/api/mmlupro/queue/schedule`.
 ///
 /// Deliberately smaller than the MMLU schedule payload: no `n` (the pool is
-/// the full embedded 12,032) and no `seed` (MMLU-Pro samples nothing at run
-/// time). The one MMLU-family field it shares is `shots` — and its default
-/// is the operator decision, 5-shot CoT (the form pre-selects 5; an absent
-/// field resolves to 5 as well).
+/// the full embedded 12,032 unless the optional `sample_n` query parameter
+/// asks for a stratified subset — a query parameter, not a form field, so
+/// the form payload and its template stay untouched) and no `seed`
+/// (MMLU-Pro samples nothing at run time). The one MMLU-family field it
+/// shares is `shots` — and its default is the operator decision, 5-shot CoT
+/// (the form pre-selects 5; an absent field resolves to 5 as well).
 #[derive(Debug, Deserialize)]
 pub struct ScheduleMmluProRequest {
     /// The model under test — the only question-set selector MMLU-Pro has.
@@ -287,6 +292,41 @@ pub struct ScheduleMmluProRequest {
     pub parallelism: Option<String>,
     #[serde(default)]
     pub retry: bool,
+}
+
+/// Query payload for `/api/mmlupro/queue/schedule`: the optional
+/// stratified-subset size (the CP3 validation enabler), carried as a query
+/// parameter (`?sample_n=50`) so the form payload — and its template — stay
+/// untouched. The value is taken as a string and parsed leniently by
+/// [`parse_sample_n`], so a malformed value gets the endpoint's JSON error
+/// shape instead of an extractor rejection.
+#[derive(Debug, Deserialize, Default)]
+pub struct ScheduleMmluProQuery {
+    /// Optional stratified subset size: absent (or blank) schedules the FULL
+    /// embedded pool (12,032); a whole number `n` schedules a stratified
+    /// sample of `n` questions spanning the 14 categories (clamped to the
+    /// pool size per the sampler's contract).
+    #[serde(default)]
+    pub sample_n: Option<String>,
+}
+
+/// Parse the optional `sample_n` query parameter into a schedule parameter.
+///
+/// Absent or blank → `None` (the FULL embedded pool — the previous
+/// behavior); a whole number → `Some(n)` (the stratified subset; `n` above
+/// the pool size clamps to the pool per the sampler's contract); anything
+/// else → a user-facing error naming the field.
+fn parse_sample_n(raw: Option<&str>) -> Result<Option<usize>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) => Ok(Some(n)),
+            Err(_) => Err(format!(
+                "sample_n must be a whole number (e.g. 50), or absent for the full pool — \
+                 got {text:?}"
+            )),
+        },
+    }
 }
 
 /// The schedule parameters a form payload resolves to, after validation.
@@ -348,19 +388,34 @@ fn validate_schedule(request: &ScheduleMmluProRequest) -> Result<ValidatedMmluPr
 /// Schedule an MMLU-Pro run: /api/mmlupro/queue/schedule.
 ///
 /// Queues one direct item per question of the FULL embedded pool (12,032
-/// questions — no stratified sampling; the answer letters are frozen in the
-/// dataset). The `shots` mode (0 or 5, default 5 per the operator decision)
-/// is recorded on every queue item and reported in the response. The
-/// response carries no seed: MMLU-Pro has no runtime seed (the recorded
-/// queue value is the frozen-format placeholder the executor ignores), so
-/// there is nothing to report or reproduce beyond the pool and the shots
-/// mode.
+/// questions) by default — no stratified sampling; the answer letters are
+/// frozen in the dataset. An optional `?sample_n=…` query parameter (the CP3
+/// validation enabler) instead schedules a stratified subset of that many
+/// questions, drawn by benchmark-qa's stratified sampler (grouped by the
+/// question's category) at a fixed seed: the same `sample_n` always draws
+/// the same subset, and `n` above the pool size clamps to the pool. The
+/// `shots` mode (0 or 5, default 5 per the operator decision) is recorded on
+/// every queue item and reported in the response. The response carries no
+/// seed: MMLU-Pro has no runtime seed (the recorded queue value is the
+/// frozen-format placeholder the executor ignores), so there is nothing to
+/// report or reproduce beyond the subset and the shots mode.
 pub async fn schedule_mmlupro(
     Extension(state): Extension<AppState>,
+    Query(query): Query<ScheduleMmluProQuery>,
     FlexibleForm(request): FlexibleForm<ScheduleMmluProRequest>,
 ) -> Json<serde_json::Value> {
     let validated = match validate_schedule(&request) {
         Ok(validated) => validated,
+        Err(error) => {
+            return Json(serde_json::json!({
+                "status": "error",
+                "error": error,
+            }))
+        }
+    };
+
+    let sample_n = match parse_sample_n(query.sample_n.as_deref()) {
+        Ok(sample_n) => sample_n,
         Err(error) => {
             return Json(serde_json::json!({
                 "status": "error",
@@ -374,6 +429,7 @@ pub async fn schedule_mmlupro(
         validated.shots,
         validated.retry,
         validated.parallelism,
+        sample_n,
     );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(mmlupro_item_to_map).collect();
@@ -514,6 +570,27 @@ mod tests {
         assert!(validated.retry, "retry passes through");
         assert_eq!(validated.shots, 5);
         assert_eq!(validated.parallelism, None);
+    }
+
+    /// The `sample_n` query parameter: absent or blank → the full pool
+    /// (`None` — the previous behavior); a whole number (trimmed) →
+    /// `Some(n)`; anything else → an error naming the field. The subset size
+    /// is a query parameter, never a form field, so the form payload and
+    /// its template stay untouched.
+    #[test]
+    fn sample_n_query_absent_blank_or_whole_number() {
+        assert_eq!(parse_sample_n(None).unwrap(), None);
+        assert_eq!(parse_sample_n(Some("")).unwrap(), None);
+        assert_eq!(parse_sample_n(Some("   ")).unwrap(), None);
+        assert_eq!(parse_sample_n(Some("50")).unwrap(), Some(50));
+        assert_eq!(parse_sample_n(Some(" 7 ")).unwrap(), Some(7));
+        for bad in ["abc", "-1", "1.5", "50 questions", "50.0"] {
+            let err = parse_sample_n(Some(bad)).unwrap_err();
+            assert!(
+                err.contains("sample_n"),
+                "the message names the field for {bad:?}: {err}"
+            );
+        }
     }
 
     /// The pool compositions the page renders are computed from the embedded

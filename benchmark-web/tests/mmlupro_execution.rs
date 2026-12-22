@@ -878,7 +878,7 @@ async fn schedule_mmlupro_records_the_shots_parameter_on_every_item() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = mmlupro_test_service(results.path()).await;
 
-    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(3));
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(3), None);
     let pool = benchmark_qa::mmlupro::mmlupro_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");

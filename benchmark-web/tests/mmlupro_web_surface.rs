@@ -402,7 +402,7 @@ async fn schedule_mmlupro_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = mmlupro_test_service(results.path()).await;
 
-    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(4));
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(4), None);
     let pool = benchmark_qa::mmlupro::mmlupro_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -441,6 +441,87 @@ async fn schedule_mmlupro_schedules_the_full_pool_with_namespace_fields() {
             .any(|q| q.question_id == i.exercise && q.category == i.language)),
         "exercise = question id, language = question category"
     );
+}
+
+/// `sample_n = Some(n)` schedules a stratified SUBSET instead of the full
+/// pool — the CP3 validation enabler: exactly `n` queue items, every one a
+/// real pool question (exercise = question id, language = question category),
+/// the MMLU-Pro direct-run namespace fields intact, and (n above the group
+/// count) the subset spans all 14 categories — the sampler's floor-of-1-per-
+/// group guarantee. The draw goes through benchmark-qa's stratified sampler
+/// at a fixed seed, so the same `sample_n` always draws the same subset —
+/// checked here against a second, independent service (schedule_qa skips
+/// already-queued questions, so determinism needs a fresh queue).
+#[tokio::test]
+async fn schedule_mmlupro_sample_n_schedules_a_stratified_subset() {
+    let results_a = tempfile::tempdir().expect("tempdir");
+    let results_b = tempfile::tempdir().expect("tempdir");
+    let service = mmlupro_test_service(results_a.path()).await;
+    let other = mmlupro_test_service(results_b.path()).await;
+
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(50));
+    let pool = benchmark_qa::mmlupro::mmlupro_questions();
+
+    assert_eq!(items.len(), 50, "sample_n = 50 draws exactly 50 questions");
+    assert!(
+        items.iter().all(|i| i.category == Category::MmluPro),
+        "every item carries the MMLU-Pro category"
+    );
+    assert!(
+        items.iter().all(|i| i.agent_name == "direct"),
+        "the subset keeps the direct-run namespace"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|i| i.mmlu_shots == Some(5) && i.mmlu_seed == Some(0)),
+        "the shots mode and the placeholder seed land on every subset item"
+    );
+    assert!(
+        items.iter().all(|i| pool
+            .iter()
+            .any(|q| q.question_id == i.exercise && q.category == i.language)),
+        "every subset item is a real pool question"
+    );
+    let categories: HashSet<&str> = items.iter().map(|i| i.language.as_str()).collect();
+    assert_eq!(
+        categories.len(),
+        14,
+        "n = 50 spans all 14 categories (floor of 1 per group)"
+    );
+
+    // Determinism: an independent service draws the same subset, in order.
+    let again = other.schedule_mmlupro("m".to_string(), 5, false, None, Some(50));
+    let ids: Vec<(&str, &str)> = items
+        .iter()
+        .map(|i| (i.exercise.as_str(), i.language.as_str()))
+        .collect();
+    let ids_again: Vec<(&str, &str)> = again
+        .iter()
+        .map(|i| (i.exercise.as_str(), i.language.as_str()))
+        .collect();
+    assert_eq!(
+        ids, ids_again,
+        "the same sample_n draws the same subset, in order"
+    );
+}
+
+/// `sample_n` above the pool size clamps to the FULL pool — the sampler's
+/// existing contract (`n` is clamped to `questions.len()`), surfaced through
+/// the scheduler: every question queued exactly once.
+#[tokio::test]
+async fn schedule_mmlupro_sample_n_above_the_pool_clamps_to_the_full_pool() {
+    let results = tempfile::tempdir().expect("tempdir");
+    let service = mmlupro_test_service(results.path()).await;
+
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(20_000));
+    assert_eq!(
+        items.len(),
+        12_032,
+        "n above the pool clamps to the pool size"
+    );
+    let ids: HashSet<&str> = items.iter().map(|i| i.exercise.as_str()).collect();
+    assert_eq!(ids.len(), 12_032, "one item per distinct question id");
 }
 
 // =============================================================================
