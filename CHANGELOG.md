@@ -1,4 +1,4 @@
-# Changelog — Unreleased: MMLU accuracy benchmark
+# Changelog — v1.8.0: MMLU and three QA benchmark categories (GPQA Diamond, MMLU-Pro, AIME)
 
 New benchmark category: **MMLU** (Hendrycks). The frozen `cais/mmlu` test (14,042 questions over 57
 subjects) and dev (285 exemplars) splits are committed as JSONL and embedded in the binary, with sha256
@@ -42,6 +42,40 @@ optionally wrapped in emphasis/brackets, followed by `.`, `)`, `:`, an em/en das
 the `answer`-marker branch scans *every* marker and never reads the English article "a" as an answer — so a
 stray "answer" inside a choice ("insufficient information to answer this question") can no longer steal the
 letter that follows an earlier "Answer:". Prose and multi-letter answers ("A and B") stay unparseable.
+
+Three more benchmark categories join MMLU, each running the same direct, host-side
+OpenAI-compatible chat-completions path — no Docker, no agent, no sandbox — scheduled from its own
+form (`/run/gpqa`, `/run/mmlupro`, `/run/aime`) and graded inline against a frozen answer key (an
+unparseable reply counts as wrong):
+
+- **GPQA Diamond** — 198 graduate-level "Google-proof QA" questions across physics, chemistry and
+  biology. Zero-shot chain-of-thought, graded as a single letter (A–D). GPQA has a documented bias
+  toward option A, so the correct choice is shuffled at build time (fixed seed 20261221) to remove the
+  systematic advantage; the shuffle constant is shown on the ranking page.
+- **MMLU-Pro** — 12,032 questions with 3–10 options each. Default 5-shot chain-of-thought (0-shot
+  available), with exemplars drawn from the 70-row validation split (validation is never queued); an
+  optional stratified subset (`?sample_n=N`, API-level) enables cheap validation runs. The dataset
+  blends four upstream sources, so the ranking page carries per-source attribution and a binding
+  caveat for the *stemez* subset.
+- **AIME 1983–2025** — 1,020 competition problems with integer answers in 0–999. Zero-shot
+  chain-of-thought, graded by extracting a standalone integer from a boxed answer, an `Answer:`
+  marker, or the final line, and matching it against the accepted set. 15 problems with truncated
+  statements are excluded (pinned in the lockfile), and a `?years=` filter runs a subset of years. The
+  `/aime` ranking leads with a per-year accuracy table (each year gets its own Wilson CI) plus
+  MAA/AoPS attribution.
+
+The MMLU machinery is generalized into a new `benchmark-qa` crate (`benchmark-mmlu` depends on it
+one-way; re-exports preserve the frozen wire behavior). Unlike MMLU's committed splits, QA datasets
+are fetched at build time and pinned by `qa.lock.yaml` (revision + sha256, fail-on-drift, with a
+`repin` binary for deliberate re-pins) — never committed
+(`docs/adr/0002-fetch-qa-datasets-at-build-time.md`). Scheduling, newest-wins overwrite, `attempts`
+increment and the 1–64 per-run parallelism lane follow the MMLU pattern. Results land under
+`results/direct-{model}/{gpqa|mmlupro|aime}/` (`category = "gpqa" | "mmlupro" | "aime"`, agent
+`direct`, additive `Option` fields `qa_graded`/`qa_shots`/`qa_seed`/`qa_year`/`qa_part`). Each
+category gets its own ranking page (`/gpqa`, `/mmlupro`, `/aime`, backed by `/api/{category}-ranking`)
+with Wilson 95% CIs and a 100-question eligibility floor; all QA categories stay out of `/scoring` and
+`/compare` (`AgentResult::is_qa()`). A new `qa.request_timeout_secs` config key (default 300) bounds
+a single QA chat request, independent of `mmlu.request_timeout_secs`.
 
 # Changelog — v1.7.1: scheduling skips completed results
 
