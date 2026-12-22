@@ -20,9 +20,11 @@
 //! category-parameterized surface the executor, scheduler and ranking speak
 //! is [`QaItem`] + [`qa_build_prompt`] + [`grade`].
 
+pub mod aime;
 pub mod gpqa;
 pub mod mmlupro;
 
+use aime::AimeQuestion;
 use gpqa::GpqaQuestion;
 use mmlupro::MmluProQuestion;
 
@@ -325,16 +327,19 @@ impl QaPromptItem for MmluItem {
 /// One QA question on the category-parameterized dispatch surface the
 /// executor, the scheduler and the ranking speak.
 ///
-/// MMLU, GPQA and MMLU-Pro are live; the AIME variant joins with its dataset
-/// (plan stage 4) — no placeholder variants for datasets that do not exist
-/// yet. MMLU's pool accessor stays `benchmark_mmlu::test_questions()` (the
-/// committed dataset lives in `benchmark-mmlu`, ADR-0001, and `benchmark-qa`
-/// cannot import it); GPQA's pool is the embedded bundle's
-/// [`gpqa::gpqa_questions`] — the full 198 questions, never sampled at runtime
-/// (the choice shuffle is frozen at build time and pinned by `qa.lock.yaml`);
-/// MMLU-Pro's pool is the embedded bundle's [`mmlupro::mmlupro_questions`] —
-/// the full 12,032 test questions (the validation split stays the exemplar
-/// source and is never queued).
+/// MMLU, GPQA, MMLU-Pro and AIME are live — no placeholder variants for
+/// datasets that do not exist yet. MMLU's pool accessor stays
+/// `benchmark_mmlu::test_questions()` (the committed dataset lives in
+/// `benchmark-mmlu`, ADR-0001, and `benchmark-qa` cannot import it); GPQA's
+/// pool is the embedded bundle's [`gpqa::gpqa_questions`] — the full 198
+/// questions, never sampled at runtime (the choice shuffle is frozen at build
+/// time and pinned by `qa.lock.yaml`); MMLU-Pro's pool is the embedded
+/// bundle's [`mmlupro::mmlupro_questions`] — the full 12,032 test questions
+/// (the validation split stays the exemplar source and is never queued);
+/// AIME's pool is the embedded bundle's [`aime::aime_questions`] — the full
+/// 1,020 problems (15 truncated statements excluded per the pinned operator
+/// decision; the denominator is recorded in `qa.lock.yaml`), never sampled at
+/// runtime (year-subset selection is the scheduler's job).
 pub enum QaItem {
     /// An MMLU question (four choices, letter grading).
     Mmlu(MmluItem),
@@ -351,6 +356,12 @@ pub enum QaItem {
     /// carries the dataset type directly: `MmluProQuestion` lives in this
     /// crate (the embedded pool), so there is no cross-crate mapping.
     Mmlupro(MmluProQuestion),
+    /// An AIME problem (integer answer 0–999, set-membership grading; the
+    /// zero-shot CoT prompt of [`aime::build_aime_prompt`]). Like `Gpqa` and
+    /// `Mmlupro`, the variant carries the dataset type directly:
+    /// `AimeQuestion` lives in this crate (the embedded pool), so there is no
+    /// cross-crate mapping.
+    Aime(AimeQuestion),
 }
 
 impl QaPoolItem for QaItem {
@@ -359,6 +370,7 @@ impl QaPoolItem for QaItem {
             QaItem::Mmlu(q) => q.id(),
             QaItem::Gpqa(q) => q.id(),
             QaItem::Mmlupro(q) => q.id(),
+            QaItem::Aime(q) => q.id(),
         }
     }
     fn group(&self) -> &str {
@@ -366,6 +378,7 @@ impl QaPoolItem for QaItem {
             QaItem::Mmlu(q) => q.group(),
             QaItem::Gpqa(q) => q.group(),
             QaItem::Mmlupro(q) => q.group(),
+            QaItem::Aime(q) => q.group(),
         }
     }
 }
@@ -456,8 +469,12 @@ impl QaGrade {
 /// (0 = zero-shot; > 0 = few-shot), but the exemplars are NOT taken from the
 /// `exemplars` slice — MMLU-Pro draws them from the embedded validation split
 /// by category ([`mmlupro::exemplars_for`]), so the slice must be empty (the
-/// debug assertion enforces it). AIME's zero-shot CoT renderer lands with its
-/// dataset (stage 4).
+/// debug assertion enforces it).
+///
+/// AIME: the zero-shot CoT format of [`aime::build_aime_prompt`], always —
+/// `shots` is ignored (the recorded count is 0) and the exemplar slice must
+/// be empty (the debug assertion enforces it): AIME samples nothing at
+/// runtime, so no exemplars exist to pass.
 pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> String {
     match item {
         QaItem::Mmlu(q) => {
@@ -493,6 +510,14 @@ pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> Str
                 }
             }
         }
+        QaItem::Aime(q) => {
+            debug_assert!(
+                exemplars.is_empty(),
+                "AIME is zero-shot CoT: the MMLU letter-format exemplar slice \n\
+                 must be empty for the Aime variant"
+            );
+            aime::build_aime_prompt(q)
+        }
     }
 }
 
@@ -505,19 +530,20 @@ pub fn qa_build_prompt(item: &QaItem, shots: u8, exemplars: &[&MmluItem]) -> Str
 /// downstream. Each grades the recorded answer index as a letter — no LLM
 /// judge, no retry.
 ///
-/// The integer contract for the AIME variant (stage 4) is already frozen in
-/// [`parse_integer_answer`] + [`answer_accepted`], which that variant's
-/// grading will honor: boxed-first priority, the last valid `answer` marker,
-/// the last non-empty line; candidates must be standalone integers in
-/// `0..=999` (never clamped — `\boxed{1234}` is an unparseable committed
-/// answer, no fall-through); correctness is set membership in the problem's
+/// AIME: the integer family — [`parse_integer_answer`] extracts the value
+/// (boxed-first priority, the last valid `answer` marker, the last non-empty
+/// line; candidates must be standalone integers in `0..=999`, never clamped —
+/// `\boxed{1234}` is an unparseable committed answer, no fall-through), and
+/// correctness is [`answer_accepted`] set membership in the problem's
 /// accepted-answer set (AIME multi-answer problems accept e.g. 2022 AIME II
-/// #8 [80, 81]).
+/// #8 [80, 81]); the verdict names the first accepted answer (upstream order
+/// preserved). Unparseable = wrong, like every family.
 pub fn grade(item: &QaItem, reply: &str) -> QaGrade {
     match item {
         QaItem::Mmlu(q) => grade_letter(q.answer, q.choices.len(), reply),
         QaItem::Gpqa(q) => grade_letter(q.answer, q.choices.len(), reply),
         QaItem::Mmlupro(q) => grade_letter(q.answer_index, q.options.len(), reply),
+        QaItem::Aime(q) => grade_integer(&q.accepted_answers, reply),
     }
 }
 
@@ -536,6 +562,44 @@ fn grade_letter(answer: u8, n_choices: usize, reply: &str) -> QaGrade {
         },
         Some(letter) => QaGrade::Wrong {
             parsed: QaParsed::Letter(letter),
+            expected,
+        },
+        None => QaGrade::Unparseable { expected },
+    }
+}
+
+/// The integer-family grading the AIME variant uses: [`parse_integer_answer`]
+/// extracts the value from the reply (boxed-first priority, the last valid
+/// `answer` marker, the last non-empty line; candidates must be standalone
+/// integers in `0..=999` — an out-of-range value is unparseable, never
+/// clamped), and correctness is [`answer_accepted`] set membership in the
+/// problem's accepted-answer set (the multi-answer problem 2022 AIME II #8
+/// accepts both 80 and 81).
+///
+/// The verdict names the FIRST accepted answer (`QaExpected::Integer` carries
+/// one value; upstream order is preserved, so the first is the canonical one)
+/// — for a correct multi-answer reply the parsed value is recorded in
+/// [`QaGrade::Correct`] and the verdict formatter names IT.
+///
+/// An empty accepted set accepts nothing and names no value: the pool's
+/// load-time guard ([`aime::validate`]) rejects it, so the `expect` is
+/// unreachable for any question that came from [`aime::aime_questions`] — a
+/// hand-constructed empty-set fixture is a programming error and fails loudly
+/// rather than grading silently.
+fn grade_integer(accepted: &[u16], reply: &str) -> QaGrade {
+    let expected = QaExpected::Integer(
+        accepted
+            .first()
+            .copied()
+            .expect("AIME questions carry a non-empty accepted_answers set (load-time guard)"),
+    );
+    match parse_integer_answer(reply) {
+        Some(value) if answer_accepted(value, accepted) => QaGrade::Correct {
+            parsed: QaParsed::Integer(value),
+            expected,
+        },
+        Some(value) => QaGrade::Wrong {
+            parsed: QaParsed::Integer(value),
             expected,
         },
         None => QaGrade::Unparseable { expected },
