@@ -9,14 +9,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use benchmark_qa_build::download::fetch_artifact;
 use benchmark_qa_build::gpqa::{self, convert_gpqa_csv, slugify};
 use benchmark_qa_build::lock::{
     ArtifactLock, ConverterLock, DatasetLock, LicenseLock, QaLock, SourceLock, StagedFile,
 };
+use benchmark_qa_build::mmlupro::{self, MmluProRawRow};
 use benchmark_qa_build::repin::{repin, stage_dataset, RepinOptions};
 use benchmark_qa_build::verify::{sha256_file, sha256_hex, verify_sha256};
+use parquet::arrow::arrow_writer::ArrowWriter;
 use zip::unstable::write::FileOptionsExt;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -702,4 +707,524 @@ fn cached_artifact_is_reused_without_network() {
     .unwrap();
     assert!(outcome.cached);
     assert_eq!(fs::read(&outcome.path).unwrap(), b"already cached");
+}
+
+// =============================================================================
+// MMLU-Pro: the pin gate, tamper-forced and offline (Task 10d)
+//
+// These mirror the GPQA tamper/offline tests above for the MMLU-Pro pipeline
+// (`stage_mmlupro`): synthesize MMLU-Pro-shaped parquet splits into a temp
+// cache, derive the lock's layer-2 pins with the REAL converter, then force
+// drift and assert the gate fails loudly. The committed `qa.lock.yaml` is
+// NEVER touched: every fixture is a temp-copy/fixture lock, and the tamper
+// assertions double-check the failed run never rewrote the lock file.
+// =============================================================================
+
+/// Synthesize a MMLU-Pro-shaped parquet file (the eight-column schema) so the
+/// decode + convert + verify path is exercised hermetically.
+fn write_mmlupro_parquet(path: &Path, rows: &[MmluProRawRow]) {
+    let qid = Int64Array::from(rows.iter().map(|r| r.question_id).collect::<Vec<_>>());
+    let question = StringArray::from(rows.iter().map(|r| r.question.as_str()).collect::<Vec<_>>());
+    let mut lb = ListBuilder::new(StringBuilder::new());
+    for r in rows {
+        for o in &r.options {
+            lb.values().append_value(o);
+        }
+        lb.append(true);
+    }
+    let options = lb.finish();
+    let answer = StringArray::from(rows.iter().map(|r| r.answer.as_str()).collect::<Vec<_>>());
+    let aidx = Int64Array::from(rows.iter().map(|r| r.answer_index).collect::<Vec<_>>());
+    let cot = StringArray::from(
+        rows.iter()
+            .map(|r| r.cot_content.as_str())
+            .collect::<Vec<_>>(),
+    );
+    let category = StringArray::from(rows.iter().map(|r| r.category.as_str()).collect::<Vec<_>>());
+    let src = StringArray::from(rows.iter().map(|r| r.src.as_str()).collect::<Vec<_>>());
+
+    let batch = RecordBatch::try_from_iter(vec![
+        ("question_id", Arc::new(qid) as ArrayRef),
+        ("question", Arc::new(question) as ArrayRef),
+        ("options", Arc::new(options) as ArrayRef),
+        ("answer", Arc::new(answer) as ArrayRef),
+        ("answer_index", Arc::new(aidx) as ArrayRef),
+        ("cot_content", Arc::new(cot) as ArrayRef),
+        ("category", Arc::new(category) as ArrayRef),
+        ("src", Arc::new(src) as ArrayRef),
+    ])
+    .expect("fixture RecordBatch builds");
+    let file = fs::File::create(path).expect("create fixture parquet");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("ArrowWriter opens");
+    writer.write(&batch).expect("write fixture batch");
+    writer.close().expect("close fixture parquet");
+}
+
+/// One synthetic raw row for the MMLU-Pro fixture. Eight positional
+/// arguments mirror the eight-column parquet schema the row represents.
+#[allow(clippy::too_many_arguments)]
+fn mmlu_row(
+    question_id: i64,
+    question: &str,
+    options: &[&str],
+    answer: &str,
+    answer_index: i64,
+    cot_content: &str,
+    category: &str,
+    src: &str,
+) -> MmluProRawRow {
+    MmluProRawRow {
+        question_id,
+        question: question.to_string(),
+        options: options.iter().map(|o| o.to_string()).collect(),
+        answer: answer.to_string(),
+        answer_index,
+        cot_content: cot_content.to_string(),
+        category: category.to_string(),
+        src: src.to_string(),
+    }
+}
+
+/// A complete MMLU-Pro sourcing fixture: both parquet splits synthesized into
+/// the cache, a lock whose pins all match (layer-2 pins derived with the real
+/// converter, exactly as a verified pipeline would), and the derived tallies.
+/// Five test rows (one 3-option legacy row, four source buckets) and two
+/// validation rows with CoT.
+struct MmluProFixture {
+    _tmp: tempfile::TempDir,
+    cache_root: PathBuf,
+    bundle_root: PathBuf,
+    lock_path: PathBuf,
+    lock: QaLock,
+    test_rows: u64,
+    val_rows: u64,
+}
+
+fn mmlupro_fixture() -> MmluProFixture {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let test_rows = vec![
+        // The 3-option legacy shape (21 rows upstream, discussion #22).
+        mmlu_row(
+            70,
+            "What is 2 + 2?",
+            &["3", "4", "5"],
+            "B",
+            1,
+            "",
+            "math",
+            "ori_mmlu-algebra",
+        ),
+        mmlu_row(
+            71,
+            "Which law relates force, mass and acceleration?",
+            &["Hooke", "Newton", "Ohm", "Faraday"],
+            "B",
+            1,
+            "",
+            "physics",
+            "ori_mmlu-college_physics",
+        ),
+        mmlu_row(
+            100,
+            "What is the chemical symbol of gold?",
+            &["Gd", "Au", "Ag", "Go"],
+            "B",
+            1,
+            "",
+            "chemistry",
+            "stemez-Chemistry",
+        ),
+        mmlu_row(
+            200,
+            "The sum of the interior angles of a triangle is?",
+            &["45", "90", "180", "270", "360"],
+            "C",
+            2,
+            "",
+            "math",
+            "theoremQA-Math",
+        ),
+        mmlu_row(
+            300,
+            "Which organelle is the site of aerobic respiration?",
+            &["Nucleus", "Mitochondrion", "Ribosome", "Golgi"],
+            "B",
+            1,
+            "",
+            "biology",
+            "scibench-atkins",
+        ),
+    ];
+    let val_rows = vec![
+        mmlu_row(
+            700,
+            "Exemplar one.",
+            &["p", "q", "r", "s"],
+            "B",
+            1,
+            "A: Let's think step by step.\nThe answer is (B).",
+            "math",
+            "cot_lib-formal_logic",
+        ),
+        mmlu_row(
+            701,
+            "Exemplar two.",
+            &["a", "b", "c"],
+            "A",
+            0,
+            "A: Let's think step by step.\nThe answer is (A).",
+            "physics",
+            "cot_lib-electricity_and_magnetism",
+        ),
+    ];
+
+    let cache_root = tmp.path().join("cache");
+    let bundle_root = tmp.path().join("bundle");
+    let cache_dir = cache_root.join(mmlupro::DATASET);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let test_parquet = cache_dir.join(mmlupro::TEST_CACHE_NAME);
+    let val_parquet = cache_dir.join(mmlupro::VALIDATION_CACHE_NAME);
+    write_mmlupro_parquet(&test_parquet, &test_rows);
+    write_mmlupro_parquet(&val_parquet, &val_rows);
+
+    // Derive the layer-2 pins with the real decoder + converter, so the
+    // fixture lock is exactly what a verified pipeline would produce.
+    let decoded_test = mmlupro::decode_parquet(&test_parquet).unwrap();
+    let decoded_val = mmlupro::decode_parquet(&val_parquet).unwrap();
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let test_jsonl = scratch.join(mmlupro::TEST_JSONL_NAME);
+    let val_jsonl = scratch.join(mmlupro::VALIDATION_JSONL_NAME);
+    let test_stats = mmlupro::convert_test(&decoded_test, &test_jsonl).unwrap();
+    let val_count = mmlupro::convert_validation(&decoded_val, &val_jsonl).unwrap();
+    let test_jsonl_bytes = fs::read(&test_jsonl).unwrap();
+    let val_jsonl_bytes = fs::read(&val_jsonl).unwrap();
+
+    let mut groups = BTreeMap::new();
+    groups.insert("categories".to_string(), test_stats.categories);
+    groups.insert("sources".to_string(), test_stats.sources);
+    let counts = BTreeMap::from([
+        ("questions".to_string(), test_stats.questions),
+        ("validation_questions".to_string(), val_count),
+        (
+            "validation_parquet_bytes".to_string(),
+            fs::metadata(&val_parquet).unwrap().len(),
+        ),
+    ]);
+
+    let lock = QaLock {
+        version: benchmark_qa_build::lock::LOCK_VERSION,
+        datasets: BTreeMap::from([(
+            mmlupro::DATASET.to_string(),
+            DatasetLock {
+                source: SourceLock {
+                    repo: mmlupro::REPO.to_string(),
+                    revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                },
+                artifact: ArtifactLock {
+                    path: mmlupro::TEST_PARQUET_PATH.to_string(),
+                    sha256: sha256_file(&test_parquet).unwrap(),
+                    bytes: fs::metadata(&test_parquet).unwrap().len(),
+                },
+                staged: BTreeMap::from([
+                    (
+                        "test_jsonl".to_string(),
+                        StagedFile {
+                            path: mmlupro::TEST_JSONL_NAME.to_string(),
+                            sha256: sha256_hex(&test_jsonl_bytes),
+                        },
+                    ),
+                    (
+                        "validation_jsonl".to_string(),
+                        StagedFile {
+                            path: mmlupro::VALIDATION_JSONL_NAME.to_string(),
+                            sha256: sha256_hex(&val_jsonl_bytes),
+                        },
+                    ),
+                    (
+                        "validation_parquet".to_string(),
+                        StagedFile {
+                            path: mmlupro::VALIDATION_PARQUET_PATH.to_string(),
+                            sha256: sha256_file(&val_parquet).unwrap(),
+                        },
+                    ),
+                ]),
+                counts,
+                groups,
+                license: LicenseLock {
+                    code: "MIT".to_string(),
+                    data: "MIT".to_string(),
+                    attribution: "MMLU-Pro fixture (c) TIGER-Lab".to_string(),
+                },
+                id_scheme: "{question_id}".to_string(),
+                converter: Some(ConverterLock {
+                    version: 1,
+                    shuffle_seed: SEED,
+                }),
+            },
+        )]),
+    };
+
+    let lock_path = tmp.path().join("qa.lock.yaml");
+    fs::write(&lock_path, lock.to_yaml().unwrap()).unwrap();
+
+    MmluProFixture {
+        _tmp: tmp,
+        cache_root,
+        bundle_root,
+        lock_path,
+        lock,
+        test_rows: test_stats.questions,
+        val_rows: val_count,
+    }
+}
+
+fn mmlupro_repin_opts(fx: &MmluProFixture) -> RepinOptions {
+    RepinOptions {
+        lock_path: fx.lock_path.clone(),
+        cache_root: fx.cache_root.clone(),
+        bundle_root: fx.bundle_root.clone(),
+        offline: true,
+    }
+}
+
+/// Flip one hex digit of a sha256 pin (0 -> 1, else 0).
+fn flip_hex_digit(sha: &mut String) {
+    let flipped = if sha.starts_with('0') { '1' } else { '0' };
+    sha.replace_range(0..1, &flipped.to_string());
+}
+
+/// Baseline + OFFLINE warm-cache gate: `stage_dataset` on the mmlupro entry
+/// with a warm cache and `offline = true` succeeds (the offline build path),
+/// and `repin` over the fixture is byte-stable and lands the converted JSONLs
+/// in the bundle matching their pins.
+#[test]
+fn mmlupro_offline_warm_cache_stages_successfully_and_repin_is_byte_stable() {
+    let fx = mmlupro_fixture();
+
+    // Offline warm-cache pipeline: exit-0 equivalent.
+    let entry = fx.lock.datasets["mmlupro"].clone();
+    let stats = stage_dataset("mmlupro", &entry, &fx.cache_root, &fx.bundle_root, true).unwrap();
+    assert_eq!(stats.questions, fx.test_rows);
+    assert_eq!(stats.counts["validation_questions"], fx.val_rows);
+
+    // repin offline over unchanged inputs: byte-identical lock, both runs.
+    repin(&mmlupro_repin_opts(&fx)).unwrap();
+    let after_first = fs::read(&fx.lock_path).unwrap();
+    repin(&mmlupro_repin_opts(&fx)).unwrap();
+    let after_second = fs::read(&fx.lock_path).unwrap();
+    assert_eq!(
+        after_first, after_second,
+        "repin over unchanged inputs must be byte-identical"
+    );
+    assert_eq!(
+        QaLock::parse(std::str::from_utf8(&after_first).unwrap()).unwrap(),
+        fx.lock,
+        "repin must preserve pins and recompute identical tallies"
+    );
+
+    // The converted artifacts landed in the bundle and match their pins.
+    let test_jsonl = fx
+        .bundle_root
+        .join(mmlupro::DATASET)
+        .join(mmlupro::TEST_JSONL_NAME);
+    verify_sha256(
+        &test_jsonl,
+        &fx.lock.datasets["mmlupro"].staged["test_jsonl"].sha256,
+        "mmlupro test JSONL",
+    )
+    .unwrap();
+    let val_jsonl = fx
+        .bundle_root
+        .join(mmlupro::DATASET)
+        .join(mmlupro::VALIDATION_JSONL_NAME);
+    verify_sha256(
+        &val_jsonl,
+        &fx.lock.datasets["mmlupro"].staged["validation_jsonl"].sha256,
+        "mmlupro validation JSONL",
+    )
+    .unwrap();
+}
+
+/// The MMLU-Pro mirror of GPQA's tamper gate: corrupt the layer-1 test-parquet
+/// sha in a temp lock COPY and assert the gate fails loudly with a re-pin
+/// instruction and NEVER silently uses drifted data — nor rewrites the lock.
+#[test]
+fn mmlupro_tampered_test_parquet_pin_fails_and_leaves_lock_untouched() {
+    let fx = mmlupro_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let sha = &mut tampered
+        .datasets
+        .get_mut("mmlupro")
+        .unwrap()
+        .artifact
+        .sha256;
+    flip_hex_digit(sha);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+    let tampered_bytes = fs::read(&fx.lock_path).unwrap();
+
+    let err = repin(&mmlupro_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("repin"),
+        "tamper must fail with a re-pin instruction: {message}"
+    );
+    assert!(
+        message.contains("expected sha256"),
+        "tamper must report the digests: {message}"
+    );
+    assert!(
+        message.contains("mmlupro test parquet"),
+        "tamper must name the drifted artifact: {message}"
+    );
+    assert_eq!(
+        fs::read(&fx.lock_path).unwrap(),
+        tampered_bytes,
+        "a failed verification must never rewrite the lock"
+    );
+}
+
+/// Corrupt a layer-2 pin (the test JSONL sha) in the fixture lock: the gate
+/// must still fail loudly — the converted output is re-derived and verified
+/// against the lock on EVERY build, so a tampered staged pin cannot pass.
+#[test]
+fn mmlupro_tampered_test_jsonl_pin_fails_loudly() {
+    let fx = mmlupro_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let sha = &mut tampered
+        .datasets
+        .get_mut("mmlupro")
+        .unwrap()
+        .staged
+        .get_mut("test_jsonl")
+        .unwrap()
+        .sha256;
+    flip_hex_digit(sha);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+    let tampered_bytes = fs::read(&fx.lock_path).unwrap();
+
+    let err = repin(&mmlupro_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("mmlupro test JSONL"),
+        "layer-2 tamper must name the drifted stage: {message}"
+    );
+    assert!(
+        message.contains("repin"),
+        "layer-2 tamper must carry a re-pin instruction: {message}"
+    );
+    assert_eq!(
+        fs::read(&fx.lock_path).unwrap(),
+        tampered_bytes,
+        "a failed verification must never rewrite the lock"
+    );
+}
+
+/// Corrupt the validation-parquet sha (the layer-1 pin of the SECOND split):
+/// both splits are pinned independently, so drifting one fails the gate even
+/// when the other verifies.
+#[test]
+fn mmlupro_tampered_validation_parquet_pin_fails_loudly() {
+    let fx = mmlupro_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let sha = &mut tampered
+        .datasets
+        .get_mut("mmlupro")
+        .unwrap()
+        .staged
+        .get_mut("validation_parquet")
+        .unwrap()
+        .sha256;
+    flip_hex_digit(sha);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+
+    let err = repin(&mmlupro_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("mmlupro validation parquet"),
+        "the validation split's pin must be enforced independently: {message}"
+    );
+    assert!(
+        message.contains("repin"),
+        "tamper must carry a re-pin instruction: {message}"
+    );
+}
+
+/// Corrupt the pinned validation byte count: the byte-count gate must fail
+/// loudly (the byte pin lives in `counts.validation_parquet_bytes` because the
+/// frozen `StagedFile` carries no bytes field).
+#[test]
+fn mmlupro_tampered_validation_byte_count_fails() {
+    let fx = mmlupro_fixture();
+
+    let mut tampered = fx.lock.clone();
+    let counts = &mut tampered.datasets.get_mut("mmlupro").unwrap().counts;
+    let pinned = counts.get_mut("validation_parquet_bytes").copied().unwrap();
+    counts.insert("validation_parquet_bytes".to_string(), pinned + 1);
+    fs::write(&fx.lock_path, tampered.to_yaml().unwrap()).unwrap();
+
+    let err = repin(&mmlupro_repin_opts(&fx)).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("byte-count drift"),
+        "byte-count tamper must be reported as drift: {message}"
+    );
+    assert!(
+        message.contains("repin"),
+        "tamper must carry a re-pin instruction: {message}"
+    );
+}
+
+/// OFFLINE cold-cache gate: with `LLM_BENCHMARK_QA_OFFLINE` semantics on
+/// (`offline = true`) and an EMPTY cache, the mmlupro pipeline must fail
+/// loudly naming the env var — never silently fetch. The fixture repo points
+/// at a never-resolving dataset path so that, even if the offline gate
+/// regressed, no real data could be fetched; the assertion still fails loudly
+/// (a curl error carries no offline message).
+#[test]
+fn mmlupro_offline_cold_cache_fails_loudly_and_never_fetches() {
+    let fx = mmlupro_fixture();
+
+    let mut cold = fx.lock.clone();
+    cold.datasets.get_mut("mmlupro").unwrap().source.repo =
+        "https://huggingface.co/datasets/fixture-never-real/mmlupro".to_string();
+    let cold_lock_path = fx._tmp.path().join("cold.lock.yaml");
+    fs::write(&cold_lock_path, cold.to_yaml().unwrap()).unwrap();
+    let cold_cache = fx._tmp.path().join("cold-cache");
+
+    let entry = cold.datasets["mmlupro"].clone();
+    let err = stage_dataset("mmlupro", &entry, &cold_cache, &fx.bundle_root, true).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("LLM_BENCHMARK_QA_OFFLINE"),
+        "cold-cache offline must name the offline env var: {message}"
+    );
+    assert!(
+        message.contains("missing from the cache"),
+        "cold-cache offline must say the cache is empty: {message}"
+    );
+
+    // No silent fetch: nothing landed in the cache (no artifact, no `.part`).
+    let mut files = Vec::new();
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    walk(&cold_cache, &mut files);
+    assert!(
+        files.is_empty(),
+        "offline cold cache must never write a fetched or partial file: {files:?}"
+    );
 }
