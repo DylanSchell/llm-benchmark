@@ -83,23 +83,51 @@ Forgejo hosts two candidate stores; both are already available on a standard ins
   `204`. It is enabled by default — there is no `[packages]` section in `app.ini` and none is
   needed; the store has held data since the 2026-04-18 install (250 shard directories).
 
-  Probe it with the registry endpoints themselves, not with a v1 API route:
+  Probe it with the registry endpoints themselves, not with a v1 API route. **The upload must be
+  `PUT` with `multipart/form-data`** — this is the part an earlier draft of this section got wrong:
 
   ```bash
   # 201 = enabled. The `generic` segment comes AFTER the owner; omitting it 404s.
-  curl -X PUT  -H "Authorization: token $PAT" --data-binary @f \
+  # -F (multipart) is required; the raw-body forms below all fail.
+  curl -X PUT -F "file=@f" \
        https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 201
-  curl          -H "Authorization: token $PAT" \
-       https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 200
-  curl -X DELETE -H "Authorization: token $PAT" \
+  curl https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 200
+  curl -X DELETE \
        https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1     # 204
   ```
+
+  Measured 2026-12-23 against the live instance:
+
+  | Attempt | Result |
+  |---|---|
+  | `PUT` + `--data-binary` (raw body) | **500** `request Content-Type isn't multipart/form-data` |
+  | `PUT` + `-F "file=@…"` (multipart) | **201** |
+  | `POST` + `-F` | **405** |
+  | `DELETE` at the *version* segment | **204** |
+  | `DELETE` at the *package* segment | **404** — no package-level delete |
+
+  Two consequences for `publish`: it must send multipart, and it must delete version-by-version —
+  there is no way to remove a whole package in one call, so a publish that creates N versions needs
+  N deletes to clean up. The `500` on a raw body is a Forgejo wart (it should be `4xx`), not
+  something to design around.
+
+  **The version segment is not semver-validated.** All of `0.0.1`, `a1b2c3d`, a full 40-char sha,
+  `1.2.3+abc1234` and `2026.12.23` were accepted with `201`, so the input-fingerprint version §3.2
+  wants is viable as-is. Note `+` must be percent-encoded (`%2B`) in the URL path or it is read as
+  a space separator.
 
   An earlier draft of this section suggested confirming with `GET /api/v1/packages`. **That route
   does not exist** and returns a bare `404 page not found`, indistinguishable from a genuinely
   disabled feature — which is how this was briefly misread as "the registry is off". The package
   registry and the OCI container registry (`/v2/`, `service=container_registry`) are separate
   subsystems, so a working container push says nothing either way.
+
+  **There is no package-listing API on this instance either.** `/api/packages/<owner>/<type>`
+  returns the same bare `404 page not found` for `generic` as for a deliberately bogus type name,
+  so it cannot be used to enumerate or audit what the mirror holds — only the file-level routes can
+  confirm a specific artifact. `/api/packages/<owner>/nuget` answers `200`, but that is an Atom
+  *service document*, not a package list, and proves nothing about the others. Treat "cannot list"
+  as a property of this instance, not as evidence the store is empty.
 - **Release assets** — `POST /api/v1/repos/<owner>/<repo>/releases`, then asset upload. More
   familiar and human-visible; the repository's own CI already implements this download-verify
   pattern against the GitHub release API at `.forgejo/workflows/ci.yml:133-150`, so the shape is
