@@ -76,9 +76,30 @@ Three properties follow, and they are the whole design:
 Forgejo hosts two candidate stores; both are already available on a standard instance:
 
 - **Generic package registry** — `PUT/GET /api/packages/<owner>/generic/<name>/<version>/<file>`.
-  Scriptable, no tag ceremony, and a natural fit for a version-addressed blob. **Preferred**, but
-  confirm the instance has it enabled (`GET /api/v1/version`, then `GET /api/v1/packages` with the
-  owner token) before committing to it.
+  Scriptable, no tag ceremony, and a natural fit for a version-addressed blob. **Preferred.**
+
+  **Verified working on this instance 2026-12-23** (Forgejo 17.0.2 on mac-mini-desktop): a real
+  upload returned `201`, the download returned `200` with the bytes intact, and `DELETE` returned
+  `204`. It is enabled by default — there is no `[packages]` section in `app.ini` and none is
+  needed; the store has held data since the 2026-04-18 install (250 shard directories).
+
+  Probe it with the registry endpoints themselves, not with a v1 API route:
+
+  ```bash
+  # 201 = enabled. The `generic` segment comes AFTER the owner; omitting it 404s.
+  curl -X PUT  -H "Authorization: token $PAT" --data-binary @f \
+       https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 201
+  curl          -H "Authorization: token $PAT" \
+       https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 200
+  curl -X DELETE -H "Authorization: token $PAT" \
+       https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1     # 204
+  ```
+
+  An earlier draft of this section suggested confirming with `GET /api/v1/packages`. **That route
+  does not exist** and returns a bare `404 page not found`, indistinguishable from a genuinely
+  disabled feature — which is how this was briefly misread as "the registry is off". The package
+  registry and the OCI container registry (`/v2/`, `service=container_registry`) are separate
+  subsystems, so a working container push says nothing either way.
 - **Release assets** — `POST /api/v1/repos/<owner>/<repo>/releases`, then asset upload. More
   familiar and human-visible; the repository's own CI already implements this download-verify
   pattern against the GitHub release API at `.forgejo/workflows/ci.yml:133-150`, so the shape is
