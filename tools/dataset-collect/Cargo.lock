@@ -445,6 +445,7 @@ dependencies = [
  "benchmark-qa-build",
  "benchmark-sweb-build",
  "clap",
+ "serde",
  "serde_yaml",
  "sha2",
  "tar",

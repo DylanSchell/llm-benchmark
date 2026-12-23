@@ -13,20 +13,33 @@
 //! zstd-compressed tars (`*.tar.zst`, fixed level); the manifest reports the
 //! compressed size and its sha256.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::bundle::{self, Tarball};
+use crate::{fingerprint, lockfile};
 
-/// One family's line in the manifest.
+/// One family's line in the manifest, and its entry in the transport lock.
 struct FamilyResult {
+    /// Label used in the stdout manifest.
     family: &'static str,
+    /// Key under `bundles:` in `datasets.lock.yaml`.
+    lock_key: &'static str,
+    /// Registry package name.
+    package: &'static str,
+    /// The family's content lock, which the build verifies against after
+    /// unpacking. Recorded so the transport lock points at the real guard.
+    content_lock: &'static str,
+    /// Input-derived version (spec §3.2).
+    version: String,
     summary: String,
     tarball: Tarball,
 }
 
-pub fn run(force_offline: bool) -> Result<()> {
+pub fn run(force_offline: bool, lock_path: Option<&Path>) -> Result<()> {
     let root = bundle::repo_root();
     let target = root.join("target");
 
@@ -37,7 +50,55 @@ pub fn run(force_offline: bool) -> Result<()> {
     ];
 
     print_manifest(&root, &families);
+
+    let lock = build_lock(&families)?;
+    match lock_path {
+        Some(path) => {
+            fs::write(path, lock.to_yaml()?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!(
+                "\nwrote {} (review and commit it; nothing here commits it for you)",
+                path.display()
+            );
+        }
+        None => {
+            println!("\n# datasets.lock.yaml — review, then commit");
+            print!("{}", lock.to_yaml()?);
+        }
+    }
     Ok(())
+}
+
+/// Assemble the transport lock from what was actually produced. The sha256 and
+/// byte count come from the tarballs on disk, not from anything recomputed
+/// here, so the lock cannot disagree with the artifact it describes.
+fn build_lock(families: &[FamilyResult]) -> Result<lockfile::DatasetsLock> {
+    let mut bundles = BTreeMap::new();
+    for family in families {
+        bundles.insert(
+            family.lock_key.to_string(),
+            lockfile::Bundle {
+                package: family.package.to_string(),
+                version: family.version.clone(),
+                artifact: family
+                    .tarball
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str().map(str::to_string))
+                    .context("the tarball path has no file name")?,
+                sha256: family.tarball.sha256.clone(),
+                bytes: family.tarball.bytes,
+                content_lock: family.content_lock.to_string(),
+            },
+        );
+    }
+    Ok(lockfile::DatasetsLock {
+        version: lockfile::LOCK_VERSION,
+        mirror: lockfile::Mirror {
+            base_url: lockfile::MIRROR_BASE_URL.to_string(),
+        },
+        bundles,
+    })
 }
 
 /// Mirrors `crates/benchmark-exercises/build.rs`: fetch every pinned track,
@@ -77,6 +138,10 @@ fn collect_exercises(root: &Path, target: &Path, offline_flag: bool) -> Result<F
     let tarball = bundle::tar_tree(&staging_root, &target.join("exercises-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "exercises",
+        lock_key: "exercism",
+        package: "llm-benchmark-corpus-exercism",
+        content_lock: "exercises.lock.yaml",
+        version: fingerprint::version_for(&fingerprint::exercises_inputs(root))?,
         summary: format!(
             "{} exercises / {} files ({} pruned)",
             report.exercises, report.files, report.excluded_files
@@ -115,6 +180,10 @@ fn collect_sweb(root: &Path, target: &Path, offline_flag: bool) -> Result<Family
     let tarball = bundle::tar_tree(&staging_root, &target.join("sweb-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "sweb",
+        lock_key: "swebench",
+        package: "llm-benchmark-corpus-swebench",
+        content_lock: "swe-bench.lock.yaml",
+        version: fingerprint::version_for(&fingerprint::sweb_inputs(root))?,
         summary: format!(
             "{} SWE-bench instances / {} files",
             report.instances, report.files
@@ -154,6 +223,10 @@ fn collect_qa(root: &Path, target: &Path, offline_flag: bool) -> Result<FamilyRe
     let tarball = bundle::tar_tree(&bundle_root, &target.join("qa-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "qa",
+        lock_key: "qa",
+        package: "llm-benchmark-corpus-qa",
+        content_lock: "qa.lock.yaml",
+        version: fingerprint::version_for(&fingerprint::qa_inputs(root))?,
         summary: format!("staged {}", staged.join(", ")),
         tarball,
     })
