@@ -572,11 +572,16 @@ test_all() {
     cargo test --workspace
 }
 
-# The same two commands as the `lint` job in .github/workflows/build.yml, so a gate failure is
+# The same commands as the `lint` job in .github/workflows/build.yml, so a gate failure is
 # reproducible locally instead of being a CI-only mystery. set -e stops at the first one.
+# tools/dataset-collect is excluded from the root workspace (it carries the dataset sourcing
+# stack the app build must not compile), so `--workspace` above does not reach it; lint it
+# explicitly with the same bars.
 lint_all() {
     cargo fmt --all --check
     cargo clippy --all --workspace --all-targets --locked -- -D warnings
+    cargo fmt --manifest-path tools/dataset-collect/Cargo.toml --check
+    cargo clippy --manifest-path tools/dataset-collect/Cargo.toml --all-targets --locked -- -D warnings
 }
 
 clean_artifacts() {

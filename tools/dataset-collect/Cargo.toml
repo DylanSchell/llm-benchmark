@@ -1,0 +1,46 @@
+[package]
+name = "dataset-collect"
+version = "0.1.0"
+edition = "2021"
+authors = ["llm-benchmark contributors"]
+license = "MIT"
+description = "Collect and verify the embed-ready dataset bundles (docs/specs/dataset-bundle-mirroring.md §4)"
+publish = false
+
+# This package is deliberately EXCLUDED from the root workspace (see `exclude`
+# in the root Cargo.toml): it drags in the whole sourcing stack (parquet,
+# arrow, zip, csv), and the app build must not pay to compile it. Being
+# excluded, it cannot use `workspace = true` inheritance and carries its own
+# committed Cargo.lock (CI lints it with --locked). No empty `[workspace]`
+# table is needed: a package outside any workspace root is its own root.
+#
+# Dependency versions mirror the root [workspace.dependencies] declarations
+# verbatim; the three -build path dependencies resolve their own `workspace =
+# true` inheritance from the root workspace manifest.
+[dependencies]
+anyhow = "1.0"
+  # The transport-lock schema (datasets.lock.yaml) is shared with the build
+  # scripts, so exactly one definition exists. This crate stays excluded from
+  # the root workspace; the path dependency resolves benchmark-bundle's own
+  # `workspace = true` inheritance the same way the -build ones do.
+  benchmark-bundle = { path = "../../crates/benchmark-bundle" }
+clap = { version = "4.5", features = ["derive"] }
+# Already locked transitively (serde_yaml pulls serde + serde_derive); named
+# here as a direct dependency for the derive macro used by the input
+# fingerprint and the datasets.lock.yaml emission.
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+walkdir = "2.5"
+# Pinned to the version already locked in the root Cargo.lock (zstd 0.13.3 ->
+# zstd-safe 7.3.0 -> zstd-sys 2.1.0, locked there via include-flate-compress)
+# so the repo carries one compressor version, not two. The compression level
+# is fixed in src/bundle.rs, never negotiated at runtime.
+zstd = "0.13.3"
+
+# The sourcing machinery — called into, never reimplemented (constraint: reuse
+# the same entry points the build scripts call).
+benchmark-exercises-build = { path = "../../crates/benchmark-exercises-build" }
+benchmark-sweb-build = { path = "../../crates/benchmark-sweb-build" }
+benchmark-qa-build = { path = "../../crates/benchmark-qa-build" }

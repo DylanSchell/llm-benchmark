@@ -1,0 +1,116 @@
+name: Publish dataset bundles (Forgejo)
+
+# Fetches the four dataset families from upstream, converts them, and publishes
+# the resulting bundles to the Forgejo generic package registry.
+#
+# This is deliberately NOT part of ci.yml or docker.yml. Those workflows must
+# never touch the internet for datasets: they consume the published bundles
+# through `datasets.lock.yaml`, which is what removes the repeated GitHub and
+# Hugging Face requests that were tripping rate limits. Collection is the one
+# place that is allowed to reach upstream, and it runs here instead — once, when
+# something that decides the bytes actually changes.
+#
+# Triggers are therefore narrow on purpose:
+#   * a push that touches a dataset input (a fingerprint source), or the code
+#     that performs collection, or this file;
+#   * a manual dispatch.
+# An ordinary commit to application code does not trigger this.
+#
+# Credential: the same owner PAT docker.yml uses for image pushes, since the
+# generic registry is written with the same `write:packages` scope. It is
+# presented as an `Authorization: token` header by tools/dataset-collect, read
+# from FORGEJO_TOKEN and handed to curl over stdin — never argv, never a log
+# line. Set as repo secrets:
+#   REGISTRY_PASSWORD=<dylan PAT with write:packages>
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # Dataset inputs, i.e. exactly the files fingerprint.rs hashes. If one of
+      # these changes the bytes change, so the version must move.
+      - 'exercises.manifest.yaml'
+      - 'swe-bench.manifest.yaml'
+      - 'swe-bench-instances.txt'
+      - 'qa.lock.yaml'
+      # The converters. These are part of the fingerprint too: editing one
+      # changes what gets emitted, and without this trigger the new bytes would
+      # never be published.
+      - 'crates/benchmark-exercises-build/src/**'
+      - 'crates/benchmark-sweb-build/src/**'
+      - 'crates/benchmark-qa-build/src/**'
+      # The collect/publish tool itself — its staging and tar logic decides the
+      # bytes of every family.
+      - 'tools/dataset-collect/**'
+      - '.forgejo/workflows/datasets.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Collect and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        # Same approach as ci.yml: the job pod ships no Rust, and the channel
+        # comes from rust-toolchain.toml so CI and local agree on the compiler.
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          toolchain="$(awk -F'"' '/^channel = /{print $2; exit}' rust-toolchain.toml)"
+          rustup toolchain install "${toolchain}" --profile minimal --no-self-update
+          rustup default "${toolchain}"
+
+      # Collect reaches upstream on purpose — this is the one workflow allowed
+      # to. Everything else consumes what it publishes.
+      - name: Collect the bundles
+        run: |
+          set -euo pipefail
+          cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
+            collect --lock /tmp/datasets.lock.yaml
+
+      # Dry run first: it re-verifies every sha256 against the tarballs on disk
+      # without contacting the registry, so a broken digest fails here rather
+      # than halfway through an upload.
+      - name: Verify before uploading
+        env:
+          FORGEJO_TOKEN: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
+            publish --lock /tmp/datasets.lock.yaml
+
+      - name: Publish
+        env:
+          FORGEJO_TOKEN: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
+            publish --lock /tmp/datasets.lock.yaml --execute
+
+      # The build reads the committed lock, so publishing a new version without
+      # updating it would leave every build silently on the previous bytes. The
+      # workflow does not commit: main is protected and a CI-authored commit
+      # would also obscure who changed the data. Failing loudly here is the
+      # signal to run `collect --lock datasets.lock.yaml` and commit the result.
+      - name: Fail if the committed transport lock is now stale
+        run: |
+          set -euo pipefail
+          if ! diff -u datasets.lock.yaml /tmp/datasets.lock.yaml; then
+            echo >&2
+            echo "The bundles were published, but datasets.lock.yaml is stale." >&2
+            echo "Builds will keep using the previous versions until it is updated:" >&2
+            echo "  cargo run --manifest-path tools/dataset-collect/Cargo.toml -- \\" >&2
+            echo "    collect --offline --lock datasets.lock.yaml" >&2
+            echo "then commit datasets.lock.yaml." >&2
+            exit 1
+          fi

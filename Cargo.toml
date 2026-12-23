@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/benchmark-types",
     "crates/benchmark-core",
+    "crates/benchmark-bundle",
     "crates/benchmark-exercises-build",
     "crates/benchmark-exercises",
     "crates/benchmark-sweb-build",
@@ -16,6 +17,11 @@ members = [
     "benchmark-reporter",
     "benchmark-cli",
 ]
+# tools/dataset-collect is deliberately excluded: it carries the whole dataset
+# sourcing stack (parquet, arrow, zip, csv), which the app build must not pay to
+# compile, and it keeps its own committed Cargo.lock. See
+# docs/specs/dataset-bundle-mirroring.md §4.
+exclude = ["tools"]
 default-members = ["."]
 
 [package]
@@ -136,6 +142,12 @@ rust-embed = "8"
 kube = { version = "5.3.0", features = ["ws"] }
 k8s-openapi = { version = "0.29.0", features = ["latest"] }
 tar = "0.4"
+# Dataset bundle unpacking (build-time, shared by the three family build
+# scripts via crates/benchmark-bundle). The version requirement matches what
+# is already locked in Cargo.lock (0.13.3, via include-flate-compress) and what
+# tools/dataset-collect pins, so the tool that produces the archives and the
+# builds that consume them agree on the format.
+zstd = "0.13.3"
 
 # Miscellaneous
 regex = "1.10"

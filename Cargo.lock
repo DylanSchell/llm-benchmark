@@ -341,6 +341,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchmark-bundle"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tar",
+ "zstd",
+]
+
+[[package]]
 name = "benchmark-cli"
 version = "1.8.0"
 dependencies = [
@@ -382,6 +394,7 @@ dependencies = [
 name = "benchmark-exercises"
 version = "1.8.0"
 dependencies = [
+ "benchmark-bundle",
  "benchmark-exercises-build",
  "benchmark-types",
  "rust-embed",
@@ -414,6 +427,7 @@ dependencies = [
 name = "benchmark-qa"
 version = "1.8.0"
 dependencies = [
+ "benchmark-bundle",
  "benchmark-qa-build",
  "rust-embed",
  "serde",
@@ -453,6 +467,7 @@ dependencies = [
 name = "benchmark-sweb"
 version = "1.8.0"
 dependencies = [
+ "benchmark-bundle",
  "benchmark-sweb-build",
  "benchmark-types",
  "rust-embed",

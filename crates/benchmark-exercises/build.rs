@@ -1,8 +1,12 @@
 //! Build script for the embedded exercise bundle.
 //!
-//! Pipeline: fetch pinned Exercism tracks → prune per `exercises.manifest.yaml` →
-//! stage into `target/exercises-bundle` → refresh `exercises.lock.yaml`. The staged
-//! tree is embedded by `rust-embed` through a relative `#[folder]` path.
+//! Pipeline: prefer the pre-produced bundle archive (`target/exercises-bundle.tar.zst`,
+//! produced by `tools/dataset-collect collect`): unpack it into `target/exercises-bundle`
+//! and verify the tree against the committed `exercises.lock.yaml`. When the archive is
+//! absent (the fresh-clone case), fall back to fetching pinned Exercism tracks → pruning
+//! per `exercises.manifest.yaml` → staging into `target/exercises-bundle` → refreshing
+//! `exercises.lock.yaml`. The staged tree is embedded by `rust-embed` through a relative
+//! `#[folder]` path.
 //!
 //! Third-party exercise content is never committed to this repository; it lives in
 //! `target/` and is (re)built when the manifest changes. `cargo clean` removes it.
@@ -36,6 +40,75 @@ fn main() {
 
     let cache_root = repo_root.join("target").join("exercises-cache");
     let staging_root = repo_root.join("target").join("exercises-bundle");
+    let archive_path = repo_root.join("target").join("exercises-bundle.tar.zst");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set for build scripts"));
+
+    // Bundle path: unpack a verified archive and check the tree against the
+    // committed lock instead of fetching and pruning from upstream. Where the
+    // archive comes from is decided in one place (benchmark_bundle::source) so
+    // the three build scripts cannot drift apart on the provenance rule.
+    //
+    // The archive watch is emitted only here: a `rerun-if-changed` pointing at a
+    // missing file makes cargo re-run this script on every build, which would
+    // re-run the fetch path on every build of a fresh clone.
+    match benchmark_bundle::source::decide("exercism", &repo_root, &archive_path, offline) {
+        benchmark_bundle::source::Decision::Use { archive, origin } => {
+            println!("cargo:rerun-if-changed={}", archive.display());
+            let origin = match origin {
+                benchmark_bundle::source::Origin::Local => "the local archive",
+                benchmark_bundle::source::Origin::Mirror => "the mirror",
+            };
+
+            let report = benchmark_bundle::unpack(&archive, &staging_root)
+                .unwrap_or_else(|e| panic!("unpacking {}: {e:#}", archive.display()));
+
+            // `rust-embed` embeds contents only, so the modes of the staged tree have to be
+            // carried alongside it; the embedder reads this back via `include_str!`. The
+            // archive carries modes natively, so the sidecar is regenerated from the
+            // unpacked tree exactly as the fetch path does.
+            benchmark_exercises_build::write_mode_manifest(
+                &staging_root,
+                &out_dir.join("file-modes.txt"),
+            )
+            .unwrap_or_else(|e| panic!("writing exercise mode manifest: {e:#}"));
+
+            // The lock is NOT regenerated on this path: the bundle path has no fetch
+            // outcome to record resolved refs from, and the committed lock is the
+            // record the tree is verified against. Any drift is a hard error.
+            let lock_path = repo_root.join("exercises.lock.yaml");
+            let lock = benchmark_exercises_build::Lock::load(&lock_path)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e:#}", lock_path.display()));
+            let drift = lock.drift(&staging_root).unwrap_or_else(|e| {
+                panic!(
+                    "comparing the unpacked tree against {}: {e:#}",
+                    lock_path.display()
+                )
+            });
+            if !drift.is_empty() {
+                panic!(
+                    "the exercise bundle at {} does not match {}:\n  {}\n\
+                     Re-run `cargo run --manifest-path tools/dataset-collect/Cargo.toml -- collect`, \
+                     or delete the archive to rebuild from upstream.",
+                    archive.display(),
+                    lock_path.display(),
+                    drift.join("\n  ")
+                );
+            }
+
+            println!(
+                "cargo:warning=LLM Benchmark: bundle path: unpacked {} exercise files from {origin} \
+                 and verified them against {} (no drift; the lock was not regenerated)",
+                report.files,
+                lock_path.display()
+            );
+            return;
+        }
+        benchmark_bundle::source::Decision::Upstream { reason } => {
+            println!("cargo:warning=LLM Benchmark: {reason}");
+        }
+    }
+
+    // Fallback path (the fresh-clone case): fetch and prune from upstream.
 
     let mut resolved: BTreeMap<String, String> = BTreeMap::new();
     for (language, source) in &manifest.sources {
@@ -61,7 +134,6 @@ fn main() {
 
     // `rust-embed` embeds contents only, so the modes of the staged tree have to be
     // carried alongside it; the embedder reads this back via `include_str!`.
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set for build scripts"));
     benchmark_exercises_build::write_mode_manifest(&staging_root, &out_dir.join("file-modes.txt"))
         .unwrap_or_else(|e| panic!("writing exercise mode manifest: {e:#}"));
     println!(

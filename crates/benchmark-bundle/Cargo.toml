@@ -1,0 +1,22 @@
+[package]
+name = "benchmark-bundle"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared unpack logic for the pre-produced dataset bundle archives consumed by the benchmark-* build scripts"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+# For datasets.lock.yaml. Both are already in every build-dependency graph that
+# uses this crate (the three benchmark-*-build crates each depend on them), so
+# this adds no weight to the build — and none to the shipped binary, since this
+# crate is a build-dependency only.
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+# For verifying the fetched archive against the transport lock. Already in
+# every -build graph that consumes this crate, so no new build weight.
+sha2 = { workspace = true }

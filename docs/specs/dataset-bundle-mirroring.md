@@ -83,23 +83,51 @@ Forgejo hosts two candidate stores; both are already available on a standard ins
   `204`. It is enabled by default — there is no `[packages]` section in `app.ini` and none is
   needed; the store has held data since the 2026-04-18 install (250 shard directories).
 
-  Probe it with the registry endpoints themselves, not with a v1 API route:
+  Probe it with the registry endpoints themselves, not with a v1 API route. **The upload must be
+  `PUT` with `multipart/form-data`** — this is the part an earlier draft of this section got wrong:
 
   ```bash
   # 201 = enabled. The `generic` segment comes AFTER the owner; omitting it 404s.
-  curl -X PUT  -H "Authorization: token $PAT" --data-binary @f \
+  # -F (multipart) is required; the raw-body forms below all fail.
+  curl -X PUT -F "file=@f" \
        https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 201
-  curl          -H "Authorization: token $PAT" \
-       https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 200
-  curl -X DELETE -H "Authorization: token $PAT" \
+  curl https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1/f   # 200
+  curl -X DELETE \
        https://forgejo.schell.io/api/packages/<owner>/generic/<probe>/0.0.1     # 204
   ```
+
+  Measured 2026-12-23 against the live instance:
+
+  | Attempt | Result |
+  |---|---|
+  | `PUT` + `--data-binary` (raw body) | **500** `request Content-Type isn't multipart/form-data` |
+  | `PUT` + `-F "file=@…"` (multipart) | **201** |
+  | `POST` + `-F` | **405** |
+  | `DELETE` at the *version* segment | **204** |
+  | `DELETE` at the *package* segment | **404** — no package-level delete |
+
+  Two consequences for `publish`: it must send multipart, and it must delete version-by-version —
+  there is no way to remove a whole package in one call, so a publish that creates N versions needs
+  N deletes to clean up. The `500` on a raw body is a Forgejo wart (it should be `4xx`), not
+  something to design around.
+
+  **The version segment is not semver-validated.** All of `0.0.1`, `a1b2c3d`, a full 40-char sha,
+  `1.2.3+abc1234` and `2026.12.23` were accepted with `201`, so the input-fingerprint version §3.2
+  wants is viable as-is. Note `+` must be percent-encoded (`%2B`) in the URL path or it is read as
+  a space separator.
 
   An earlier draft of this section suggested confirming with `GET /api/v1/packages`. **That route
   does not exist** and returns a bare `404 page not found`, indistinguishable from a genuinely
   disabled feature — which is how this was briefly misread as "the registry is off". The package
   registry and the OCI container registry (`/v2/`, `service=container_registry`) are separate
   subsystems, so a working container push says nothing either way.
+
+  **There is no package-listing API on this instance either.** `/api/packages/<owner>/<type>`
+  returns the same bare `404 page not found` for `generic` as for a deliberately bogus type name,
+  so it cannot be used to enumerate or audit what the mirror holds — only the file-level routes can
+  confirm a specific artifact. `/api/packages/<owner>/nuget` answers `200`, but that is an Atom
+  *service document*, not a package list, and proves nothing about the others. Treat "cannot list"
+  as a property of this instance, not as evidence the store is empty.
 - **Release assets** — `POST /api/v1/repos/<owner>/<repo>/releases`, then asset upload. More
   familiar and human-visible; the repository's own CI already implements this download-verify
   pattern against the GitHub release API at `.forgejo/workflows/ci.yml:133-150`, so the shape is
@@ -161,6 +189,11 @@ reclassification (§10.6).
 | Exercism | 2 048 files, `<language>/exercises/practice/<exercise>/…`, with file modes | `target/exercises-bundle` |
 | SWE-bench | 1 292 files (323 instances × `problem_statement.md`, `eval.sh`, `tests.json`, `gold.patch`) | `target/sweb-bundle` |
 | QA | 4 JSONL files: `gpqa/gpqa.jsonl`, `mmlupro/mmlupro-test.jsonl`, `mmlupro/mmlupro-validation.jsonl`, `aime/aime.jsonl` | `target/qa-bundle` |
+
+**Artifact format.** Each artifact is a zstd-compressed tar — `*.tar.zst`, at a fixed compression
+level (§10.4, resolved). Sorted entries, zeroed mtime/uid/gid and the fixed level together keep
+same-inputs ⇒ same-bytes (§3.2). The `zstd` crate keeps `build.rs` free of host tooling: unpacking
+is a library call, not a `tar`/`zstd` shell-out (§3.3).
 
 Sizes are unmeasured — staged byte counts are recorded nowhere, only sha256 and record counts. The
 QA tree is small by construction (198 + 12 032 + 70 + 1 020 records, mostly text); Exercism and
@@ -268,7 +301,7 @@ Contents:
 - `publish` — upload the tarball to the mirror. Separate from `collect` so that collecting is
   safe to run anywhere and publishing is an explicit, auditable act (the repository's standing rule
   that externally visible actions require explicit approval).
-- `verify` — re-derive and diff against the committed locks. This is what runs in CI.
+- `verify` — re-derive and diff against the committed locks. Run by hand; no CI job runs it (§5).
 
 The hermetic tests move with the converters. Two need special attention:
 `crates/benchmark-qa/tests/rng_equivalence.rs` (which machine-checks the frozen SplitMix64 copy
@@ -279,15 +312,56 @@ crate's test suite rather than being stranded in `tools/`.
 
 ## 5. CI
 
+Two operations get called "the bundle path" and conflating them produced a wrong decision record
+here, so they are named separately first:
+
+- **`collect`** — `tools/dataset-collect`. Fetches from the *upstream* sources (raw.githubusercontent.com,
+  Hugging Face, the Exercism and SWE-bench git repos), decrypts, decodes parquet, converts, verifies
+  and writes the `.tar.zst`. It is the only thing that touches third-party hosts *and* transforms
+  data. **No CI job runs it.**
+- **consuming the mirror** — `build.rs` downloads an *already-built* `.tar.zst` from the Forgejo
+  package registry and unpacks it (§3.6, migration step 5). No upstream, no conversion.
+  **CI does this.** It is the point of the whole design.
+
+**Decision (operator, 2026-12-23): CI never runs `collect`, and CI does consume the mirror.**
+
+`collect` stays out of CI because it *mutates* — it re-derives caches and its whole purpose is to
+produce the artefacts a human then reviews and commits. Keeping it out costs nothing here, because
+consuming the mirror already removes CI's third-party egress: the Forgejo runner pulls ~3.5 MB from
+the LAN registry instead of ~11.3 MB from GitHub/HF (§2), over the residential IP this design
+exists to protect.
+
+> **Correction, same day.** This section first recorded the opposite — that CI would not exercise
+> the bundle path *either*. That was written from a question that conflated the two operations
+> above, and acting on it would have left CI fetching all ~11.3 MB from GitHub/HF on every push and
+> PR, so the mirror would have helped only local builds and the objective would have been unmet
+> exactly where the egress problem lives. The corrected decision is the one above.
+
+What that leaves covered:
+
+- **Exercised by CI**: the mirror path — download the published archive, unpack, verify against the
+  committed content lock. That is `benchmark_bundle::unpack` and the bundle-first branches of all
+  three `build.rs`, i.e. the new code, on every build.
+- **Exercised by CI only until the families are published**: the fallback. Until step 5 publishes all
+  three — or for any family the registry does not have — `build.rs` still fetches upstream and
+  converts, so both branches run during the transition.
+- **Not exercised by CI**: `collect` and `verify`. Both are operator commands by decision.
+- **The consequence to watch**: CI now consumes published artefacts, and nothing in CI checks that
+  they still match *upstream*. The bundle and its content lock stay mutually consistent when both
+  are stale, so CI passes on stale provenance. Step 6's scheduled `collect --verify` was the only
+  mechanism that would notice and it is cancelled below; drift is now found only when a human runs
+  `dataset-collect verify`. That is the accepted cost, recorded rather than smoothed over.
+
 ### 5.1 Forgejo (`.forgejo/workflows/ci.yml`)
 
-- **Collect job** — on a schedule and on `workflow_dispatch`, plus manually. Runs
-  `collect --verify`: fetches upstream once per change, verifies, and reports whether the locks or
-  the published artifacts need updating. This is the only job that egresses to GitHub/HF, and it
-  runs orders of magnitude less often than the build does.
-- **Build job** — unchanged apart from `build.rs` now hitting the mirror. Add a cache step for
-  `target/` so a repeated run does not re-download from the LAN mirror either; cheap, and it
-  composes with the existing sccache step.
+- **No collect job.** An earlier draft proposed a scheduled "Collect job" running
+  `collect --verify` on a calendar and on `workflow_dispatch`; migration step 6 proposed adding it.
+  **The operator cancelled both (2026-12-23).** `collect` and `verify` are operator-run commands
+  and nothing else.
+- **Build job** — `build.rs` hits the mirror (§3.6) and falls back to upstream on a miss. **This is
+  the job that gains the egress reduction**, and the only place the ~11.3 MB → ~3.5 MB change is
+  realised. Add a cache step for `target/` so a repeated run does not re-download from the LAN
+  mirror either; cheap, and it composes with the existing sccache step.
 
 ### 5.2 GitHub (`.github/workflows/build.yml`)
 
@@ -363,8 +437,8 @@ re-pin.
 |---|---|
 | Mirror miss (un-migrated pin, outage) | Loud log, upstream fallback — degrades to today's behaviour |
 | Corrupt or swapped artifact | sha256 + byte count from `datasets.lock.yaml`, then the family content lock |
-| Artifact stale relative to the locks | `collect --verify` in CI, and the runtime `embedded_bundle_matches_the_lock_pin` tests |
-| Upstream force-push over a pinned SHA | Scheduled `collect --verify`; a pinned ref's *contents* can change under it |
+| Published artifact stale relative to its content lock | **Caught by the build.** `datasets.lock.yaml` pins the archive's sha256 and byte count; `build.rs` then verifies the unpacked tree against the family lock. A mismatch fails loudly |
+| Content lock stale relative to *upstream* | **Nothing automatic** (§5). The archive and its lock stay mutually consistent while both are old, so CI passes on stale provenance. A pinned ref's *contents* can drift under it (including a force-push over a pinned SHA); only a hand-run `dataset-collect verify` finds this |
 | Token leaked into logs or `ps` | §3.7 — stdin `--config`, no userinfo in URLs, existing `sanitize_url` |
 | Tarball lost from the mirror with no upstream path | `LLM_BENCHMARK_DATASETS_NO_FALLBACK=1` turns this into a clear error instead of a silent build |
 
@@ -430,7 +504,8 @@ Each step leaves the build green and is independently committable.
 4. Confirm the Forgejo package registry is enabled and reachable, and wire `publish`.
 5. Point `build.rs` at the mirror with upstream fallback. Publish all three families as converted
    bundles (§8 — decided, not pending).
-6. Add the scheduled `collect --verify` job.
+6. ~~Add the scheduled `collect --verify` job.~~ **Cancelled by the operator 2026-12-23** (§5):
+   nothing in CI ever collects, so drift detection is a hand-run `dataset-collect verify`.
 7. Remove the now-dead dependencies from the app build graph and confirm the arrow cost is gone.
 8. Write `docs/adr/0003`; update the docs in §10.
 
@@ -440,19 +515,26 @@ settled.
 ## 10. Open questions
 
 1. ~~QA: converted bundle or raw bytes?~~ **Resolved 2026-12-23: converted bundles** (§8).
-2. **Generic package registry or release assets?** Needs one API call against the instance to
-   confirm the registry is enabled (§3.1).
-3. **Should the tarball carry the file modes?** §3.4 assumes yes — tar does natively — which would
-   let the mode sidecar be deleted rather than regenerated. Confirm against `write_mode_manifest`
-   before committing to it.
-4. **Compression format.** The trees are text-heavy, so compression is worth having, but it must not
-   reintroduce a build-time dependency the split just removed. A pure-Rust decoder (`flate2` with
-   `rust_backend`, or the `zstd` crate) keeps `build.rs` free of host tooling; shelling out to
-   `tar`/`zstd` avoids a crate but makes the build depend on what the host image ships — which is
-   exactly how the k3s job pod differs from a GitHub runner. The QA tree is small enough that the
-   choice barely matters for it and matters mostly for SWE-bench.
-5. **Do the `collect --verify` scheduled job's results need to be visible?** A silent weekly job
-   that fails quietly is worse than none. Proposing a Forgejo issue or a notification on drift.
+2. ~~Generic package registry or release assets?~~ **Resolved 2026-12-23: the generic package
+   registry, confirmed working on the live instance** (§3.1). Verified by a real upload (201),
+   download (200) and delete (204); it is enabled by default and has held data since the 2026-04-18
+   install. Release assets remain a fallback, not the plan.
+3. ~~Should the tarball carry the file modes?~~ **Confirmed 2026-12-23: yes, and losslessly.**
+   Verified by extracting `exercises-bundle.tar.zst` and comparing every mode against the staged
+   tree: all 2 048 files identical, `gradlew` preserved as `-rwxr-xr-x`. So the mode sidecar
+   (`write_mode_manifest`, called from `crates/benchmark-exercises/build.rs:65`) becomes redundant
+   *once `build.rs` consumes the tarball* — that is step 3, not before. It cannot be deleted yet:
+   `rust-embed` embeds contents only, so the sidecar is still load-bearing on the current path.
+4. ~~Compression format.~~ **Resolved 2026-12-23: zstd at a fixed level 6 — the artifacts are
+   `.tar.zst`** (§3.4). Converting upstream sources *expands* the data ~3.3× — the staged trees
+   total 36.94 MB while the measured upstream fetch is ~11.3 MB (§2) — so an uncompressed mirror
+   would move MORE bytes than fetching upstream directly and would defeat the purpose of
+   mirroring. Measured at level 6: exercises 0.78 MB, sweb 0.51 MB, qa 2.19 MB, total 3.48 MB.
+   The `zstd` crate (already locked at 0.13.3 in the root `Cargo.lock`) keeps `build.rs` free of
+   host tooling; the level is fixed so same inputs ⇒ same bytes (§3.2).
+5. ~~**Do the `collect --verify` scheduled job's results need to be visible?**~~ Moot — that job
+   was cancelled (§5), so there is no silent weekly job to make visible. The concern survives in
+   another form: drift detection is manual, so whoever runs `verify` owns the result.
 6. **Reclassify `validation_parquet` in `qa.lock.yaml`.** It is an upstream artifact pin filed under
    `staged` with its byte count parked in `counts` as a workaround (§3.4). Once conversion leaves the
    build it is never a build-time pin and the workaround can go — but that is a lock schema change
