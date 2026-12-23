@@ -17,16 +17,17 @@
 //!
 //! The run side schedules `Category::Aime` queue items that the executor
 //! answers with direct chat-completions calls — no agent, no sandbox. Unlike
-//! MMLU there is no N, no shots and no seed: the pool is the full embedded
-//! 1,020 problems (the accepted-answer sets are frozen in the dataset, so
-//! nothing is drawn or shuffled at run time), with an optional deterministic
-//! YEAR SUBSET (`?years=…` query parameter — a pure membership filter over
-//! the pool's deterministic order, no sampling and no seed; see
-//! [`schedule_aime`] and `BenchmarkService::schedule_aime`). The form's
-//! selectors are the model, the per-run parallelism override and retry —
-//! deliberately NO year-selector field (the year subset is API-only for now,
-//! mirroring MMLU-Pro's API-only `sample_n`; the form field is deferred).
-//! See `services::benchmark_executor::BenchmarkExecutor::execute_qa_aime`.
+//! MMLU there are no shots and no seed: the prompts are zero-shot CoT and the
+//! accepted-answer sets are frozen in the dataset (so nothing is drawn or
+//! shuffled at run time). The pool is the full embedded 1,020 problems by
+//! default, with an optional batch size (`n` form field): a number draws a
+//! stratified sample across the competition years at a pinned seed
+//! (reproducible); blank schedules the full pool (see [`schedule_aime`]). The
+//! optional deterministic YEAR SUBSET (`?years=…` query parameter — a pure
+//! membership filter) stays query-only; when both are given the years filter
+//! applies FIRST and the sample is drawn from the filtered pool. The form's
+//! selectors are the model, the batch size, the per-run parallelism override
+//! and retry. See `services::benchmark_executor::BenchmarkExecutor::execute_qa_aime`.
 
 use super::queue::FlexibleForm;
 use super::{AppState, TemplateEngine};
@@ -196,14 +197,14 @@ pub async fn get_aime_ranking(Extension(state): Extension<AppState>) -> Json<Aim
 /// AIME run form page: /run/aime.
 ///
 /// No agent or thinking selector: AIME runs are direct chat-completions calls
-/// against the model under test. No N, shots or seed either: the pool is the
-/// full embedded 1,020 problems, the prompts are zero-shot CoT, and the
-/// accepted-answer sets are frozen in the dataset (pinned in `qa.lock.yaml`),
-/// so the form's selectors are the model and the per-run parallelism
-/// override. There is deliberately NO year-selector field: the year subset
-/// is a query parameter of the schedule API (mirroring MMLU-Pro's API-only
-/// `sample_n`; the form field is deferred) and the form always schedules the
-/// full pool.
+/// against the model under test. No shots or seed either: the prompts are
+/// zero-shot CoT and the accepted-answer sets are frozen in the dataset
+/// (pinned in `qa.lock.yaml`). The form's selectors are the model, the
+/// optional batch size `n` (blank = the full embedded pool; a number = a
+/// stratified sample across the competition years at a pinned seed), the
+/// per-run parallelism override and retry. There is deliberately NO
+/// year-selector field: the year subset is a query parameter of the schedule
+/// API (`?years=…`; see [`schedule_aime`]).
 pub async fn run_aime_form(
     Extension(state): Extension<AppState>,
     Extension(templates): Extension<TemplateEngine>,
@@ -221,18 +222,28 @@ pub async fn run_aime_form(
 
 /// Form payload for `/api/aime/queue/schedule`.
 ///
-/// Deliberately smaller than the MMLU schedule payload: no `n` (the pool is
-/// the full embedded 1,020), no `shots` (AIME is always zero-shot CoT) and
-/// no `seed` (the accepted-answer sets are frozen in the dataset — there is
-/// no runtime seed, and the year subset is a deterministic membership
-/// filter, not a draw). The year subset rides on the `years` QUERY
-/// parameter (see [`ScheduleAimeQuery`]), never on the form payload — the
-/// form schedules the full pool.
+/// Deliberately smaller than the MMLU schedule payload: no `shots` (AIME is
+/// always zero-shot CoT) and no `seed` (the accepted-answer sets are frozen in
+/// the dataset — there is no runtime seed, and the year subset is a
+/// deterministic membership filter, not a draw). The optional `n` asks for a
+/// stratified batch size; blank (or absent) schedules the full embedded pool.
+/// The year subset rides on the `years` QUERY parameter (see
+/// [`ScheduleAimeQuery`]), never on the form payload — when both are given,
+/// the years filter applies first and the sample is drawn from the filtered
+/// pool (see [`schedule_aime`]).
 #[derive(Debug, Deserialize)]
 pub struct ScheduleAimeRequest {
     /// The model under test — the only question-set selector the form has.
     #[serde(default)]
     pub model: String,
+    /// Optional batch size: blank (or absent) schedules the FULL embedded
+    /// pool; a whole number `n` schedules a stratified sample of `n` problems
+    /// spanning the competition years at a pinned seed (reproducible — the
+    /// same `n` always draws the same subset). `0` and anything above the
+    /// pool size are user-facing errors; `n` above the pool is rejected, not
+    /// clamped.
+    #[serde(default)]
+    pub n: Option<String>,
     /// Optional per-run concurrency override for this AIME batch: blank
     /// (or absent) inherits the global queue parallelism; a number in
     /// `1..=MMLU_MAX_PARALLELISM` runs the batch under its own batch-scoped
@@ -244,20 +255,20 @@ pub struct ScheduleAimeRequest {
 }
 
 /// Query payload for `/api/aime/queue/schedule`: the optional deterministic
-/// year subset, carried as a query parameter (`?years=2024,2025`) so the
-/// form payload — and its template — stay untouched (the MMLU-Pro `sample_n`
-/// pattern: the subset is API-only, the form field is deferred). The value
-/// is taken as a string and parsed leniently by [`parse_years`], so a
-/// malformed value gets the endpoint's JSON error shape instead of an
-/// extractor rejection.
+/// year subset, carried as a query parameter (`?years=2024,2025`) — the year
+/// subset stays query-only (the MMLU-Pro `sample_n` pattern: no year-selector
+/// form field). The value is taken as a string and parsed leniently by
+/// [`parse_years`], so a malformed value gets the endpoint's JSON error shape
+/// instead of an extractor rejection.
 #[derive(Debug, Deserialize, Default)]
 pub struct ScheduleAimeQuery {
     /// Optional year subset: absent (or blank) schedules the FULL embedded
-    /// pool (all 1,020 problems, every year 1983–2025); a comma-separated
+    /// pool (every year 1983–2025); a comma-separated
     /// list of 4-digit competition years schedules exactly the problems in
     /// those years (a pure membership filter over the pool's deterministic
     /// order — no sampling, no seed; a year not in the pool contributes
-    /// nothing).
+    /// nothing). When combined with the form's `n` field the filter applies
+    /// FIRST and the sample is drawn from the filtered pool.
     #[serde(default)]
     pub years: Option<String>,
 }
@@ -304,20 +315,59 @@ fn parse_years(raw: Option<&str>) -> Result<Option<Vec<String>>, String> {
 #[derive(Debug, PartialEq)]
 struct ValidatedAimeSchedule {
     model: String,
+    /// The resolved batch size: `None` = the FULL embedded pool, `Some(n)` =
+    /// the stratified sample of `n` problems (drawn from the years-filtered
+    /// pool when `?years=` is also given — filter first, sample second).
+    n: Option<usize>,
     parallelism: Option<u8>,
     retry: bool,
 }
 
 /// Validate a form payload into schedule parameters. The `Err` string is
 /// user-facing (shown by the run form as-is), so every message names the
-/// field and the accepted values. The payload has no `n`, `shots` or `seed`
-/// to validate — the fields do not exist (AIME is zero-shot, the pool is
-/// deterministic and the year subset rides on the query parameter).
+/// field and the accepted values. The payload has no `shots` or `seed` to
+/// validate — the fields do not exist (AIME is zero-shot and the pool is
+/// deterministic); the year subset rides on the query parameter.
 fn validate_schedule(request: &ScheduleAimeRequest) -> Result<ValidatedAimeSchedule, String> {
     let model = request.model.trim().to_string();
     if model.is_empty() {
         return Err("model is required".to_string());
     }
+
+    // The batch size arrives as form text: blank (or absent) schedules the
+    // FULL embedded pool; anything else must parse into a whole number. The
+    // bound is the FULL pool size: when a `?years=` filter is also given the
+    // sampler clamps n to the filtered pool, so a larger n stays legal here
+    // (the route-level error names the full pool).
+    let n = match request
+        .n
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(text) => {
+            // 0 is meaningless and above the pool a hand-crafted payload
+            // would silently draw duplicates at best — both are errors
+            // naming the field.
+            let pool = benchmark_qa::aime::aime_questions().len();
+            match text.parse::<usize>() {
+                Ok(0) => return Err("n must be at least 1".to_string()),
+                Ok(v) if v > pool => {
+                    return Err(format!(
+                        "n must not exceed the AIME problem pool ({pool} problems)"
+                    ))
+                }
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return Err(format!(
+                        "n must be a whole number (e.g. 50), or blank for the full pool \u{2014} \
+                         got {text:?}"
+                    ))
+                }
+            }
+        }
+    };
 
     // The parallelism override arrives as form text: blank (or absent)
     // inherits the global queue parallelism; anything else must parse into
@@ -344,6 +394,7 @@ fn validate_schedule(request: &ScheduleAimeRequest) -> Result<ValidatedAimeSched
 
     Ok(ValidatedAimeSchedule {
         model,
+        n,
         parallelism,
         retry: request.retry,
     })
@@ -351,17 +402,21 @@ fn validate_schedule(request: &ScheduleAimeRequest) -> Result<ValidatedAimeSched
 
 /// Schedule an AIME run: /api/aime/queue/schedule.
 ///
-/// Queues one direct item per problem of the FULL embedded pool (1,020
-/// problems, every year 1983–2025) by default. An optional `?years=…` query
-/// parameter (comma-separated 4-digit competition years — see
-/// [`parse_years`]) instead schedules a deterministic YEAR SUBSET: a pure
-/// membership filter over the pool's deterministic order (ordered by year,
-/// then sitting, then index), so the same subset always yields the same
-/// items in the same order, and a year not present in the pool contributes
-/// nothing. There is NO sampling and NO seed: the subset is pool selection,
-/// not a draw (the recorded queue seed value is the frozen-format placeholder
-/// the AIME executor ignores). The response's `count` reflects the subset;
-/// `years` echoes the parsed filter (`null` = the full pool).
+/// Queues one direct item per problem of the FULL embedded pool (every year
+/// 1983–2025) by default. An optional `?years=…` query parameter
+/// (comma-separated 4-digit competition years — see [`parse_years`]) instead
+/// schedules a deterministic YEAR SUBSET: a pure membership filter over the
+/// pool's deterministic order (ordered by year, then sitting, then index), so
+/// the same subset always yields the same items in the same order, and a year
+/// not present in the pool contributes nothing. An optional `n` form field
+/// instead (or additionally) schedules a stratified batch-size sample: when
+/// BOTH are given the years filter applies FIRST and the sample is drawn from
+/// the filtered pool (filter first, sample second), at a fixed seed — the same
+/// (`years`, `n`) always draws the same subset. There is NO runtime seed
+/// (the recorded queue seed value is the frozen-format placeholder the AIME
+/// executor ignores). The response's `count` reflects the selection;
+/// `years` echoes the parsed filter and `n` the resolved batch size (`null`
+/// each = the full pool / no sampling).
 pub async fn schedule_aime(
     Extension(state): Extension<AppState>,
     Query(query): Query<ScheduleAimeQuery>,
@@ -392,6 +447,7 @@ pub async fn schedule_aime(
         validated.retry,
         validated.parallelism,
         years.clone(),
+        validated.n,
     );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(aime_item_to_map).collect();
@@ -402,6 +458,9 @@ pub async fn schedule_aime(
         // year 1983–2025). Order/duplicates are irrelevant to the filter;
         // the echo shows what was requested.
         "years": years,
+        // The resolved batch size (null = the FULL — or years-filtered —
+        // pool, no sampling).
+        "n": validated.n,
         // The per-run concurrency override in effect (null = global limit).
         // No seed key: AIME has no runtime seed (see the handler docs).
         "parallelism": validated.parallelism,
@@ -440,6 +499,7 @@ mod tests {
     fn request(parallelism: Option<&str>) -> ScheduleAimeRequest {
         ScheduleAimeRequest {
             model: "test-model".to_string(),
+            n: None,
             parallelism: parallelism.map(str::to_string),
             retry: false,
         }
@@ -490,7 +550,7 @@ mod tests {
     }
 
     /// Model is required and trimmed; retry passes through. The payload has
-    /// no n/shots/seed to validate — the fields do not exist — and no year
+    /// no shots/seed to validate — the fields do not exist — and no year
     /// field either: the year subset rides on the query parameter.
     #[test]
     fn model_required_and_retry_passthrough() {
@@ -505,6 +565,70 @@ mod tests {
         assert_eq!(validated.model, "test-model", "the model is trimmed");
         assert!(validated.retry, "retry passes through");
         assert_eq!(validated.parallelism, None);
+        assert_eq!(validated.n, None);
+    }
+
+    /// Blank (or absent) `n` schedules the FULL (or years-filtered) pool
+    /// (`None`); whitespace counts as blank, as the form sends it.
+    #[test]
+    fn blank_n_schedules_the_full_pool() {
+        assert_eq!(validate_schedule(&request(None)).unwrap().n, None);
+        let mut r = request(None);
+        r.n = Some(String::new());
+        assert_eq!(validate_schedule(&r).unwrap().n, None);
+        let mut r = request(None);
+        r.n = Some("   ".to_string());
+        assert_eq!(validate_schedule(&r).unwrap().n, None);
+    }
+
+    /// A normal whole number resolves to `Some(n)` — trimmed, as the form
+    /// sends it.
+    #[test]
+    fn whole_number_n_resolves_to_the_sample_size() {
+        let mut r = request(None);
+        r.n = Some(" 50 ".to_string());
+        assert_eq!(validate_schedule(&r).unwrap().n, Some(50));
+        let pool = benchmark_qa::aime::aime_questions().len();
+        let mut r = request(None);
+        r.n = Some(pool.to_string());
+        assert_eq!(
+            validate_schedule(&r).unwrap().n,
+            Some(pool),
+            "exactly the pool size is accepted"
+        );
+    }
+
+    /// `0`, unparsable and above-pool `n` values are rejected with messages
+    /// naming the field (and, above the pool, the computed pool size).
+    #[test]
+    fn n_zero_unparsable_or_above_pool_is_rejected() {
+        let mut r = request(None);
+        r.n = Some("0".to_string());
+        let err = validate_schedule(&r).unwrap_err();
+        assert!(
+            err.contains("n") && err.contains("at least 1"),
+            "got: {err}"
+        );
+
+        for bad in ["abc", "-1", "1.5", "50 questions"] {
+            let mut r = request(None);
+            r.n = Some(bad.to_string());
+            let err = validate_schedule(&r).unwrap_err();
+            assert!(
+                err.contains("n"),
+                "the message names the field for {bad:?}: {err}"
+            );
+        }
+
+        let pool = benchmark_qa::aime::aime_questions().len();
+        let mut r = request(None);
+        r.n = Some((pool + 1).to_string());
+        let err = validate_schedule(&r).unwrap_err();
+        assert!(err.contains("n"), "the message names the field: {err}");
+        assert!(
+            err.contains(&pool.to_string()),
+            "the message names the computed pool size: {err}"
+        );
     }
 
     /// The `years` query parameter: absent or blank → the full pool

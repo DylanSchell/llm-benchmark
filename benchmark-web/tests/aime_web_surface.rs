@@ -286,11 +286,11 @@ fn run_aime_template_compiles() {
 }
 
 /// The AIME run form mirrors the GPQA direct-run form (model, optional
-/// parallelism, retry — no N, no shots, no seed, no agent, no thinking
-/// selector). The year subset is deliberately NOT a form field: it is a
-/// query parameter of the schedule API (mirroring MMLU-Pro's API-only
-/// `sample_n`; the form field is deferred), and the form always schedules
-/// the full pool.
+/// batch size `n`, optional parallelism, retry — no shots, no seed, no agent,
+/// no thinking selector). The year subset is deliberately NOT a form field:
+/// it is a query parameter of the schedule API (`?years=…`); when both are
+/// given the years filter applies first and the sample is drawn from the
+/// filtered pool.
 #[test]
 fn run_aime_renders_the_run_form_without_a_year_selector() {
     let mut ctx = tera::Context::new();
@@ -323,9 +323,12 @@ fn run_aime_renders_the_run_form_without_a_year_selector() {
         "no hardcoded pool count in the template"
     );
 
-    // No N, no shots, no seed: the form's fields are exactly
-    // model/parallelism/retry.
-    assert!(!html.contains(r#"name="n""#), "no N field on the AIME form");
+    // No shots, no seed: the form's fields are exactly
+    // model/n/parallelism/retry.
+    assert!(
+        html.contains(r#"name="n""#),
+        "the optional batch-size field on the AIME form"
+    );
     assert!(
         !html.contains(r#"name="shots""#),
         "no shots field on the AIME form (always zero-shot)"
@@ -334,7 +337,7 @@ fn run_aime_renders_the_run_form_without_a_year_selector() {
         !html.contains(r#"name="seed""#),
         "no seed field on the AIME form"
     );
-    // The year subset is API-only — NO year-selector form field (deferred).
+    // The year subset is API-only — NO year-selector form field.
     assert!(
         !html.contains(r#"name="years""#),
         "no year-selector field on the AIME form (the subset is an API query \
@@ -412,7 +415,7 @@ async fn schedule_aime_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = aime_test_service(results.path()).await;
 
-    let items = service.schedule_aime("m".to_string(), false, Some(4), None);
+    let items = service.schedule_aime("m".to_string(), false, Some(4), None, None);
     let pool = benchmark_qa::aime::aime_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -468,7 +471,7 @@ async fn schedule_aime_year_subset_schedules_exactly_those_years_in_pool_order()
     // A two-year subset, deliberately in non-sorted order with a duplicate to
     // prove the filter is pure membership.
     let subset = vec!["2025".to_string(), "2024".to_string(), "2025".to_string()];
-    let items = service.schedule_aime("m".to_string(), false, None, Some(subset.clone()));
+    let items = service.schedule_aime("m".to_string(), false, None, Some(subset.clone()), None);
     let pool = benchmark_qa::aime::aime_questions();
 
     let expected: Vec<&str> = pool
@@ -509,7 +512,7 @@ async fn schedule_aime_year_subset_schedules_exactly_those_years_in_pool_order()
     );
 
     // Determinism: an independent service draws the same subset, in order.
-    let again = other.schedule_aime("m".to_string(), false, None, Some(subset));
+    let again = other.schedule_aime("m".to_string(), false, None, Some(subset), None);
     let again_ids: Vec<&str> = again.iter().map(|i| i.exercise.as_str()).collect();
     assert_eq!(
         scheduled, again_ids,
@@ -525,7 +528,13 @@ async fn schedule_aime_years_outside_the_pool_contribute_nothing() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = aime_test_service(results.path()).await;
 
-    let items = service.schedule_aime("m".to_string(), false, None, Some(vec!["1900".to_string()]));
+    let items = service.schedule_aime(
+        "m".to_string(),
+        false,
+        None,
+        Some(vec!["1900".to_string()]),
+        None,
+    );
     assert!(
         items.is_empty(),
         "a year outside the pool contributes nothing"
@@ -536,6 +545,7 @@ async fn schedule_aime_years_outside_the_pool_contribute_nothing() {
         false,
         None,
         Some(vec!["1983".to_string(), "1900".to_string()]),
+        None,
     );
     let pool_1983 = benchmark_qa::aime::aime_questions()
         .iter()

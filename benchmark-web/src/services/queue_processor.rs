@@ -525,6 +525,16 @@ impl QueueProcessor {
     /// [`Self::schedule_mmlu_with_parallelism`] for a per-run concurrency
     /// override.
     ///
+    /// Skip rule (QA categories only): a question with ANY saved result file
+    /// under `results/{agent}-{model}/{category}/` is not re-queued unless
+    /// `retry = true` — including graded-wrong results (`success: false`),
+    /// which are valid QA measurements (the question was answered, and a
+    /// wrong answer still counts in the ranking). A transport/infra failure
+    /// saves no result file, so "result file exists" means exactly "the
+    /// question was answered". The agent-based schedulers keep the older
+    /// success-only skip: their failures are usually infra errors worth
+    /// re-running.
+    ///
     /// The pool is the caller's: MMLU draws from `benchmark_mmlu`'s committed
     /// dataset, the benchmark-qa-embedded categories will hand `pool_for`
     /// output through this scheduler's filtering and sampling (plan stages
@@ -552,9 +562,11 @@ impl QueueProcessor {
         for question in questions {
             let id = question.id();
             let language = question.group();
-            if !retry && self.result_exists_in_category(id, QA_AGENT, &model, language, category) {
+            if !retry
+                && self.qa_result_file_exists_in_category(id, QA_AGENT, &model, language, category)
+            {
                 debug!(
-                    "Skipping {} question {} (already completed successfully)",
+                    "Skipping {} question {} (already has a result, graded or not)",
                     category, id
                 );
                 continue;
@@ -690,6 +702,31 @@ impl QueueProcessor {
         category: Category,
     ) -> bool {
         self.result_service.result_file_success_in_category(
+            exercise,
+            agent,
+            model,
+            language,
+            category,
+            self.result_service.results_dir(),
+        )
+    }
+
+    /// Check if a result file exists in a category namespace, regardless of its
+    /// recorded verdict (path existence only — no success parsing). The QA
+    /// scheduling path uses this: a QA transport/infra failure saves no result
+    /// file, so "result file exists" means the question was answered, and a
+    /// graded-wrong result — a valid QA measurement — must still suppress the
+    /// re-queue unless retry=true. The agent-based schedulers keep the
+    /// success-only check above.
+    fn qa_result_file_exists_in_category(
+        &self,
+        exercise: &str,
+        agent: &str,
+        model: &str,
+        language: &str,
+        category: Category,
+    ) -> bool {
+        self.result_service.result_file_exists_in_category(
             exercise,
             agent,
             model,
@@ -1412,7 +1449,9 @@ mod tests {
     }
 
     /// A question with a successful saved result is skipped without retry —
-    /// the existing category pattern (same as SWE-bench/AoC scheduling).
+    /// and so is a graded-wrong one (see
+    /// `schedule_mmlu_retry_reruns_and_any_result_suppresses_without_retry`):
+    /// in QA categories ANY saved result file suppresses the re-queue.
     #[tokio::test]
     async fn schedule_mmlu_skips_completed_questions_without_retry() {
         let results = tempdir().expect("tempdir");
@@ -1437,10 +1476,12 @@ mod tests {
         assert_eq!(items[0].exercise, "college_biology-0002");
     }
 
-    /// Retry re-runs completed questions; a graded-wrong (failed) result never
-    /// suppresses a re-run even without retry.
+    /// The QA skip rule: ANY saved result file suppresses the re-queue without
+    /// retry — including a graded-wrong (success=false) result, which is a valid
+    /// QA measurement (the question was answered; a wrong answer still counts in
+    /// the ranking). retry=true re-runs both questions.
     #[tokio::test]
-    async fn schedule_mmlu_retry_reruns_and_failures_never_suppress() {
+    async fn schedule_mmlu_retry_reruns_and_any_result_suppresses_without_retry() {
         let results = tempdir().expect("tempdir");
         write_mmlu_result(
             results.path(),
@@ -1461,15 +1502,22 @@ mod tests {
             mmlu_question("college_biology-0002", "college_biology"),
         ];
 
-        // Without retry: the graded-wrong 0002 is still scheduled, the
-        // successful 0001 is skipped.
+        // Without retry: BOTH questions are skipped — the successful 0001 and
+        // the graded-wrong 0002 alike. A graded-wrong result is a valid QA
+        // measurement and never re-queues on its own.
         let items = processor.schedule_mmlu(questions.clone(), "m".to_string(), 0, 7, false);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].exercise, "college_biology-0002");
+        assert!(
+            items.is_empty(),
+            "a graded-wrong result suppresses the re-queue like any other result"
+        );
 
         // With retry: both run.
         let items = processor.schedule_mmlu(questions, "m".to_string(), 0, 7, true);
-        assert_eq!(items.len(), 2, "retry=true re-runs completed questions");
+        assert_eq!(
+            items.len(),
+            2,
+            "retry=true re-runs questions with any saved result"
+        );
     }
 
     /// A blank seed generates a fresh one; two generations diverge (the draw

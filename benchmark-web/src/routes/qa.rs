@@ -12,10 +12,13 @@
 //!
 //! The run side schedules `Category::Gpqa` queue items that the executor
 //! answers with direct chat-completions calls — no agent, no sandbox. Unlike
-//! MMLU there is no N, no shots and no seed: the pool is the full embedded
-//! 198 questions, the prompts are zero-shot CoT, and the choice shuffle is
-//! frozen at build time (pinned in `qa.lock.yaml`), so the form's only
-//! selectors are the model, the per-run parallelism override and retry. See
+//! MMLU there are no shots and no seed: the prompts are zero-shot CoT and the
+//! choice shuffle is frozen at build time (pinned in `qa.lock.yaml`). The
+//! pool is the full embedded 198 questions by default, with an optional
+//! batch size (`n` form field): a number draws a stratified sample of that
+//! size across the three domains at a pinned seed (reproducible); blank
+//! schedules the full pool (see [`schedule_gpqa`]). The form's selectors are
+//! the model, the batch size, the per-run parallelism override and retry. See
 //! `services::benchmark_executor::BenchmarkExecutor::execute_qa`.
 
 use super::queue::FlexibleForm;
@@ -162,10 +165,12 @@ pub async fn get_gpqa_ranking(Extension(state): Extension<AppState>) -> Json<Gpq
 /// GPQA run form page: /run/gpqa.
 ///
 /// No agent or thinking selector: GPQA runs are direct chat-completions calls
-/// against the model under test. No N, shots or seed either: the pool is the
-/// full embedded 198 questions, the prompts are zero-shot CoT, and the choice
-/// shuffle is frozen at build time (`qa.lock.yaml`), so the model is the only
-/// choice the form makes.
+/// against the model under test. No shots or seed either: the prompts are
+/// zero-shot CoT and the choice shuffle is frozen at build time
+/// (`qa.lock.yaml`). The form's selectors are the model, the optional batch
+/// size `n` (blank = the full embedded pool; a number = a stratified sample
+/// across the three domains at a pinned seed), the per-run parallelism
+/// override and retry.
 pub async fn run_gpqa_form(
     Extension(state): Extension<AppState>,
     Extension(templates): Extension<TemplateEngine>,
@@ -183,14 +188,23 @@ pub async fn run_gpqa_form(
 
 /// Form payload for `/api/gpqa/queue/schedule`.
 ///
-/// Deliberately smaller than the MMLU schedule payload: no `n` (the pool is
-/// the full embedded 198), no `shots` (zero-shot CoT always), no `seed` (the
-/// choice shuffle is frozen at build time; there is no runtime seed).
+/// Deliberately smaller than the MMLU schedule payload: no `shots` (zero-shot
+/// CoT always) and no `seed` (the choice shuffle is frozen at build time; there
+/// is no runtime seed). The optional `n` asks for a stratified batch size;
+/// blank (or absent) schedules the full embedded pool.
 #[derive(Debug, Deserialize)]
 pub struct ScheduleGpqaRequest {
     /// The model under test — the only question-set selector GPQA has.
     #[serde(default)]
     pub model: String,
+    /// Optional batch size: blank (or absent) schedules the FULL embedded
+    /// pool; a whole number `n` schedules a stratified sample of `n` questions
+    /// spanning the three domains at a pinned seed (reproducible — the same
+    /// `n` always draws the same subset). `0` and anything above the pool
+    /// size are user-facing errors; `n` above the pool is rejected, not
+    /// clamped.
+    #[serde(default)]
+    pub n: Option<String>,
     /// Optional per-run concurrency override for this GPQA batch: blank (or
     /// absent) inherits the global queue parallelism; a number in
     /// `1..=MMLU_MAX_PARALLELISM` runs the batch under its own batch-scoped
@@ -205,6 +219,9 @@ pub struct ScheduleGpqaRequest {
 #[derive(Debug, PartialEq)]
 struct ValidatedGpqaSchedule {
     model: String,
+    /// The resolved batch size: `None` = the FULL embedded pool, `Some(n)` =
+    /// the stratified sample of `n` questions.
+    n: Option<usize>,
     parallelism: Option<u8>,
     retry: bool,
 }
@@ -217,6 +234,38 @@ fn validate_schedule(request: &ScheduleGpqaRequest) -> Result<ValidatedGpqaSched
     if model.is_empty() {
         return Err("model is required".to_string());
     }
+
+    // The batch size arrives as form text: blank (or absent) schedules the
+    // FULL embedded pool; anything else must parse into a whole number.
+    let n = match request
+        .n
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(text) => {
+            // The draw comes from the embedded pool: 0 is meaningless and
+            // above the pool a hand-crafted payload would silently draw
+            // duplicates at best — both are errors naming the field.
+            let pool = benchmark_qa::gpqa::gpqa_questions().len();
+            match text.parse::<usize>() {
+                Ok(0) => return Err("n must be at least 1".to_string()),
+                Ok(v) if v > pool => {
+                    return Err(format!(
+                        "n must not exceed the GPQA question pool ({pool} questions)"
+                    ))
+                }
+                Ok(v) => Some(v),
+                Err(_) => {
+                    return Err(format!(
+                        "n must be a whole number (e.g. 50), or blank for the full pool \u{2014} \
+                         got {text:?}"
+                    ))
+                }
+            }
+        }
+    };
 
     // The parallelism override arrives as form text: blank (or absent)
     // inherits the global queue parallelism; anything else must parse into
@@ -243,6 +292,7 @@ fn validate_schedule(request: &ScheduleGpqaRequest) -> Result<ValidatedGpqaSched
 
     Ok(ValidatedGpqaSchedule {
         model,
+        n,
         parallelism,
         retry: request.retry,
     })
@@ -250,12 +300,15 @@ fn validate_schedule(request: &ScheduleGpqaRequest) -> Result<ValidatedGpqaSched
 
 /// Schedule a GPQA run: /api/gpqa/queue/schedule.
 ///
-/// Queues one direct item per question of the FULL embedded pool (198
-/// questions — no stratified sampling; the choice shuffle is frozen at build
-/// time). The response carries no seed: GPQA has no runtime seed (the
-/// recorded queue value is the frozen-format placeholder the executor
-/// ignores), so there is nothing to report or reproduce beyond the pool
-/// itself.
+/// Queues one direct item per question of the FULL embedded pool by default
+/// (the choice shuffle is frozen at build time). An optional `n` form field
+/// instead schedules a stratified subset of that many questions, drawn by
+/// benchmark-qa's stratified sampler (grouped by the question's domain) at a
+/// fixed seed: the same `n` always draws the same subset. The response echoes
+/// the resolved selection (`n`, `null` = the full pool). The response carries
+/// no seed: GPQA has no runtime seed (the recorded queue value is the
+/// frozen-format placeholder the executor ignores), so there is nothing to
+/// report or reproduce beyond the pool and the resolved subset.
 pub async fn schedule_gpqa(
     Extension(state): Extension<AppState>,
     FlexibleForm(request): FlexibleForm<ScheduleGpqaRequest>,
@@ -270,15 +323,19 @@ pub async fn schedule_gpqa(
         }
     };
 
-    let items =
-        state
-            .service
-            .schedule_gpqa(validated.model, validated.retry, validated.parallelism);
+    let items = state.service.schedule_gpqa(
+        validated.model,
+        validated.retry,
+        validated.parallelism,
+        validated.n,
+    );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(gpqa_item_to_map).collect();
     Json(serde_json::json!({
         "status": "scheduled",
         "count": items.len(),
+        // The resolved batch size (null = the FULL embedded pool).
+        "n": validated.n,
         // The per-run concurrency override in effect (null = global limit).
         // No seed key: GPQA has no runtime seed (see the handler docs).
         "parallelism": validated.parallelism,
@@ -317,6 +374,7 @@ mod tests {
     fn request(parallelism: Option<&str>) -> ScheduleGpqaRequest {
         ScheduleGpqaRequest {
             model: "test-model".to_string(),
+            n: None,
             parallelism: parallelism.map(str::to_string),
             retry: false,
         }
@@ -366,8 +424,7 @@ mod tests {
         }
     }
 
-    /// Model is required and trimmed; retry passes through. The GPQA payload
-    /// has no n/shots/seed to validate — the fields do not exist.
+    /// Model is required and trimmed; retry passes through.
     #[test]
     fn model_required_and_retry_passthrough() {
         let mut r = request(None);
@@ -381,5 +438,69 @@ mod tests {
         assert_eq!(validated.model, "test-model", "the model is trimmed");
         assert!(validated.retry, "retry passes through");
         assert_eq!(validated.parallelism, None);
+        assert_eq!(validated.n, None);
+    }
+
+    /// Blank (or absent) `n` schedules the FULL embedded pool (`None`);
+    /// whitespace counts as blank, as the form sends it.
+    #[test]
+    fn blank_n_schedules_the_full_pool() {
+        assert_eq!(validate_schedule(&request(None)).unwrap().n, None);
+        let mut r = request(None);
+        r.n = Some(String::new());
+        assert_eq!(validate_schedule(&r).unwrap().n, None);
+        let mut r = request(None);
+        r.n = Some("   ".to_string());
+        assert_eq!(validate_schedule(&r).unwrap().n, None);
+    }
+
+    /// A normal whole number resolves to `Some(n)` — trimmed, as the form
+    /// sends it.
+    #[test]
+    fn whole_number_n_resolves_to_the_sample_size() {
+        let mut r = request(None);
+        r.n = Some(" 50 ".to_string());
+        assert_eq!(validate_schedule(&r).unwrap().n, Some(50));
+        let pool = benchmark_qa::gpqa::gpqa_questions().len();
+        let mut r = request(None);
+        r.n = Some(pool.to_string());
+        assert_eq!(
+            validate_schedule(&r).unwrap().n,
+            Some(pool),
+            "exactly the pool size is accepted"
+        );
+    }
+
+    /// `0`, unparsable and above-pool `n` values are rejected with messages
+    /// naming the field (and, above the pool, the computed pool size).
+    #[test]
+    fn n_zero_unparsable_or_above_pool_is_rejected() {
+        let mut r = request(None);
+        r.n = Some("0".to_string());
+        let err = validate_schedule(&r).unwrap_err();
+        assert!(
+            err.contains("n") && err.contains("at least 1"),
+            "got: {err}"
+        );
+
+        for bad in ["abc", "-1", "1.5", "50 questions"] {
+            let mut r = request(None);
+            r.n = Some(bad.to_string());
+            let err = validate_schedule(&r).unwrap_err();
+            assert!(
+                err.contains("n"),
+                "the message names the field for {bad:?}: {err}"
+            );
+        }
+
+        let pool = benchmark_qa::gpqa::gpqa_questions().len();
+        let mut r = request(None);
+        r.n = Some((pool + 1).to_string());
+        let err = validate_schedule(&r).unwrap_err();
+        assert!(err.contains("n"), "the message names the field: {err}");
+        assert!(
+            err.contains(&pool.to_string()),
+            "the message names the computed pool size: {err}"
+        );
     }
 }

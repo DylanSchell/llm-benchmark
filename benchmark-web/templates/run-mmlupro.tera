@@ -35,11 +35,19 @@
         <div class="form-group">
             <label>Question pool</label>
             <p style="margin: 0.25rem 0 0; color: #666;">
-                The full embedded pool of <strong>{{ question_pool_size }} questions</strong> —
-                no sampling (there is no N field: every run answers every question). There is no seed field:
+                Blank (or absent) runs the <strong>full embedded pool of {{ question_pool_size }} questions</strong>.
+                A number instead draws a <strong>stratified sample</strong> of that many questions spanning the
+                14 categories at a pinned seed &mdash; the same number always draws the same subset, reproducible
+                across runs. There is no seed field:
                 MMLU-Pro samples nothing at runtime and the answer key is frozen in the dataset
                 (pinned in <code>qa.lock.yaml</code>).
             </p>
+        </div>
+
+        <div class="form-group">
+            <label for="sample_n">Questions (optional)</label>
+            <input type="number" id="sample_n" name="sample_n" value="" min="1" max="{{ question_pool_size }}" step="1" placeholder="blank = full pool">
+            <small style="color: #666;">How many questions to answer (1&ndash;{{ question_pool_size }}). Blank answers every question; a number draws a stratified sample across the 14 categories.</small>
         </div>
 
         <div class="form-group">
@@ -66,10 +74,15 @@
         e.preventDefault();
         const model = document.getElementById('model').value;
         const shots = document.getElementById('shots').value;
+        const sampleN = document.getElementById('sample_n').value.trim();
         const parallelism = document.getElementById('parallelism').value.trim();
         const retry = document.getElementById('retry').checked;
 
         if (!model) { alert('Please select a model'); return; }
+        if (sampleN && (!Number.isInteger(Number(sampleN)) || Number(sampleN) < 1 || Number(sampleN) > {{ question_pool_size }})) {
+            alert('Questions must be a whole number between 1 and {{ question_pool_size }}, or blank for the full pool');
+            return;
+        }
         if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
             alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
             return;
@@ -78,6 +91,10 @@
         const params = new URLSearchParams();
         params.append('model', model);
         params.append('shots', shots);
+        // Always appended: a blank value means the full pool (a body key
+        // present but blank wins over the query parameter and resolves to
+        // "no sampling").
+        params.append('sample_n', sampleN);
         if (parallelism) params.append('parallelism', parallelism);
         params.append('retry', retry.toString());
 

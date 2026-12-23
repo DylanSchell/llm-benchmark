@@ -26,12 +26,20 @@
         <div class="form-group">
             <label>Question pool</label>
             <p style="margin: 0.25rem 0 0; color: #666;">
-                The full embedded pool of <strong>{{ question_pool_size }} questions</strong> — no sampling
-                (there is no N field: every run answers every question). The prompts are zero-shot
+                Blank (or absent) runs the <strong>full embedded pool of {{ question_pool_size }} questions</strong>.
+                A number instead draws a <strong>stratified sample</strong> of that many questions spanning the three
+                domains (Biology / Chemistry / Physics) at a pinned seed &mdash; the same number always draws the same
+                subset, reproducible across runs. The prompts are zero-shot
                 (there is no shots field), and the choice order is frozen at build time with a documented
                 constant seed pinned in <code>qa.lock.yaml</code> (there is no seed field: GPQA samples
                 nothing at runtime).
             </p>
+        </div>
+
+        <div class="form-group">
+            <label for="n">Questions (optional)</label>
+            <input type="number" id="n" name="n" value="" min="1" max="{{ question_pool_size }}" step="1" placeholder="blank = all questions">
+            <small style="color: #666;">How many questions to answer (1&ndash;{{ question_pool_size }}). Blank answers every question; a number draws a stratified sample across the three domains.</small>
         </div>
 
         <div class="form-group">
@@ -57,10 +65,15 @@
     document.getElementById('gpqa-form').addEventListener('submit', async function(e) {
         e.preventDefault();
         const model = document.getElementById('model').value;
+        const n = document.getElementById('n').value.trim();
         const parallelism = document.getElementById('parallelism').value.trim();
         const retry = document.getElementById('retry').checked;
 
         if (!model) { alert('Please select a model'); return; }
+        if (n && (!Number.isInteger(Number(n)) || Number(n) < 1 || Number(n) > {{ question_pool_size }})) {
+            alert('Questions must be a whole number between 1 and {{ question_pool_size }}, or blank for the full pool');
+            return;
+        }
         if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
             alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
             return;
@@ -68,6 +81,9 @@
 
         const params = new URLSearchParams();
         params.append('model', model);
+        // Always appended: a blank value means the full pool (the endpoint
+        // resolves blank to "no sampling").
+        params.append('n', n);
         if (parallelism) params.append('parallelism', parallelism);
         params.append('retry', retry.toString());
 

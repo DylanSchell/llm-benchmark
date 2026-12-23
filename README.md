@@ -395,8 +395,10 @@ and is never queued or scored — so loading and sampling the questions needs no
   be substituted for it.
 - **Reproducible draws:** questions come from a seeded stratified sample across subjects. Leave the seed blank and
   one is generated and recorded; the same seed always draws the same questions, and the seed is stored on every
-  result. With `retry=false` (default) questions that already have a successful result — or are already queued —
-  are skipped; `retry=true` re-runs them. An optional per-run parallelism override (`1`–`64`) gives the batch its
+  result. With `retry=false` (default) questions that already have a saved result — graded correct or
+  wrong alike (a QA transport failure saves no file, so "result file exists" means the question was
+  answered) — or are already queued — are skipped; `retry=true` re-runs them. An optional per-run
+  parallelism override (`1`–`64`) gives the batch its
   own concurrency lane and may exceed the global queue parallelism; blank inherits the global limit.
 - **Results are isolated:** MMLU results live under `results/direct-{model}/mmlu/` and carry
   `category = "mmlu"`, with `language = <subject>` (e.g. `college_biology`) and `exerciseName = <question_id>`

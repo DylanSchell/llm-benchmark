@@ -23,6 +23,21 @@ use tracing::info;
 /// guarantee the CP3 validation runs rely on.
 const MMLUPRO_SUBSET_SEED: u64 = 20_261_222;
 
+/// The fixed seed for the optional GPQA stratified subset draw
+/// (`schedule_gpqa`'s `sample_n`). GPQA has no runtime seed (the choice
+/// shuffle is frozen at build time), so the optional batch-size draw is
+/// pinned to a fixed seed instead: the same `sample_n` always draws the same
+/// stratified subset across the three domains — reproducible across runs and
+/// processes.
+const GPQA_SUBSET_SEED: u64 = 20_261_223;
+
+/// The fixed seed for the optional AIME stratified subset draw
+/// (`schedule_aime`'s `sample_n`). AIME has no runtime seed (the pool is
+/// deterministic), so the optional batch-size draw is pinned to a fixed seed
+/// instead: the same `sample_n` always draws the same stratified subset
+/// across the competition years — reproducible across runs and processes.
+const AIME_SUBSET_SEED: u64 = 20_261_224;
+
 /// Facade service for benchmark operations.
 /// Coordinates between SessionManager, QueueProcessor, and ResultService.
 #[derive(Clone)]
@@ -191,23 +206,49 @@ impl BenchmarkService {
         MmluScheduleResult { seed, items }
     }
 
-    /// Schedule a GPQA run: the FULL embedded pool (198 questions), one queue
-    /// item each — no stratified sampling (the choice shuffle is frozen at
-    /// build time, pinned in `qa.lock.yaml`), zero-shot, and no runtime seed:
-    /// the scheduler's seed parameter is the frozen queue-format field and the
-    /// recorded value is a placeholder the GPQA executor ignores (saved
-    /// results record `qa_seed = None` — the shuffle provenance lives in the
-    /// lock and the ranking page, never the result).
+    /// Schedule a GPQA run, with an optional stratified batch size.
+    ///
+    /// `sample_n = None` schedules the FULL embedded pool, one queue item each
+    /// — the previous behavior, exactly. `sample_n = Some(n)` draws a
+    /// stratified subset of `n` questions instead, through benchmark-qa's
+    /// stratified sampler ([`benchmark_qa::stratified_sample`]), stratified by
+    /// the question's domain (`GpqaQuestion`'s `QaPoolItem::group`) at the
+    /// fixed [`GPQA_SUBSET_SEED`]: the same `sample_n` always draws the same
+    /// subset, and `n` is clamped to the pool size per the sampler's contract
+    /// (n ≥ pool size → the full pool).
+    ///
+    /// There is no runtime seed either way: the choice shuffle is frozen at
+    /// build time (pinned in `qa.lock.yaml`), the scheduler's seed parameter
+    /// is the frozen queue-format field and the recorded value is a placeholder
+    /// the GPQA executor ignores (saved results record `qa_seed = None` — the
+    /// shuffle provenance lives in the lock and the ranking page, never the
+    /// result). GPQA is zero-shot: `shots` is recorded as 0 on every item.
     pub fn schedule_gpqa(
         &self,
         model: String,
         retry: bool,
         parallelism: Option<u8>,
+        sample_n: Option<usize>,
     ) -> Vec<BenchmarkQueueItem> {
-        let questions: Vec<QaItem> = benchmark_qa::gpqa::gpqa_questions()
-            .iter()
-            .map(|q| QaItem::Gpqa(q.clone()))
-            .collect();
+        let questions: Vec<QaItem> = match sample_n {
+            // Stratified subset: benchmark-qa's sampler, grouped by the
+            // question's domain, fixed seed for determinism. The sampler
+            // clamps n to the pool size and its allocation always sums to
+            // exactly min(n, pool).
+            Some(n) => benchmark_qa::stratified_sample(
+                benchmark_qa::gpqa::gpqa_questions(),
+                n,
+                GPQA_SUBSET_SEED,
+            )
+            .into_iter()
+            .map(QaItem::Gpqa)
+            .collect(),
+            // None: the FULL embedded pool — the previous behavior, exactly.
+            None => benchmark_qa::gpqa::gpqa_questions()
+                .iter()
+                .map(|q| QaItem::Gpqa(q.clone()))
+                .collect(),
+        };
         self.queue_processor.schedule_qa(
             Category::Gpqa,
             questions,
@@ -282,17 +323,30 @@ impl BenchmarkService {
         )
     }
 
-    /// Schedule an AIME run: the FULL embedded pool (1,020 problems), one
-    /// queue item each — or a deterministic YEAR SUBSET of it.
+    /// Schedule an AIME run: the FULL embedded pool, one queue item each — or
+    /// a deterministic YEAR SUBSET of it — or a stratified batch-size sample.
     ///
-    /// `years = None` schedules the FULL embedded pool (all 1,020), one queue
+    /// `years = None` schedules the FULL embedded pool (every year), one queue
     /// item each. `years = Some(list)` filters the pool to the problems whose
     /// year is in `list` — a pure membership filter that preserves the pool's
     /// deterministic order (the pool loads once, ordered by year, then
     /// sitting, then index), so the same subset always yields the same items.
-    /// A year not present in the pool contributes nothing. There is NO
-    /// sampling and NO seed either way: the subset is deterministic pool
-    /// selection, not a draw.
+    /// A year not present in the pool contributes nothing.
+    ///
+    /// `sample_n = None` schedules the whole (possibly year-filtered) pool.
+    /// `sample_n = Some(n)` draws a stratified subset of `n` problems from the
+    /// pool AFTER the years filter has been applied — the order is filter
+    /// first, sample second — through benchmark-qa's stratified sampler
+    /// ([`benchmark_qa::stratified_sample`]), stratified by the problem's
+    /// competition year (`AimeQuestion`'s `QaPoolItem::group`) at the fixed
+    /// [`AIME_SUBSET_SEED`]: the same (`years`, `sample_n`) always draws the
+    /// same subset, and `n` is clamped to the FILTERED pool size per the
+    /// sampler's contract (n ≥ filtered pool size → the whole filtered pool).
+    /// A years filter that yields an empty pool samples to empty — no special
+    /// case. There is NO runtime seed either way: the subset is pool selection
+    /// or a pinned-seed draw, and the scheduler's seed parameter is the frozen
+    /// queue-format field whose recorded value the AIME executor ignores
+    /// (saved results record `qa_seed = None`).
     ///
     /// AIME is zero-shot: there is no shots/seed run parameter. The
     /// scheduler's seed parameter is the frozen queue-format field and the
@@ -315,18 +369,38 @@ impl BenchmarkService {
         retry: bool,
         parallelism: Option<u8>,
         years: Option<Vec<String>>,
+        sample_n: Option<usize>,
     ) -> Vec<BenchmarkQueueItem> {
         let pool = benchmark_qa::aime::aime_questions();
-        let questions: Vec<QaItem> = match years {
-            // Year subset: pure membership filter over the pool's
-            // deterministic order. A year not in the pool matches nothing.
+        // Step 1: the years membership filter over the pool's deterministic
+        // order. A year not in the pool matches nothing; no filter = the full
+        // pool. An empty filtered pool samples to empty in step 2.
+        let filtered: Vec<&benchmark_qa::aime::AimeQuestion> = match years {
             Some(years) => pool
                 .iter()
                 .filter(|q| years.iter().any(|y| y == &q.year))
+                .collect(),
+            None => pool.iter().collect(),
+        };
+        // Step 2: the optional stratified batch-size draw over the FILTERED
+        // pool — filter first, sample second. The sampler clamps n to the
+        // filtered pool size and its allocation always sums to exactly
+        // min(n, filtered pool size).
+        let questions: Vec<QaItem> = match sample_n {
+            Some(n) => {
+                let owned: Vec<benchmark_qa::aime::AimeQuestion> =
+                    filtered.into_iter().cloned().collect();
+                benchmark_qa::stratified_sample(&owned, n, AIME_SUBSET_SEED)
+                    .into_iter()
+                    .map(QaItem::Aime)
+                    .collect()
+            }
+            // None: the whole (possibly year-filtered) pool — the previous
+            // behavior, exactly.
+            None => filtered
+                .into_iter()
                 .map(|q| QaItem::Aime(q.clone()))
                 .collect(),
-            // None: the FULL embedded pool — all 1,020.
-            None => pool.iter().map(|q| QaItem::Aime(q.clone())).collect(),
         };
         self.queue_processor.schedule_qa(
             Category::Aime,
@@ -791,5 +865,100 @@ mod tests {
             batch_ids.insert(batch.to_string());
         }
         assert_eq!(batch_ids.len(), 1, "one schedule = one batch id");
+    }
+
+    /// `sample_n = Some(n)` schedules a stratified GPQA SUBSET: exactly
+    /// min(n, pool) queue items, every one a real pool question (exercise =
+    /// question id, language = question domain), and the draw is pinned to the
+    /// fixed subset seed — the same `n` always draws the same subset (checked
+    /// here against a second, independent service: schedule_qa skips
+    /// already-queued questions, so determinism needs a fresh queue).
+    #[tokio::test]
+    async fn schedule_gpqa_sample_n_draws_a_deterministic_stratified_subset() {
+        let results_a = tempdir().expect("tempdir");
+        let service = test_service(results_a.path()).await;
+        let results_b = tempdir().expect("tempdir");
+        let other = test_service(results_b.path()).await;
+
+        let pool = benchmark_qa::gpqa::gpqa_questions();
+        let n = 30usize;
+        let items = service.schedule_gpqa("m".to_string(), false, None, Some(n));
+
+        assert_eq!(
+            items.len(),
+            n.min(pool.len()),
+            "sample_n draws exactly min(n, pool) questions"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| i.category == Category::Gpqa && i.agent_name == "direct"),
+            "the subset keeps the GPQA direct-run namespace"
+        );
+        assert!(
+            items.iter().all(|i| pool
+                .iter()
+                .any(|q| q.id == i.exercise && q.domain == i.language)),
+            "every subset item is a real pool question"
+        );
+
+        // Determinism: an independent service draws the same subset, in order.
+        let again = other.schedule_gpqa("m".to_string(), false, None, Some(n));
+        let ids: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| (i.exercise.as_str(), i.language.as_str()))
+            .collect();
+        let ids_again: Vec<(&str, &str)> = again
+            .iter()
+            .map(|i| (i.exercise.as_str(), i.language.as_str()))
+            .collect();
+        assert_eq!(ids, ids_again, "the same sample_n draws the same subset");
+    }
+
+    /// `years` + `sample_n` together apply the years filter FIRST and the
+    /// stratified draw SECOND: every scheduled item is a problem in the
+    /// selected years, and the count is min(n, the FILTERED pool size) — not
+    /// min(n, the full pool).
+    #[tokio::test]
+    async fn schedule_aime_years_then_sample_filters_then_samples() {
+        let results = tempdir().expect("tempdir");
+        let service = test_service(results.path()).await;
+
+        let pool = benchmark_qa::aime::aime_questions();
+        let years = vec!["2024".to_string(), "2025".to_string()];
+        let filtered_size = pool.iter().filter(|q| years.contains(&q.year)).count();
+        let n = filtered_size + 10; // above the filtered pool: clamps to it
+        let items =
+            service.schedule_aime("m".to_string(), false, None, Some(years.clone()), Some(n));
+
+        assert_eq!(
+            items.len(),
+            n.min(filtered_size),
+            "the sample sizes against the FILTERED pool"
+        );
+        assert!(
+            items.iter().all(|i| years.contains(&i.language)),
+            "every scheduled item is inside the selected years"
+        );
+        assert!(
+            items.iter().all(|i| pool
+                .iter()
+                .any(|q| q.id == i.exercise && q.year == i.language)),
+            "every subset item is a real pool problem"
+        );
+
+        // A sample below the filtered pool draws exactly n, still all inside
+        // the years (second, fresh service: the queue dedupes repeats).
+        let results2 = tempdir().expect("tempdir");
+        let service2 = test_service(results2.path()).await;
+        let small = 5usize;
+        let items = service2.schedule_aime("m".to_string(), false, None, Some(years), Some(small));
+        assert_eq!(items.len(), small.min(filtered_size));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.language == "2024" || i.language == "2025"),
+            "the draw stays inside the year-filtered pool"
+        );
     }
 }

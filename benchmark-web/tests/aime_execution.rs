@@ -771,7 +771,7 @@ async fn schedule_aime_schedules_the_full_pool_by_default() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = aime_test_service(&endpoint, results.path()).await;
 
-    let items = service.schedule_aime(MODEL.to_string(), false, None, None);
+    let items = service.schedule_aime(MODEL.to_string(), false, None, None, None);
     let pool = benchmark_qa::aime::aime_questions();
 
     assert_eq!(items.len(), 1_020, "the full embedded pool: no sampling");
@@ -812,7 +812,13 @@ async fn schedule_aime_year_subset_filters_to_exactly_the_selected_years() {
     // A two-year subset, deliberately in non-sorted order with a duplicate to
     // prove the filter is pure membership.
     let subset = vec!["2025".to_string(), "2024".to_string(), "2025".to_string()];
-    let items = service.schedule_aime(MODEL.to_string(), false, Some(2), Some(subset.clone()));
+    let items = service.schedule_aime(
+        MODEL.to_string(),
+        false,
+        Some(2),
+        Some(subset.clone()),
+        None,
+    );
     let pool = benchmark_qa::aime::aime_questions();
 
     let expected: Vec<&benchmark_qa::aime::AimeQuestion> =
