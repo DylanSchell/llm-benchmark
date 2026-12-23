@@ -1255,11 +1255,14 @@ mod phased_parity_tests {
         );
         assert_eq!(phased.error_message, mono.error_message);
         assert_eq!(phased.container_id, mono.container_id);
-        // Benchmark-time semantics: `duration_ms` is the agent phase only.
-        // Both paths measure it the same way (strictly equal here — phase A
-        // is pure mock), and neither includes the scripted 100 ms phase-B
-        // eval: a duration that swallowed phase B would exceed the delay.
-        assert_eq!(phased.duration_ms, mono.duration_ms);
+        // Benchmark-time semantics: `duration_ms` is the agent phase only, and
+        // neither path may include the scripted 100 ms phase-B eval — a duration
+        // that swallowed phase B would exceed the delay. The two bounds below are
+        // the invariant. The durations are deliberately NOT asserted equal: each
+        // is a real wall-clock reading (`Instant::now()` -> `.elapsed()`), and two
+        // independent runs can straddle a millisecond boundary under parallel test
+        // load, which made this an intermittently failing test rather than a check
+        // of anything phase A does.
         assert!(
             phased.duration_ms < PHASE_B_DELAY.as_millis() as u64,
             "phased duration must exclude phase B: {}",
@@ -1345,7 +1348,11 @@ mod phased_parity_tests {
             .unwrap()
             .contains("gold.patch"));
         assert_eq!(phased.container_id, mono.container_id);
-        assert_eq!(phased.duration_ms, mono.duration_ms);
+        // `duration_ms` is not compared: it is a real wall-clock reading on both
+        // sides, so equality is not a property of the phased/monolithic parity.
+        // The behavioural parity above is the contract; see the note in
+        // `phased_equals_monolithic_on_resolved_instance` for the bound that does
+        // matter where phase B is involved.
         assert_eq!(phased.model_time_ms, mono.model_time_ms);
         assert_eq!(phased.tool_time_ms, mono.tool_time_ms);
         assert!(mono.grading_duration_ms.is_none());
