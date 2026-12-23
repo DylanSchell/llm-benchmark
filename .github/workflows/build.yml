@@ -8,10 +8,18 @@ name: build
 # $0.006 (roughly 10x) for the same wall-clock.
 
 on:
+  # No `pull_request` trigger, deliberately. Every job here compiles the workspace, and compiling
+  # runs the dataset build scripts — lint alone stages all four families (Exercism, SWE-bench, and
+  # the QA bundles). GitHub-hosted runners cannot reach the LAN dataset mirror, so a PR-triggered
+  # run here egresses to GitHub and Hugging Face in full. That is the egress this repo is trying to
+  # stop, and it was being paid on every PR.
+  #
+  # PR coverage is unaffected: .forgejo/workflows/ci.yml triggers on `pull_request` and is the forge
+  # that actually hosts the repository. GitHub keeps main + tags, which is what produces the public
+  # release tarballs and the multi-platform slices.
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -166,10 +174,16 @@ jobs:
             [ "${arch}" = "x86_64" ] || { echo "FAIL: expected x86_64, got ${arch}" >&2; exit 1; }
           fi
 
-      - name: Check the exercise lock is current
-        # build.rs rewrites exercises.lock.yaml when the pinned upstreams drift, so a diff here
-        # means the committed lock no longer matches what exercises.manifest.yaml resolves to.
-        run: git diff --exit-code -- exercises.lock.yaml
+      - name: Check the dataset locks are current
+        # build.rs rewrites these locks when the pinned upstreams drift, so a diff here means the
+        # committed lock no longer matches what the manifest resolves to. Commit the regenerated
+        # lock rather than the manifest change alone (see AGENTS.md).
+        #
+        # swe-bench.lock.yaml belongs here for the same reason exercises.lock.yaml does:
+        # crates/benchmark-sweb/build.rs regenerates it the same way. qa.lock.yaml is
+        # deliberately absent — the QA build verifies its pins and fails on drift, and only the
+        # explicit `repin` binary rewrites it.
+        run: git diff --exit-code -- exercises.lock.yaml swe-bench.lock.yaml
 
       - name: Package
         run: |

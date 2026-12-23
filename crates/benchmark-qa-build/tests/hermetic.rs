@@ -30,6 +30,13 @@ use zip::{CompressionMethod, ZipWriter};
 /// The constant seed the lock pins for the frozen choice shuffle.
 const SEED: u64 = 20261221;
 
+/// The revision every fixture lock pins.
+///
+/// Cache entries are scoped by revision (`cache/<dataset>/<revision>/<file>`),
+/// so the fixtures have to plant their artifacts under the same revision their
+/// lock declares — otherwise a fixture silently tests a cache miss.
+const FIXTURE_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+
 // =============================================================================
 // Fixture construction
 // =============================================================================
@@ -158,7 +165,7 @@ fn fixture(seed: u64) -> Fixture {
 
     let cache_root = tmp.path().join("cache");
     let bundle_root = tmp.path().join("bundle");
-    let cache_dir = cache_root.join(gpqa::DATASET);
+    let cache_dir = cache_root.join(gpqa::DATASET).join(FIXTURE_REVISION);
     fs::create_dir_all(&cache_dir).unwrap();
     let zip_path = cache_dir.join("dataset.zip");
     write_fixture_zip(&zip_path, &csv);
@@ -180,7 +187,7 @@ fn fixture(seed: u64) -> Fixture {
             DatasetLock {
                 source: SourceLock {
                     repo: gpqa::REPO.to_string(),
-                    revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    revision: FIXTURE_REVISION.to_string(),
                 },
                 artifact: ArtifactLock {
                     path: "dataset.zip".to_string(),
@@ -376,7 +383,11 @@ fn wrong_password_extraction_is_caught_by_post_decryption_hash() {
     // garbage MUST fail the sha256 gate. This is why post-decryption
     // verification is mandatory.
     let fx = fixture(SEED);
-    let zip_path = fx.cache_root.join(gpqa::DATASET).join("dataset.zip");
+    let zip_path = fx
+        .cache_root
+        .join(gpqa::DATASET)
+        .join(FIXTURE_REVISION)
+        .join("dataset.zip");
     let out = fx._tmp.path().join("wrong.csv");
 
     let extraction = gpqa::extract_csv(&zip_path, b"not-the-password", &out);
@@ -684,6 +695,7 @@ fn offline_mode_refuses_to_fetch_a_missing_cache_entry() {
     let err = fetch_artifact(
         "https://example.invalid/dataset.zip",
         tmp.path(),
+        "deadbeef",
         "dataset.zip",
         true,
     )
@@ -698,16 +710,145 @@ fn offline_mode_refuses_to_fetch_a_missing_cache_entry() {
 #[test]
 fn cached_artifact_is_reused_without_network() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("dataset.zip"), b"already cached").unwrap();
+    let entry = tmp.path().join("deadbeef");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("dataset.zip"), b"already cached").unwrap();
     let outcome = fetch_artifact(
         "https://example.invalid/dataset.zip",
         tmp.path(),
+        "deadbeef",
         "dataset.zip",
         true,
     )
     .unwrap();
     assert!(outcome.cached);
     assert_eq!(fs::read(&outcome.path).unwrap(), b"already cached");
+}
+
+// -----------------------------------------------------------------------------
+// Cache entries are scoped by pinned revision.
+//
+// The artifact *path* is not unique across revisions, so a cache keyed on the
+// path alone made a deliberate re-pin hand back the previous revision's bytes
+// and report them as drift against a lock that was already correct. Scoping by
+// revision separates that from the case the fail-on-drift gate exists for —
+// a tampered lock, where the revision is unchanged and the bytes disagree.
+// -----------------------------------------------------------------------------
+
+/// A re-pin to a new revision is a clean miss, not a false drift report: the
+/// new revision's entry simply does not exist yet, so it is fetched.
+#[test]
+fn a_repin_to_a_new_revision_does_not_reuse_the_previous_artifact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+
+    // The previous revision's entry is populated and would satisfy any
+    // path-keyed cache.
+    let previous = cache.join("old-revision");
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(previous.join("train.parquet"), b"the previous pin").unwrap();
+
+    // The source serves the new revision's bytes, over a file:// URL so this
+    // stays hermetic while still exercising the real curl path.
+    let source = tmp.path().join("source.parquet");
+    fs::write(&source, b"the new pin").unwrap();
+
+    let outcome = fetch_artifact(
+        &format!("file://{}", source.display()),
+        &cache,
+        "new-revision",
+        "train.parquet",
+        false,
+    )
+    .unwrap();
+
+    assert!(
+        !outcome.cached,
+        "the previous revision's entry must not be reused for a new revision"
+    );
+    assert_eq!(
+        fs::read(&outcome.path).unwrap(),
+        b"the new pin",
+        "must have fetched this revision's bytes"
+    );
+    assert_eq!(
+        outcome.path,
+        cache.join("new-revision").join("train.parquet"),
+        "the entry must land under the pinned revision"
+    );
+    // The previous revision is untouched: switching back must not re-download.
+    assert_eq!(
+        fs::read(previous.join("train.parquet")).unwrap(),
+        b"the previous pin"
+    );
+}
+
+/// An unchanged revision with different bytes on disk still reaches the
+/// verification gate. This is the tampered-lock / corrupt-cache case, and it is
+/// the reason the fix scopes the cache instead of digest-checking entries: a
+/// digest check would relabel this as "stale cache" and destroy the diagnosis.
+#[test]
+fn an_unchanged_revision_still_reaches_the_verification_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let entry = cache.join("same-revision");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("train.parquet"), b"tampered or corrupted").unwrap();
+
+    // Offline, so nothing can be re-fetched: the entry is returned as-is and the
+    // caller's pin check is what fails.
+    let outcome = fetch_artifact(
+        "https://example.invalid/train.parquet",
+        &cache,
+        "same-revision",
+        "train.parquet",
+        true,
+    )
+    .unwrap();
+
+    assert!(outcome.cached);
+    let err =
+        verify_sha256(&outcome.path, &sha256_hex(b"the pinned bytes"), "fixture").unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("repin"),
+        "an unchanged revision with disagreeing bytes must still report drift: {message}"
+    );
+    assert!(
+        message.contains(&sha256_hex(b"tampered or corrupted")),
+        "must name the found digest: {message}"
+    );
+}
+
+/// A failed fetch leaves no partial file behind, so a network outage cannot
+/// poison the revision's cache directory.
+#[test]
+fn a_failed_fetch_leaves_no_partial_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+
+    let err = fetch_artifact(
+        "file:///nonexistent/source.parquet",
+        &cache,
+        "some-revision",
+        "train.parquet",
+        false,
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("curl"),
+        "expected a download failure: {err:#}"
+    );
+    let revision_dir = cache.join("some-revision");
+    assert!(
+        !revision_dir.join(".train.parquet.part").exists(),
+        "the partial download must be cleaned up"
+    );
+    assert!(
+        !revision_dir.join("train.parquet").exists(),
+        "no entry may appear for a failed fetch"
+    );
 }
 
 // =============================================================================
@@ -882,7 +1023,7 @@ fn mmlupro_fixture() -> MmluProFixture {
 
     let cache_root = tmp.path().join("cache");
     let bundle_root = tmp.path().join("bundle");
-    let cache_dir = cache_root.join(mmlupro::DATASET);
+    let cache_dir = cache_root.join(mmlupro::DATASET).join(FIXTURE_REVISION);
     fs::create_dir_all(&cache_dir).unwrap();
     let test_parquet = cache_dir.join(mmlupro::TEST_CACHE_NAME);
     let val_parquet = cache_dir.join(mmlupro::VALIDATION_CACHE_NAME);
@@ -921,7 +1062,7 @@ fn mmlupro_fixture() -> MmluProFixture {
             DatasetLock {
                 source: SourceLock {
                     repo: mmlupro::REPO.to_string(),
-                    revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    revision: FIXTURE_REVISION.to_string(),
                 },
                 artifact: ArtifactLock {
                     path: mmlupro::TEST_PARQUET_PATH.to_string(),
@@ -1371,7 +1512,7 @@ fn aime_fixture() -> AimeFixture {
 
     let cache_root = tmp.path().join("cache");
     let bundle_root = tmp.path().join("bundle");
-    let cache_dir = cache_root.join(aime::DATASET);
+    let cache_dir = cache_root.join(aime::DATASET).join(FIXTURE_REVISION);
     fs::create_dir_all(&cache_dir).unwrap();
     let parquet = cache_dir.join(aime::CACHE_NAME);
     write_aime_parquet(&parquet, &rows);
@@ -1395,7 +1536,7 @@ fn aime_fixture() -> AimeFixture {
             DatasetLock {
                 source: SourceLock {
                     repo: aime::REPO.to_string(),
-                    revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    revision: FIXTURE_REVISION.to_string(),
                 },
                 artifact: ArtifactLock {
                     path: aime::PARQUET_PATH.to_string(),

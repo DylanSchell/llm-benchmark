@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use benchmark_qa_build::lock::QaLock;
+use benchmark_qa_build::mmlupro;
 use benchmark_qa_build::verify::sha256_file;
 
 // =============================================================================
@@ -248,9 +249,15 @@ fn staged_artifacts_match_the_committed_lock_pins() {
     assert_eq!(val_count, VALIDATION_QUESTIONS as usize);
 
     // --- Cached parquets: layer-1 ↔ lock correspondence (soft on absence). ---
-    let cache_dir = root.join("target").join("qa-cache").join("mmlupro");
-    let cached_test = cache_dir.join("test.parquet");
-    let cached_val = cache_dir.join("validation.parquet");
+    // Cache entries are scoped by the pinned revision, so this looks under the
+    // lock's own revision rather than at the dataset root.
+    let cache_dir = root
+        .join("target")
+        .join("qa-cache")
+        .join("mmlupro")
+        .join(&entry.source.revision);
+    let cached_test = cache_dir.join(mmlupro::TEST_CACHE_NAME);
+    let cached_val = cache_dir.join(mmlupro::VALIDATION_CACHE_NAME);
     if cached_test.is_file() && cached_val.is_file() {
         assert_eq!(
             sha256_file(&cached_test).unwrap(),

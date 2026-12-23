@@ -89,8 +89,14 @@ fn stage_gpqa(
 
     // Layer 1: fetch + verify the archive.
     let url = gpqa::artifact_url(&entry.source, &entry.artifact)?;
-    let fetched = fetch_artifact(&url, &cache_dir, &entry.artifact.path, offline)
-        .with_context(|| format!("fetching gpqa artifact {}", entry.artifact.path))?;
+    let fetched = fetch_artifact(
+        &url,
+        &cache_dir,
+        &entry.source.revision,
+        &entry.artifact.path,
+        offline,
+    )
+    .with_context(|| format!("fetching gpqa artifact {}", entry.artifact.path))?;
     verify_sha256_and_bytes(
         &fetched.path,
         &entry.artifact.sha256,
@@ -102,7 +108,11 @@ fn stage_gpqa(
     // admits wrong passwords ~1/256 of the time, so this hash gate is
     // mandatory, not ceremonial.
     let csv_pin = gpqa::staged_pin(entry, "csv")?;
-    let csv_path = cache_dir.join(gpqa::CSV_STAGE_NAME);
+    // Same revision scoping as the archive above: the decrypted CSV is a
+    // function of this revision's archive, so it cannot be shared across pins.
+    let csv_path = cache_dir
+        .join(&entry.source.revision)
+        .join(gpqa::CSV_STAGE_NAME);
     if !staged_csv_is_current(&csv_path, &fetched.path) {
         gpqa::extract_csv(&fetched.path, gpqa::PASSWORD, &csv_path)
             .with_context(|| "decrypting gpqa dataset.zip".to_string())?;
@@ -155,8 +165,14 @@ fn stage_mmlupro(
 
     // Layer 1: fetch + verify the test parquet (the primary artifact pin).
     let test_url = mmlupro::artifact_url(&entry.source, &entry.artifact.path)?;
-    let test_fetched = fetch_artifact(&test_url, &cache_dir, mmlupro::TEST_CACHE_NAME, offline)
-        .with_context(|| format!("fetching mmlupro test parquet {}", entry.artifact.path))?;
+    let test_fetched = fetch_artifact(
+        &test_url,
+        &cache_dir,
+        &entry.source.revision,
+        mmlupro::TEST_CACHE_NAME,
+        offline,
+    )
+    .with_context(|| format!("fetching mmlupro test parquet {}", entry.artifact.path))?;
     verify_sha256_and_bytes(
         &test_fetched.path,
         &entry.artifact.sha256,
@@ -172,6 +188,7 @@ fn stage_mmlupro(
     let val_fetched = fetch_artifact(
         &val_url,
         &cache_dir,
+        &entry.source.revision,
         mmlupro::VALIDATION_CACHE_NAME,
         offline,
     )
@@ -263,8 +280,14 @@ fn stage_aime(
 
     // Layer 1: fetch + verify the parquet (the artifact pin).
     let url = aime::artifact_url(&entry.source, &entry.artifact.path)?;
-    let fetched = fetch_artifact(&url, &cache_dir, aime::CACHE_NAME, offline)
-        .with_context(|| format!("fetching aime artifact {}", entry.artifact.path))?;
+    let fetched = fetch_artifact(
+        &url,
+        &cache_dir,
+        &entry.source.revision,
+        aime::CACHE_NAME,
+        offline,
+    )
+    .with_context(|| format!("fetching aime artifact {}", entry.artifact.path))?;
     verify_sha256_and_bytes(
         &fetched.path,
         &entry.artifact.sha256,
