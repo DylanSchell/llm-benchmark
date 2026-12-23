@@ -10,9 +10,32 @@
 //!   query/fragment are stripped, so a credentialed URL can never leak into
 //!   build logs.
 //!
-//! Completed downloads land in the cache (`target/qa-cache/<dataset>/`) and
-//! are reused on subsequent runs; callers verify hashes against the lock
-//! after every fetch.
+//! Completed downloads land in the cache and are reused on subsequent runs;
+//! callers verify hashes against the lock after every fetch.
+//!
+//! # Cache entries are scoped by pinned revision
+//!
+//! An entry lives at `cache_dir/<revision>/<file_name>`, never at
+//! `cache_dir/<file_name>`.
+//!
+//! The artifact *path* is not unique across revisions: a re-pin normally changes
+//! the revision while leaving the path alone, and two datasets even share path
+//! shapes (`data/train-…parquet`). Keying on the path alone made a legitimate
+//! re-pin hand back the previous revision's bytes and report them as drift —
+//! against a lock that was already correct, which sends the operator looking at
+//! the lock when the real problem is the cache.
+//!
+//! Scoping on the revision separates the two cases that must not be confused:
+//!
+//! * **Revision changed** (a deliberate re-pin) → a different cache path, so a
+//!   clean miss and a fresh download. No misleading drift diagnosis.
+//! * **Revision unchanged, bytes disagree** (a tampered lock, a corrupt cache)
+//!   → the same cache path, so the existing entry is returned and the caller's
+//!   verification reports real drift. The fail-on-drift gate is untouched.
+//!
+//! Checking the digest of a cached file instead would solve the first case and
+//! quietly degrade the second: a tampered lock would read as "stale cache", and
+//! the advice that follows it would be useless.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,21 +52,29 @@ pub struct FetchOutcome {
     pub cached: bool,
 }
 
-/// Fetches `url` into `cache_dir/<file_name>`, reusing the cache when the
-/// file is already present. `offline` (see `LLM_BENCHMARK_QA_OFFLINE`)
-/// forbids network access: a missing cache entry is then an error, not a
-/// silent fetch.
+/// Fetches `url` into `cache_dir/<revision>/<file_name>`, reusing the entry when
+/// that exact path is already populated.
+///
+/// `revision` is the pinned upstream commit. Scoping the cache by it is what
+/// makes a re-pin a clean miss rather than a false drift report (see the module
+/// docs): two revisions never share an entry, and one revision's entry is only
+/// ever reused by that revision.
+///
+/// `offline` (see `LLM_BENCHMARK_QA_OFFLINE`) forbids network access: a missing
+/// cache entry is then an error, not a silent fetch.
 ///
 /// The download goes to a `.part` temp file and is renamed into place only on
 /// success, so an interrupted fetch can never poison the cache. Hash
-/// verification against the lock is the caller's job (see [`crate::verify`]).
+/// verification against the lock is the caller's job (see [`crate::verify`]) —
+/// and is the only thing that can report genuine drift.
 pub fn fetch_artifact(
     url: &str,
     cache_dir: &Path,
+    revision: &str,
     file_name: &str,
     offline: bool,
 ) -> Result<FetchOutcome> {
-    let dest = cache_dir.join(file_name);
+    let dest = cache_dir.join(revision).join(file_name);
     if dest.is_file() {
         return Ok(FetchOutcome {
             path: dest,
@@ -53,16 +84,21 @@ pub fn fetch_artifact(
 
     if offline {
         bail!(
-            "QA dataset artifact `{file_name}` is missing from the cache ({}) and offline mode \
-             is enabled ({OFFLINE_ENV}=1). Run a build with network access once to populate the cache.",
+            "QA dataset artifact `{file_name}` for revision {revision} is missing from the cache \
+             ({}) and offline mode is enabled ({OFFLINE_ENV}=1). Run a build with network access \
+             once to populate the cache.",
             cache_dir.display(),
             OFFLINE_ENV = crate::OFFLINE_ENV
         );
     }
 
-    fs::create_dir_all(cache_dir)
-        .with_context(|| format!("creating cache dir {}", cache_dir.display()))?;
-    let tmp = cache_dir.join(format!(".{file_name}.part"));
+    let parent = dest
+        .parent()
+        .expect("a joined path always has a parent")
+        .to_path_buf();
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("creating cache dir {}", parent.display()))?;
+    let tmp = parent.join(format!(".{file_name}.part"));
 
     let output = Command::new("curl")
         .args([
