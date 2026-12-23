@@ -20,6 +20,19 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # Same docs-only denylist as .forgejo/workflows/ci.yml, so the mirror's main-push build
+    # (full multi-platform matrix + dataset staging) is not paid for docs commits either.
+    # Two safety nets: per GitHub's workflow syntax docs, path filters are NOT evaluated for
+    # pushes of tags, so v* release builds always run regardless of what the tagged commit
+    # touched; and workflow_dispatch below remains the escape hatch to force a build on any
+    # commit, docs-only or not.
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.agents/**'
   workflow_dispatch:
 
 permissions:

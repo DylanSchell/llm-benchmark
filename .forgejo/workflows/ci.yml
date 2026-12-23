@@ -11,7 +11,31 @@ name: CI
 on:
   push:
     branches: [main]
+    # Docs-only changes touch nothing that is compiled, embedded, or verified, so a
+    # docs-only push to main should not pay for the full gate. This is deliberately a
+    # denylist (paths-ignore), not an allowlist (paths): any new or unknown path still
+    # triggers CI by default, so a new crate or top-level file can never slip through
+    # unverified. docker.yml and datasets.yml use allowlists instead, because those
+    # triggers only care about their own narrow inputs.
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.agents/**'
   pull_request:
+    # Same denylist as the push trigger. A docs-only PR gets no checks — the repo has no
+    # required-check branch protection, so nothing hangs waiting for them. Mixed PRs
+    # (code + docs) still run the full gate: the filter skips a run only when every
+    # changed file matches the ignore list.
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.agents/**'
   workflow_dispatch:
 
 env:
