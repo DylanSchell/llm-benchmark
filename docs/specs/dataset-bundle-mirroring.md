@@ -272,11 +272,19 @@ crate's test suite rather than being stranded in `tools/`.
 
 Per the operator decision: **stop building on every PR; build on pushes to `main` and tags.**
 
-- Add `if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')` to the
-  `build` job. The `docker-inputs` and `lint` jobs are cheap and source-only — they can stay on
-  PRs.
+- **Drop the `pull_request` trigger entirely.** An earlier draft of this section proposed a
+  job-level `if:` on `build` while keeping `docker-inputs` and `lint` on PRs, on the grounds that
+  they were "cheap and source-only". That reasoning does not hold: every job compiles the
+  workspace, and compiling runs the dataset build scripts. `./build.sh lint` alone stages all four
+  families — verified by its own output (`bundled 225 exercises / 2048 files`, `bundled 323
+  SWE-bench instances`, `staged aime/gpqa/mmlupro`). On GitHub, which cannot reach the LAN mirror,
+  keeping `lint` on PRs would pay the full external fetch on every PR — the exact egress this
+  design exists to remove.
 - **PR coverage is not lost**: `.forgejo/workflows/ci.yml` triggers on `pull_request` and is the
   forge that actually hosts the repository (`docs/DEVELOPER.md:654`).
+- `workflow_dispatch` is kept as a manual escape hatch; nothing in the workflow branches on
+  `github.event_name`, so removing the trigger needed no other change. The `release` job is
+  already gated on `startsWith(github.ref, 'refs/tags/v')`.
 - GitHub keeps sourcing from upstream directly. It cannot reach the LAN mirror, and it does not
   need to: GitHub-hosted runners fetching from GitHub are that platform's own traffic, and the
   residual Hugging Face exposure is three GETs on a push to `main` or a tag rather than on every

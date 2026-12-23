@@ -8,10 +8,18 @@ name: build
 # $0.006 (roughly 10x) for the same wall-clock.
 
 on:
+  # No `pull_request` trigger, deliberately. Every job here compiles the workspace, and compiling
+  # runs the dataset build scripts — lint alone stages all four families (Exercism, SWE-bench, and
+  # the QA bundles). GitHub-hosted runners cannot reach the LAN dataset mirror, so a PR-triggered
+  # run here egresses to GitHub and Hugging Face in full. That is the egress this repo is trying to
+  # stop, and it was being paid on every PR.
+  #
+  # PR coverage is unaffected: .forgejo/workflows/ci.yml triggers on `pull_request` and is the forge
+  # that actually hosts the repository. GitHub keeps main + tags, which is what produces the public
+  # release tarballs and the multi-platform slices.
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
