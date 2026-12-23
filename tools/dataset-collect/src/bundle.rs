@@ -6,12 +6,18 @@
 //! environment parsing and packaging what those crates staged.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+use zstd::Encoder;
+
+/// Fixed zstd compression level. Fixed (not tunable) so the same tree always
+/// compresses to the same bytes; level 6 is the level the mirror-size numbers
+/// in docs/specs/dataset-bundle-mirroring.md §10.4 were measured at.
+const ZSTD_LEVEL: i32 = 6;
 
 /// Repo root: two levels up from this crate's manifest (`tools/dataset-collect`).
 /// Mirrors how the build scripts derive `repo_root` from `CARGO_MANIFEST_DIR`.
@@ -46,20 +52,21 @@ pub struct Tarball {
     pub path: PathBuf,
     /// Number of file entries in the tarball.
     pub files: usize,
-    /// Tarball size in bytes.
+    /// Compressed tarball (`.tar.zst`) size in bytes.
     pub bytes: u64,
-    /// sha256 of the tarball bytes.
+    /// sha256 of the compressed tarball bytes.
     pub sha256: String,
 }
 
-/// Tar `root`'s files into `out` (replacing any existing file) and report the
-/// manifest facts.
+/// Tar `root`'s files into `out` as a zstd-compressed tar (`.tar.zst`,
+/// replacing any existing file) and report the manifest facts.
 ///
-/// Entries are appended in sorted path order with zeroed mtime/uid/gid, so the
-/// same tree always produces the same bytes (spec §3.2: same inputs ⇒ same
-/// bytes). File modes are carried natively in the tar (spec §3.4, §10.3) —
-/// unlike the build-time embed path, which needs the `file-modes.txt` sidecar
-/// only because `rust-embed` embeds contents without permissions.
+/// Entries are appended in sorted path order with zeroed mtime/uid/gid, and
+/// the zstd stream runs at the fixed [`ZSTD_LEVEL`], so the same tree always
+/// produces the same bytes (spec §3.2: same inputs ⇒ same bytes). File modes
+/// are carried natively in the tar (spec §3.4, §10.3) — unlike the build-time
+/// embed path, which needs the `file-modes.txt` sidecar only because
+/// `rust-embed` embeds contents without permissions.
 pub fn tar_tree(root: &Path, out: &Path) -> Result<Tarball> {
     if !root.is_dir() {
         bail!("{} is not a directory", root.display());
@@ -75,7 +82,9 @@ pub fn tar_tree(root: &Path, out: &Path) -> Result<Tarball> {
     paths.sort();
 
     let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
-    let mut builder = tar::Builder::new(file);
+    let encoder = Encoder::new(file, ZSTD_LEVEL)
+        .with_context(|| format!("opening a zstd encoder for {}", out.display()))?;
+    let mut builder = tar::Builder::new(encoder);
     for path in &paths {
         let rel = path
             .strip_prefix(root)
@@ -84,7 +93,13 @@ pub fn tar_tree(root: &Path, out: &Path) -> Result<Tarball> {
     }
     builder
         .finish()
-        .with_context(|| format!("finishing tarball {}", out.display()))?;
+        .with_context(|| format!("finishing the tar stream of {}", out.display()))?;
+    let encoder = builder
+        .into_inner()
+        .with_context(|| format!("unwrapping the tar builder of {}", out.display()))?;
+    encoder
+        .finish()
+        .with_context(|| format!("finishing the zstd stream of {}", out.display()))?;
 
     let bytes = fs::metadata(out)
         .with_context(|| format!("reading metadata of {}", out.display()))?
@@ -98,7 +113,7 @@ pub fn tar_tree(root: &Path, out: &Path) -> Result<Tarball> {
     })
 }
 
-fn append_file(builder: &mut tar::Builder<File>, rel: &Path, path: &Path) -> Result<()> {
+fn append_file<W: Write>(builder: &mut tar::Builder<W>, rel: &Path, path: &Path) -> Result<()> {
     let mut data = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let meta =
         fs::metadata(path).with_context(|| format!("reading metadata of {}", path.display()))?;

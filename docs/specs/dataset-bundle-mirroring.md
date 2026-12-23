@@ -162,6 +162,11 @@ reclassification (§10.6).
 | SWE-bench | 1 292 files (323 instances × `problem_statement.md`, `eval.sh`, `tests.json`, `gold.patch`) | `target/sweb-bundle` |
 | QA | 4 JSONL files: `gpqa/gpqa.jsonl`, `mmlupro/mmlupro-test.jsonl`, `mmlupro/mmlupro-validation.jsonl`, `aime/aime.jsonl` | `target/qa-bundle` |
 
+**Artifact format.** Each artifact is a zstd-compressed tar — `*.tar.zst`, at a fixed compression
+level (§10.4, resolved). Sorted entries, zeroed mtime/uid/gid and the fixed level together keep
+same-inputs ⇒ same-bytes (§3.2). The `zstd` crate keeps `build.rs` free of host tooling: unpacking
+is a library call, not a `tar`/`zstd` shell-out (§3.3).
+
 Sizes are unmeasured — staged byte counts are recorded nowhere, only sha256 and record counts. The
 QA tree is small by construction (198 + 12 032 + 70 + 1 020 records, mostly text); Exercism and
 SWE-bench dominate by file count, and SWE-bench by bytes, since `gold.patch` is uncapped. Measuring
@@ -447,12 +452,13 @@ settled.
 3. **Should the tarball carry the file modes?** §3.4 assumes yes — tar does natively — which would
    let the mode sidecar be deleted rather than regenerated. Confirm against `write_mode_manifest`
    before committing to it.
-4. **Compression format.** The trees are text-heavy, so compression is worth having, but it must not
-   reintroduce a build-time dependency the split just removed. A pure-Rust decoder (`flate2` with
-   `rust_backend`, or the `zstd` crate) keeps `build.rs` free of host tooling; shelling out to
-   `tar`/`zstd` avoids a crate but makes the build depend on what the host image ships — which is
-   exactly how the k3s job pod differs from a GitHub runner. The QA tree is small enough that the
-   choice barely matters for it and matters mostly for SWE-bench.
+4. ~~Compression format.~~ **Resolved 2026-12-23: zstd at a fixed level 6 — the artifacts are
+   `.tar.zst`** (§3.4). Converting upstream sources *expands* the data ~3.3× — the staged trees
+   total 36.94 MB while the measured upstream fetch is ~11.3 MB (§2) — so an uncompressed mirror
+   would move MORE bytes than fetching upstream directly and would defeat the purpose of
+   mirroring. Measured at level 6: exercises 0.78 MB, sweb 0.51 MB, qa 2.19 MB, total 3.48 MB.
+   The `zstd` crate (already locked at 0.13.3 in the root `Cargo.lock`) keeps `build.rs` free of
+   host tooling; the level is fixed so same inputs ⇒ same bytes (§3.2).
 5. **Do the `collect --verify` scheduled job's results need to be visible?** A silent weekly job
    that fails quietly is worse than none. Proposing a Forgejo issue or a notification on drift.
 6. **Reclassify `validation_parquet` in `qa.lock.yaml`.** It is an upstream artifact pin filed under

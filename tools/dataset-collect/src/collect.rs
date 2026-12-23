@@ -9,7 +9,9 @@
 //! The manifest goes to stdout: no `datasets.lock.yaml` is written (that
 //! schema is a step 3 decision) and no family lock is touched. The tarballs
 //! are the embed-ready trees of spec §3.4 — `target/exercises-bundle`,
-//! `target/sweb-bundle` and `target/qa-bundle` — packed verbatim.
+//! `target/sweb-bundle` and `target/qa-bundle` — packed verbatim into
+//! zstd-compressed tars (`*.tar.zst`, fixed level); the manifest reports the
+//! compressed size and its sha256.
 
 use std::path::Path;
 
@@ -72,7 +74,7 @@ fn collect_exercises(root: &Path, target: &Path, offline_flag: bool) -> Result<F
     let report = benchmark_exercises_build::assemble_from(&cache_root, &staging_root, &manifest)
         .context("assembling exercise bundle")?;
 
-    let tarball = bundle::tar_tree(&staging_root, &target.join("exercises-bundle.tar"))?;
+    let tarball = bundle::tar_tree(&staging_root, &target.join("exercises-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "exercises",
         summary: format!(
@@ -110,7 +112,7 @@ fn collect_sweb(root: &Path, target: &Path, offline_flag: bool) -> Result<Family
         benchmark_sweb_build::assemble_from(&outcome.dir, &staging_root, &manifest, &instances)
             .context("assembling SWE-bench bundle")?;
 
-    let tarball = bundle::tar_tree(&staging_root, &target.join("sweb-bundle.tar"))?;
+    let tarball = bundle::tar_tree(&staging_root, &target.join("sweb-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "sweb",
         summary: format!(
@@ -149,7 +151,7 @@ fn collect_qa(root: &Path, target: &Path, offline_flag: bool) -> Result<FamilyRe
         staged.push(format!("{name}: {} questions", stats.questions));
     }
 
-    let tarball = bundle::tar_tree(&bundle_root, &target.join("qa-bundle.tar"))?;
+    let tarball = bundle::tar_tree(&bundle_root, &target.join("qa-bundle.tar.zst"))?;
     Ok(FamilyResult {
         family: "qa",
         summary: format!("staged {}", staged.join(", ")),
@@ -166,7 +168,7 @@ fn print_manifest(root: &Path, families: &[FamilyResult]) {
         println!("    summary: {}", family.summary);
         println!("    tarball: {}", shown.display());
         println!("    files:   {}", tarball.files);
-        println!("    bytes:   {}", tarball.bytes);
+        println!("    bytes:   {} (compressed)", tarball.bytes);
         println!("    sha256:  {}", tarball.sha256);
     }
 }

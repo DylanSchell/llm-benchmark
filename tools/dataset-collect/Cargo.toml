@@ -24,6 +24,11 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 tar = "0.4"
 walkdir = "2.5"
+# Pinned to the version already locked in the root Cargo.lock (zstd 0.13.3 ->
+# zstd-safe 7.3.0 -> zstd-sys 2.1.0, locked there via include-flate-compress)
+# so the repo carries one compressor version, not two. The compression level
+# is fixed in src/bundle.rs, never negotiated at runtime.
+zstd = "0.13.3"
 
 # The sourcing machinery — called into, never reimplemented (constraint: reuse
 # the same entry points the build scripts call).
