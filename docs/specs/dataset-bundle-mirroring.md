@@ -312,42 +312,56 @@ crate's test suite rather than being stranded in `tools/`.
 
 ## 5. CI
 
-**Decision (operator, 2026-12-23): CI does not exercise the bundle path.** No CI job runs
-`collect`, produces a `.tar.zst`, or unpacks one. Every CI build takes the upstream fallback of
-§3.6 and behaves exactly as it does today.
+Two operations get called "the bundle path" and conflating them produced a wrong decision record
+here, so they are named separately first:
 
-This is a deliberate acceptance of a coverage gap, not an oversight. The alternative — a CI step
-that runs `collect` before building — would exercise the unpacking code on every build, but makes
-CI slower and network-dependent, and it would do so to test a path that only ever runs where an
-archive already exists. The trade was made explicitly, so do not "fix" the gap by adding a
-collect step without re-opening this decision.
+- **`collect`** — `tools/dataset-collect`. Fetches from the *upstream* sources (raw.githubusercontent.com,
+  Hugging Face, the Exercism and SWE-bench git repos), decrypts, decodes parquet, converts, verifies
+  and writes the `.tar.zst`. It is the only thing that touches third-party hosts *and* transforms
+  data. **No CI job runs it.**
+- **consuming the mirror** — `build.rs` downloads an *already-built* `.tar.zst` from the Forgejo
+  package registry and unpacks it (§3.6, migration step 5). No upstream, no conversion.
+  **CI does this.** It is the point of the whole design.
 
-What that leaves covered, stated precisely so the gap is not over- or under-estimated:
+**Decision (operator, 2026-12-23): CI never runs `collect`, and CI does consume the mirror.**
 
-- **Exercised by CI**: the fallback path — fetch upstream, convert, verify against the committed
-  locks. This is the whole of §3.6's fallback branch, including its verification.
-- **Not exercised by CI**: `benchmark_bundle::unpack` and the three `build.rs` bundle-first
-  branches. These run on any machine that has run `collect` (the archives land in `target/`), so
-  they are covered by local builds and by the hermetic tests that read `target/*-bundle` directly —
-  but a regression confined to the bundle branch would not fail a CI build.
-- **The consequence to watch, and it is a real one**: nothing in CI detects drift any more. An
-  upstream pin whose contents change, or a lock that has fallen behind reality, is found only when a
-  human runs `dataset-collect verify`. That is the accepted cost of this decision, recorded here so
-  it stays a choice on the record rather than a surprise later.
+`collect` stays out of CI because it *mutates* — it re-derives caches and its whole purpose is to
+produce the artefacts a human then reviews and commits. Keeping it out costs nothing here, because
+consuming the mirror already removes CI's third-party egress: the Forgejo runner pulls ~3.5 MB from
+the LAN registry instead of ~11.3 MB from GitHub/HF (§2), over the residential IP this design
+exists to protect.
 
-No CI job collects. An earlier draft of this section proposed a scheduled "Collect job" running
-`collect --verify` on a calendar and on `workflow_dispatch`, and migration step 6 proposed adding
-it. **The operator cancelled both (2026-12-23): nothing in CI ever collects.** `collect` and
-`verify` are operator-run commands and nothing else — consistent with `collect` being the flow that
-talks to the internet and transforms, which stays entirely out of the build pipeline.
+> **Correction, same day.** This section first recorded the opposite — that CI would not exercise
+> the bundle path *either*. That was written from a question that conflated the two operations
+> above, and acting on it would have left CI fetching all ~11.3 MB from GitHub/HF on every push and
+> PR, so the mirror would have helped only local builds and the objective would have been unmet
+> exactly where the egress problem lives. The corrected decision is the one above.
+
+What that leaves covered:
+
+- **Exercised by CI**: the mirror path — download the published archive, unpack, verify against the
+  committed content lock. That is `benchmark_bundle::unpack` and the bundle-first branches of all
+  three `build.rs`, i.e. the new code, on every build.
+- **Exercised by CI only until the families are published**: the fallback. Until step 5 publishes all
+  three — or for any family the registry does not have — `build.rs` still fetches upstream and
+  converts, so both branches run during the transition.
+- **Not exercised by CI**: `collect` and `verify`. Both are operator commands by decision.
+- **The consequence to watch**: CI now consumes published artefacts, and nothing in CI checks that
+  they still match *upstream*. The bundle and its content lock stay mutually consistent when both
+  are stale, so CI passes on stale provenance. Step 6's scheduled `collect --verify` was the only
+  mechanism that would notice and it is cancelled below; drift is now found only when a human runs
+  `dataset-collect verify`. That is the accepted cost, recorded rather than smoothed over.
 
 ### 5.1 Forgejo (`.forgejo/workflows/ci.yml`)
 
-- **No collect job.** Removed by the decision above; the scheduled job that would have egressed to
-  GitHub/HF is not built. Build-job egress is unchanged from today.
-- **Build job** — unchanged apart from `build.rs` now hitting the mirror. Add a cache step for
-  `target/` so a repeated run does not re-download from the LAN mirror either; cheap, and it
-  composes with the existing sccache step.
+- **No collect job.** An earlier draft proposed a scheduled "Collect job" running
+  `collect --verify` on a calendar and on `workflow_dispatch`; migration step 6 proposed adding it.
+  **The operator cancelled both (2026-12-23).** `collect` and `verify` are operator-run commands
+  and nothing else.
+- **Build job** — `build.rs` hits the mirror (§3.6) and falls back to upstream on a miss. **This is
+  the job that gains the egress reduction**, and the only place the ~11.3 MB → ~3.5 MB change is
+  realised. Add a cache step for `target/` so a repeated run does not re-download from the LAN
+  mirror either; cheap, and it composes with the existing sccache step.
 
 ### 5.2 GitHub (`.github/workflows/build.yml`)
 
@@ -423,8 +437,8 @@ re-pin.
 |---|---|
 | Mirror miss (un-migrated pin, outage) | Loud log, upstream fallback — degrades to today's behaviour |
 | Corrupt or swapped artifact | sha256 + byte count from `datasets.lock.yaml`, then the family content lock |
-| Artifact stale relative to the locks | **Nothing automatic** (§5). `embedded_bundle_matches_the_lock_pin` still catches a mismatch in a tree that was built, but a hand-run `dataset-collect verify` is the only drift check |
-| Upstream force-push over a pinned SHA | **Nothing automatic** (§5); a hand-run `dataset-collect verify`. A pinned ref's *contents* can change under it |
+| Published artifact stale relative to its content lock | **Caught by the build.** `datasets.lock.yaml` pins the archive's sha256 and byte count; `build.rs` then verifies the unpacked tree against the family lock. A mismatch fails loudly |
+| Content lock stale relative to *upstream* | **Nothing automatic** (§5). The archive and its lock stay mutually consistent while both are old, so CI passes on stale provenance. A pinned ref's *contents* can drift under it (including a force-push over a pinned SHA); only a hand-run `dataset-collect verify` finds this |
 | Token leaked into logs or `ps` | §3.7 — stdin `--config`, no userinfo in URLs, existing `sanitize_url` |
 | Tarball lost from the mirror with no upstream path | `LLM_BENCHMARK_DATASETS_NO_FALLBACK=1` turns this into a clear error instead of a silent build |
 
