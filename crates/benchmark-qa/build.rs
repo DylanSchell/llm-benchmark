@@ -70,53 +70,57 @@ fn main() {
     // The archive watch is emitted only here: a `rerun-if-changed` pointing
     // at a missing file makes cargo re-run this script on every build, which
     // would re-run the fetch path on every build of a fresh clone.
-    if archive_path.is_file() {
-        println!("cargo:rerun-if-changed={}", archive_path.display());
+    match benchmark_bundle::source::decide("qa", &repo_root, &archive_path, offline) {
+        benchmark_bundle::source::Decision::Use { archive, origin } => {
+            println!("cargo:rerun-if-changed={}", archive.display());
+            let origin = match origin {
+                benchmark_bundle::source::Origin::Local => "the local archive",
+                benchmark_bundle::source::Origin::Mirror => "the mirror",
+            };
 
-        let report = benchmark_bundle::unpack(&archive_path, &bundle_root)
-            .unwrap_or_else(|e| panic!("unpacking {}: {e:#}", archive_path.display()));
+            let report = benchmark_bundle::unpack(&archive, &bundle_root)
+                .unwrap_or_else(|e| panic!("unpacking {}: {e:#}", archive.display()));
 
-        benchmark_qa_build::repin::verify_bundle_tree(&lock, &bundle_root).unwrap_or_else(|e| {
-            panic!(
-                "verifying the QA bundle against {}: {e:#}",
-                lock_path.display()
-            )
-        });
+            benchmark_qa_build::repin::verify_bundle_tree(&lock, &bundle_root).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "verifying the QA bundle against {}: {e:#}",
+                        lock_path.display()
+                    )
+                },
+            );
 
-        // BTreeMap iteration is sorted, so the report order is deterministic.
-        // The question counts are the lock's pinned tallies — the bundle path
-        // does not re-convert, so it cannot recompute them.
-        for (name, entry) in &lock.datasets {
-            match entry.counts.get("questions") {
-                Some(questions) => println!(
-                    "cargo:warning=LLM Benchmark: bundle path: verified {name}: {questions} \
-                     questions (pinned in {})",
-                    lock_path.display()
-                ),
-                None => println!(
-                    "cargo:warning=LLM Benchmark: bundle path: verified {name} against {}",
-                    lock_path.display()
-                ),
+            // BTreeMap iteration is sorted, so the report order is deterministic.
+            // The question counts are the lock's pinned tallies — the bundle path
+            // does not re-convert, so it cannot recompute them.
+            for (name, entry) in &lock.datasets {
+                match entry.counts.get("questions") {
+                    Some(questions) => println!(
+                        "cargo:warning=LLM Benchmark: bundle path: verified {name}: {questions} \
+                         questions (pinned in {})",
+                        lock_path.display()
+                    ),
+                    None => println!(
+                        "cargo:warning=LLM Benchmark: bundle path: verified {name} against {}",
+                        lock_path.display()
+                    ),
+                }
             }
+            println!(
+                "cargo:warning=LLM Benchmark: bundle path: unpacked {} files from {origin}; the \
+                 lock was not rewritten",
+                report.files
+            );
+            return;
         }
-        println!(
-            "cargo:warning=LLM Benchmark: bundle path: unpacked {} files from {}; the lock \
-             was not rewritten",
-            report.files,
-            archive_path.display()
-        );
-        return;
+        benchmark_bundle::source::Decision::Upstream { reason } => {
+            println!("cargo:warning=LLM Benchmark: {reason}");
+        }
     }
 
     // Fallback path (the fresh-clone case): fetch, verify and convert from
     // upstream. `stage_dataset` is where the QA drift gate lives: it verifies
     // every layer-1 and layer-2 pin against the lock and fails loudly.
-    println!(
-        "cargo:warning=LLM Benchmark: {} is missing; falling back to fetching and converting \
-         the pinned datasets. Run `cargo run --manifest-path \
-         tools/dataset-collect/Cargo.toml -- collect` to produce the archive.",
-        archive_path.display()
-    );
 
     // BTreeMap iteration is sorted, so the pipeline order is deterministic.
     for (name, entry) in &lock.datasets {

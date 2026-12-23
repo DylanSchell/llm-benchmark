@@ -32,6 +32,7 @@
 
 pub mod fetch;
 pub mod lock;
+pub mod source;
 
 use std::fs::{self, File};
 use std::io;
