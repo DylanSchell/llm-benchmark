@@ -154,7 +154,7 @@ is a method that consumes the handle and returns the final `AgentResult`
 
 ```bash
 ./build.sh lint                                        # rustfmt + clippy -D warnings
-cargo test --workspace --lib --bins --tests --locked   # full suite (354 tests + new)
+cargo test --workspace --lib --bins --tests --locked   # full suite
 cargo build --release --workspace --locked             # release smoke (--help)
 ```
 
