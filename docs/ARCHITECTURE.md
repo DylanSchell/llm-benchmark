@@ -602,9 +602,14 @@ value), and the exercise manifest is checked the same way.
 | Integration tests | `benchmark-web/tests/` | `template_rendering.rs`, which renders the dashboard/run/scoring templates |
 | Network-gated tests | `benchmark-exercises-build`, `benchmark-web/src/cluster/` | Cloning a pinned track; the fidelity check against a local polyglot checkout; two live-cluster tests (Job create/exec/tar and a reference exercise in a pod) |
 
-Current count: **454 tests pass — 294 unit and 160 integration — with 11 `#[ignore]`d** (some need
-network, one needs a `POLYGLOT_DIR` checkout of the aggregator this project deliberately does not
-use).
+No test count is recorded here. An earlier revision of this document quoted one; it went stale, and
+a stale count is worse than none, because a reader who disagrees with it cannot tell which side is
+wrong. Run the suite for the current figure.
+
+Some tests are `#[ignore]`d: they need infrastructure the suite must not assume — a kubeconfig and
+cluster images, a live model endpoint, a running dependency mirror, a local `POLYGLOT_DIR` checkout
+of the aggregator this project deliberately does not use — and are opt-in rather than part of the
+default run.
 
 There is no coverage tooling and no coverage threshold; an earlier revision of this document quoted
 percentages that nothing measures. CI runs, as separate steps:
