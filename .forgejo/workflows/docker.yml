@@ -36,8 +36,17 @@ on:
       - 'benchmark-cli/**'
       - 'benchmark-reporter/**'
       - 'benchmark-token-report/**'
+      # Every root-level file a build.rs reads to stage an embedded bundle. The app
+      # image is built from the binary compiled in this job, and each of these is a
+      # build.rs input (`cargo:rerun-if-changed`), so changing one changes the image
+      # without touching crates/**. Adding a fourth dataset family means adding its
+      # manifest and lock here too.
       - 'exercises.manifest.yaml'
       - 'exercises.lock.yaml'
+      - 'qa.lock.yaml'
+      - 'swe-bench.manifest.yaml'
+      - 'swe-bench.lock.yaml'
+      - 'swe-bench-instances.txt'
       - '.forgejo/workflows/docker.yml'
   workflow_dispatch:
     inputs:
