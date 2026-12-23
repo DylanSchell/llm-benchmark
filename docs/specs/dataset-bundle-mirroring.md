@@ -301,7 +301,7 @@ Contents:
 - `publish` — upload the tarball to the mirror. Separate from `collect` so that collecting is
   safe to run anywhere and publishing is an explicit, auditable act (the repository's standing rule
   that externally visible actions require explicit approval).
-- `verify` — re-derive and diff against the committed locks. This is what runs in CI.
+- `verify` — re-derive and diff against the committed locks. Run by hand; no CI job runs it (§5).
 
 The hermetic tests move with the converters. Two need special attention:
 `crates/benchmark-qa/tests/rng_equivalence.rs` (which machine-checks the frozen SplitMix64 copy
@@ -312,12 +312,39 @@ crate's test suite rather than being stranded in `tools/`.
 
 ## 5. CI
 
+**Decision (operator, 2026-12-23): CI does not exercise the bundle path.** No CI job runs
+`collect`, produces a `.tar.zst`, or unpacks one. Every CI build takes the upstream fallback of
+§3.6 and behaves exactly as it does today.
+
+This is a deliberate acceptance of a coverage gap, not an oversight. The alternative — a CI step
+that runs `collect` before building — would exercise the unpacking code on every build, but makes
+CI slower and network-dependent, and it would do so to test a path that only ever runs where an
+archive already exists. The trade was made explicitly, so do not "fix" the gap by adding a
+collect step without re-opening this decision.
+
+What that leaves covered, stated precisely so the gap is not over- or under-estimated:
+
+- **Exercised by CI**: the fallback path — fetch upstream, convert, verify against the committed
+  locks. This is the whole of §3.6's fallback branch, including its verification.
+- **Not exercised by CI**: `benchmark_bundle::unpack` and the three `build.rs` bundle-first
+  branches. These run on any machine that has run `collect` (the archives land in `target/`), so
+  they are covered by local builds and by the hermetic tests that read `target/*-bundle` directly —
+  but a regression confined to the bundle branch would not fail a CI build.
+- **The consequence to watch, and it is a real one**: nothing in CI detects drift any more. An
+  upstream pin whose contents change, or a lock that has fallen behind reality, is found only when a
+  human runs `dataset-collect verify`. That is the accepted cost of this decision, recorded here so
+  it stays a choice on the record rather than a surprise later.
+
+No CI job collects. An earlier draft of this section proposed a scheduled "Collect job" running
+`collect --verify` on a calendar and on `workflow_dispatch`, and migration step 6 proposed adding
+it. **The operator cancelled both (2026-12-23): nothing in CI ever collects.** `collect` and
+`verify` are operator-run commands and nothing else — consistent with `collect` being the flow that
+talks to the internet and transforms, which stays entirely out of the build pipeline.
+
 ### 5.1 Forgejo (`.forgejo/workflows/ci.yml`)
 
-- **Collect job** — on a schedule and on `workflow_dispatch`, plus manually. Runs
-  `collect --verify`: fetches upstream once per change, verifies, and reports whether the locks or
-  the published artifacts need updating. This is the only job that egresses to GitHub/HF, and it
-  runs orders of magnitude less often than the build does.
+- **No collect job.** Removed by the decision above; the scheduled job that would have egressed to
+  GitHub/HF is not built. Build-job egress is unchanged from today.
 - **Build job** — unchanged apart from `build.rs` now hitting the mirror. Add a cache step for
   `target/` so a repeated run does not re-download from the LAN mirror either; cheap, and it
   composes with the existing sccache step.
@@ -396,8 +423,8 @@ re-pin.
 |---|---|
 | Mirror miss (un-migrated pin, outage) | Loud log, upstream fallback — degrades to today's behaviour |
 | Corrupt or swapped artifact | sha256 + byte count from `datasets.lock.yaml`, then the family content lock |
-| Artifact stale relative to the locks | `collect --verify` in CI, and the runtime `embedded_bundle_matches_the_lock_pin` tests |
-| Upstream force-push over a pinned SHA | Scheduled `collect --verify`; a pinned ref's *contents* can change under it |
+| Artifact stale relative to the locks | **Nothing automatic** (§5). `embedded_bundle_matches_the_lock_pin` still catches a mismatch in a tree that was built, but a hand-run `dataset-collect verify` is the only drift check |
+| Upstream force-push over a pinned SHA | **Nothing automatic** (§5); a hand-run `dataset-collect verify`. A pinned ref's *contents* can change under it |
 | Token leaked into logs or `ps` | §3.7 — stdin `--config`, no userinfo in URLs, existing `sanitize_url` |
 | Tarball lost from the mirror with no upstream path | `LLM_BENCHMARK_DATASETS_NO_FALLBACK=1` turns this into a clear error instead of a silent build |
 
@@ -463,7 +490,8 @@ Each step leaves the build green and is independently committable.
 4. Confirm the Forgejo package registry is enabled and reachable, and wire `publish`.
 5. Point `build.rs` at the mirror with upstream fallback. Publish all three families as converted
    bundles (§8 — decided, not pending).
-6. Add the scheduled `collect --verify` job.
+6. ~~Add the scheduled `collect --verify` job.~~ **Cancelled by the operator 2026-12-23** (§5):
+   nothing in CI ever collects, so drift detection is a hand-run `dataset-collect verify`.
 7. Remove the now-dead dependencies from the app build graph and confirm the arrow cost is gone.
 8. Write `docs/adr/0003`; update the docs in §10.
 
@@ -490,8 +518,9 @@ settled.
    mirroring. Measured at level 6: exercises 0.78 MB, sweb 0.51 MB, qa 2.19 MB, total 3.48 MB.
    The `zstd` crate (already locked at 0.13.3 in the root `Cargo.lock`) keeps `build.rs` free of
    host tooling; the level is fixed so same inputs ⇒ same bytes (§3.2).
-5. **Do the `collect --verify` scheduled job's results need to be visible?** A silent weekly job
-   that fails quietly is worse than none. Proposing a Forgejo issue or a notification on drift.
+5. ~~**Do the `collect --verify` scheduled job's results need to be visible?**~~ Moot — that job
+   was cancelled (§5), so there is no silent weekly job to make visible. The concern survives in
+   another form: drift detection is manual, so whoever runs `verify` owns the result.
 6. **Reclassify `validation_parquet` in `qa.lock.yaml`.** It is an upstream artifact pin filed under
    `staged` with its byte count parked in `counts` as a workaround (§3.4). Once conversion leaves the
    build it is never a build-time pin and the workaround can go — but that is a lock schema change
