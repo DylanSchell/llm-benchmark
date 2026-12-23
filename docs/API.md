@@ -121,11 +121,18 @@ already have a successful result under `results/{agent}-{model}/aoc2015/` are sk
 |---|---|---|---|
 | GET | `/run-sweb` | `run_sweb_form` | SWE-bench Lite run form (page) |
 | GET | `/api/sweb/instances` | `get_sweb_instances` | `["astropy__astropy-6938", …]` (the embedded 323-instance bundle) |
-| POST | `/api/sweb/queue/schedule` | `schedule_sweb` | `{status, count, items}` |
+| POST | `/api/sweb/queue/schedule` | `schedule_sweb` | `{status, count, items, limit}` |
 
 `/api/sweb/queue/schedule` accepts a form with `agent`, `model`, `thinking_level`,
-`instances` (repeated; at least one required) and `retry`. One queue item is created
-per instance, with `category = sweb` and `language = python`. With `retry=false`,
+`instances` (repeated; at least one required), `limit` and `retry`. One queue item
+is created per instance, with `category = sweb` and `language = python`. The
+optional `limit` is a batch size: when set (a positive integer), only the FIRST N
+checked instances (in form/list order) are submitted; a value above the selection
+length clamps to whatever was checked, and blank submits all checked instances.
+The success-only skip behavior below is unchanged — the limit is applied first, then
+the existing skip rules. The response `limit` key reports the validated limit
+(null when blank/absent); `count` reflects the post-limit, post-skip queued
+count. With `retry=false`,
 instances that already have a successful result under `results/{agent}-{model}/sweb/`
 are skipped (the same semantics the Exercism schedule has always had); `retry=true`
 re-runs all. Each run executes in its

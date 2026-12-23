@@ -64,6 +64,12 @@
             <small style="color: #666;">Select one or more instances to run sequentially.</small>
         </div>
 
+        <div class="form-group">
+            <label for="limit">Batch size (optional)</label>
+            <input type="number" id="limit" name="limit" value="" min="1" step="1" placeholder="blank = all checked">
+            <small style="color: #666;">When set, only the first N checked instances are submitted (in list order). Blank submits all checked.</small>
+        </div>
+
         <div class="form-group" style="margin-top: 1rem;">
             <div style="display: flex; align-items: baseline; line-height: 1.4; white-space: nowrap;">
                 <span style="width: 1.5rem; text-align: center; flex-shrink: 0;"><input type="checkbox" id="retry" name="retry"></span>
@@ -149,15 +155,21 @@
         const thinkingLevel = document.getElementById('thinking_level').value;
         const retry = document.getElementById('retry').checked;
         const instances = checkboxes.filter(cb => cb.checked).map(cb => cb.value);
+        const limit = document.getElementById('limit').value.trim();
 
         if (agent !== 'reference' && !model) { alert('Please select a model'); return; }
         if (instances.length === 0) { alert('Please select at least one instance'); return; }
+        if (limit && (!Number.isInteger(Number(limit)) || Number(limit) < 1)) {
+            alert('Batch size must be a whole number of at least 1 (e.g. 5), or blank to run all checked instances');
+            return;
+        }
 
         const params = new URLSearchParams();
         params.append('agent', agent);
         params.append('model', model);
         if (thinkingLevel) params.append('thinking_level', thinkingLevel);
         params.append('retry', retry.toString());
+        if (limit) params.append('limit', limit);
         instances.forEach(i => params.append('instances', i));
 
         const resp = await fetch('/api/sweb/queue/schedule', { method: 'POST', body: params });
