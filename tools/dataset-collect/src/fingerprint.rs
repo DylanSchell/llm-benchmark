@@ -43,16 +43,25 @@ const DIGEST_BYTES: usize = 8;
 /// Files whose bytes decide the Exercism bundle's output: the pinned track
 /// refs and the exercise selection both live in the manifest.
 pub fn exercises_inputs(root: &Path) -> Vec<PathBuf> {
-    vec![root.join("exercises.manifest.yaml")]
+    let mut files = vec![root.join("exercises.manifest.yaml")];
+    files.extend(converter_sources(
+        root,
+        "crates/benchmark-exercises-build/src",
+    ));
+    files.extend(collect_tool_sources(root));
+    files
 }
 
 /// Files whose bytes decide the SWE-bench bundle's output: the task repo pin
 /// and the instance list.
 pub fn sweb_inputs(root: &Path) -> Vec<PathBuf> {
-    vec![
+    let mut files = vec![
         root.join("swe-bench.manifest.yaml"),
         root.join("swe-bench-instances.txt"),
-    ]
+    ];
+    files.extend(converter_sources(root, "crates/benchmark-sweb-build/src"));
+    files.extend(collect_tool_sources(root));
+    files
 }
 
 /// Files whose bytes decide the QA bundle's output: `qa.lock.yaml` carries
@@ -67,7 +76,54 @@ pub fn sweb_inputs(root: &Path) -> Vec<PathBuf> {
 /// less, but risks silently missing an input, and under-invalidating is the
 /// dangerous direction: it would let a changed input reuse a stale bundle.
 pub fn qa_inputs(root: &Path) -> Vec<PathBuf> {
-    vec![root.join("qa.lock.yaml")]
+    let mut files = vec![root.join("qa.lock.yaml")];
+    files.extend(converter_sources(root, "crates/benchmark-qa-build/src"));
+    files.extend(collect_tool_sources(root));
+    files
+}
+
+/// Every Rust source under a converter crate, sorted so the digest does not
+/// depend on directory order.
+///
+/// The converter sources are hashed alongside the data files because they are
+/// part of what decides the bytes. Leaving them out means editing a converter
+/// produces different content under the SAME version, and publishing then
+/// collides with the existing version and fails the digest check — a confusing
+/// failure for anyone who changed code they were told nothing about.
+///
+/// [`FORMAT_VERSION`] documents a hand-bump as the alternative. That relies on
+/// someone remembering, and the module above already argues that
+/// under-invalidating is the dangerous direction while over-invalidating is
+/// merely wasteful (and caught by the sha256). So this takes the safe side of
+/// that trade: a refactor that cannot change the output costs one re-publish.
+fn converter_sources(root: &Path, rel: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_rust(&root.join(rel), &mut files);
+    files.sort();
+    files
+}
+
+/// The collect/publish tool itself. Its staging and tar logic decides the
+/// bytes of all three families, so it belongs in all three fingerprints.
+fn collect_tool_sources(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_rust(&root.join("tools/dataset-collect/src"), &mut files);
+    files.sort();
+    files
+}
+
+fn collect_rust(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
 }
 
 /// Derive a family's version from its input files.
@@ -179,6 +235,43 @@ mod tests {
         );
         let _ = fs::remove_file(&a);
         let _ = fs::remove_file(&b);
+    }
+
+    #[test]
+    fn a_converter_edit_moves_the_version() {
+        // The regression this exists to prevent: if the fingerprint covered only
+        // data files, editing a converter would produce different bytes under the
+        // SAME version, and publishing would collide with the existing version
+        // and fail the digest check. Verified live against this repository —
+        // appending a line to benchmark-qa-build/src/aime.rs moved the qa
+        // version 1-932a9afcadfeb9e9 -> 1-5822e317d8a3b371 and restoring it
+        // returned the original.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let inputs = qa_inputs(&root);
+        assert!(
+            inputs.iter().any(|p| p.ends_with("aime.rs")),
+            "the converter sources must be part of the fingerprint; got {} inputs",
+            inputs.len()
+        );
+    }
+
+    #[test]
+    fn the_collect_tool_is_part_of_every_family_s_fingerprint() {
+        // The tool stages and tars, so its source decides the bytes of all
+        // three families — including ones that do not otherwise share code.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (name, inputs) in [
+            ("exercism", exercises_inputs(&root)),
+            ("swebench", sweb_inputs(&root)),
+            ("qa", qa_inputs(&root)),
+        ] {
+            assert!(
+                inputs
+                    .iter()
+                    .any(|p| p.ends_with("dataset-collect/src/bundle.rs")),
+                "{name} does not absorb the tool's staging logic"
+            );
+        }
     }
 
     #[test]
