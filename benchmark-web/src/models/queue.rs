@@ -304,6 +304,80 @@ impl BenchmarkQueue {
         new_item
     }
 
+    /// Re-queue every FAILED item (any category) — the bulk counterpart of
+    /// [`Self::retry_item`], without its ghost-row path: each FAILED entry in
+    /// `all_items` is reset IN PLACE to PENDING (the same field reset
+    /// [`BenchmarkQueueItem::retry`] performs — status, `session_id`,
+    /// `started_at`, `finished_at`) and a clone of the RESET entry is pushed
+    /// onto the pending queue. No pre-retry clone, no second `all_items`
+    /// entry, no duplicate ids, one `notify_waiters` for the whole batch.
+    ///
+    /// A stale FAILED clone left in the pending queue by the single-item
+    /// retry path (its `add()` queues the pre-retry state) is dropped for the
+    /// re-queued ids, so exactly one pending entry per id survives.
+    ///
+    /// Returns the re-queued (reset) items in `all_items` insertion order.
+    pub fn retry_failed(&self) -> Vec<BenchmarkQueueItem> {
+        let mut data = recover_poisoned(self.data.lock());
+        let failed_ids: std::collections::HashSet<String> = data
+            .all_items
+            .iter()
+            .filter(|item| item.status == QueueItemStatus::FAILED)
+            .map(|item| item.id.clone())
+            .collect();
+        if failed_ids.is_empty() {
+            return Vec::new();
+        }
+        // Drop the transient FAILED-clone artifact (if any) so the reset
+        // clones below are the only pending entries for those ids.
+        data.inner.retain(|item| {
+            !(item.status == QueueItemStatus::FAILED && failed_ids.contains(&item.id))
+        });
+
+        let mut requeued = Vec::new();
+        for item in data.all_items.iter_mut() {
+            if item.status == QueueItemStatus::FAILED {
+                item.status = QueueItemStatus::PENDING;
+                item.session_id = None;
+                item.started_at = None;
+                item.finished_at = None;
+                requeued.push(item.clone());
+            }
+        }
+        for item in &requeued {
+            data.inner.push_back(item.clone());
+        }
+        drop(data);
+        // One wake-up for the whole batch, not one per item.
+        self.notifier.notify_waiters();
+        requeued
+    }
+
+    /// Remove every FAILED item from the queue view — from `all_items` (the
+    /// display list) and from `inner` (the pending queue; the inner filter
+    /// catches the transient FAILED-clone artifact the single-item retry path
+    /// can leave behind). Returns the number removed from `all_items`.
+    ///
+    /// Permanent for the queue view: result files on disk are untouched, and
+    /// a later schedule can still re-queue a failed question that has no
+    /// saved result (the QA scheduler skips only questions WITH a result).
+    pub fn remove_failed(&self) -> usize {
+        let mut data = recover_poisoned(self.data.lock());
+        let removed = data
+            .all_items
+            .iter()
+            .filter(|item| item.status == QueueItemStatus::FAILED)
+            .count();
+        if removed == 0 {
+            return 0;
+        }
+        data.inner
+            .retain(|item| item.status != QueueItemStatus::FAILED);
+        data.all_items
+            .retain(|item| item.status != QueueItemStatus::FAILED);
+        removed
+    }
+
     /// Set the session ID on a queue item.
     pub fn set_session_id(&self, item_id: &str, session_id: String) {
         let mut data = recover_poisoned(self.data.lock());
@@ -597,5 +671,203 @@ mod tests {
         // Second poll by the same id: gone.
         assert!(queue.poll_by_id(&target.id).is_none());
         assert!(queue.poll_by_id("no-such-id").is_none());
+    }
+
+    /// Add an item, dispatch it (RUNNING), then fail it — the way a real run
+    /// leaves a FAILED entry in `all_items`. Returns the item id.
+    fn make_failed(queue: &BenchmarkQueue, exercise: &str) -> String {
+        let item = plain_item(exercise);
+        let id = item.id.clone();
+        queue.add(item);
+        queue.poll_by_id(&id).expect("item dispatched");
+        queue.fail_current(&id);
+        id
+    }
+
+    /// The completed counterpart of [`make_failed`].
+    fn make_completed(queue: &BenchmarkQueue, exercise: &str) -> String {
+        let item = plain_item(exercise);
+        let id = item.id.clone();
+        queue.add(item);
+        queue.poll_by_id(&id).expect("item dispatched");
+        queue.complete_current(&id);
+        id
+    }
+
+    /// `retry_failed` re-queues exactly the FAILED items: each is reset to
+    /// PENDING in place (one `all_items` entry, insertion order preserved),
+    /// a reset clone joins the pending queue exactly once, non-failed items
+    /// are untouched, and the returned items are in `all_items` insertion
+    /// order.
+    #[test]
+    fn retry_failed_requeues_exactly_the_failed_items() {
+        let queue = BenchmarkQueue::new();
+        queue.add(plain_item("pending-1"));
+        let failed_1 = make_failed(&queue, "failed-1");
+        let failed_2 = make_failed(&queue, "failed-2");
+        make_completed(&queue, "completed-1");
+        queue.add(plain_item("pending-2"));
+
+        let requeued = queue.retry_failed();
+
+        assert_eq!(requeued.len(), 2);
+        assert_eq!(requeued[0].id, failed_1, "insertion order");
+        assert_eq!(requeued[1].id, failed_2);
+        for item in &requeued {
+            assert_eq!(item.status, QueueItemStatus::PENDING);
+            assert!(item.session_id.is_none());
+            assert!(item.started_at.is_none());
+            assert!(item.finished_at.is_none());
+        }
+
+        // all_items: the failed entries are PENDING exactly once, in their
+        // original positions; nothing else moved or duplicated.
+        let all = queue.get_all_items();
+        assert_eq!(all.len(), 5);
+        assert_eq!(
+            all.iter().map(|i| i.exercise.as_str()).collect::<Vec<_>>(),
+            vec![
+                "pending-1",
+                "failed-1",
+                "failed-2",
+                "completed-1",
+                "pending-2"
+            ],
+            "insertion order is preserved"
+        );
+        assert_eq!(
+            all.iter().filter(|i| i.id == failed_1).count(),
+            1,
+            "no duplicate all_items entry"
+        );
+        assert_eq!(
+            all.iter().filter(|i| i.id == failed_2).count(),
+            1,
+            "no duplicate all_items entry"
+        );
+        let by_exercise: HashMap<&str, QueueItemStatus> = all
+            .iter()
+            .map(|i| (i.exercise.as_str(), i.status))
+            .collect();
+        assert_eq!(by_exercise["failed-1"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["failed-2"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["pending-1"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["pending-2"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["completed-1"], QueueItemStatus::COMPLETED);
+
+        // inner: the two items that were already pending, then the two reset
+        // clones — each id exactly once. (The guard is scoped: the poll below
+        // re-locks the queue, and std Mutex is not reentrant.)
+        {
+            let data = recover_poisoned(queue.data.lock());
+            assert_eq!(
+                data.inner
+                    .iter()
+                    .map(|i| i.exercise.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["pending-1", "pending-2", "failed-1", "failed-2"]
+            );
+            assert_eq!(data.inner.iter().filter(|i| i.id == failed_1).count(), 1);
+        }
+
+        // The re-queued items execute normally: they are dispatchable again.
+        let polled = queue
+            .poll_by_id(&failed_1)
+            .expect("re-queued item is pollable");
+        assert_eq!(polled.status, QueueItemStatus::RUNNING);
+    }
+
+    /// A stale FAILED clone left in the pending queue by the single-item
+    /// retry bug is dropped when the bulk retry re-queues the same id:
+    /// exactly one (reset, PENDING) entry per id survives in `inner`.
+    #[test]
+    fn retry_failed_drops_the_transient_failed_clone_from_inner() {
+        let queue = BenchmarkQueue::new();
+        let failed_id = make_failed(&queue, "failed-1");
+        // The transient artifact: a FAILED clone sitting in inner.
+        let mut artifact = plain_item("failed-1");
+        artifact.id = failed_id.clone();
+        artifact.status = QueueItemStatus::FAILED;
+        recover_poisoned(queue.data.lock())
+            .inner
+            .push_back(artifact);
+
+        let requeued = queue.retry_failed();
+
+        assert_eq!(requeued.len(), 1);
+        let data = recover_poisoned(queue.data.lock());
+        assert_eq!(
+            data.inner.len(),
+            1,
+            "the artifact is gone, the reset clone stays"
+        );
+        assert_eq!(data.inner[0].id, failed_id);
+        assert_eq!(data.inner[0].status, QueueItemStatus::PENDING);
+    }
+
+    /// `remove_failed` removes exactly the FAILED items from BOTH
+    /// collections (including the transient inner clone artifact) and
+    /// returns the count removed from `all_items`.
+    #[test]
+    fn remove_failed_removes_exactly_the_failed_items() {
+        let queue = BenchmarkQueue::new();
+        queue.add(plain_item("pending-1"));
+        let failed_1 = make_failed(&queue, "failed-1");
+        let failed_2 = make_failed(&queue, "failed-2");
+        make_completed(&queue, "completed-1");
+        queue.add(plain_item("pending-2"));
+        // Transient artifact in inner for one of the failed ids.
+        let mut artifact = plain_item("failed-1");
+        artifact.id = failed_1.clone();
+        artifact.status = QueueItemStatus::FAILED;
+        recover_poisoned(queue.data.lock())
+            .inner
+            .push_back(artifact);
+
+        let removed = queue.remove_failed();
+
+        assert_eq!(removed, 2, "the count is taken from all_items");
+        let all = queue.get_all_items();
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.iter().all(|i| i.status != QueueItemStatus::FAILED),
+            "no FAILED entry survives in all_items"
+        );
+        assert!(!all.iter().any(|i| i.id == failed_1 || i.id == failed_2));
+        let by_exercise: HashMap<&str, QueueItemStatus> = all
+            .iter()
+            .map(|i| (i.exercise.as_str(), i.status))
+            .collect();
+        assert_eq!(by_exercise["pending-1"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["pending-2"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["completed-1"], QueueItemStatus::COMPLETED);
+
+        let data = recover_poisoned(queue.data.lock());
+        assert!(
+            data.inner
+                .iter()
+                .all(|i| i.status != QueueItemStatus::FAILED),
+            "the inner filter catches the transient clone artifact"
+        );
+        assert_eq!(data.inner.len(), 2, "only the two pending items remain");
+    }
+
+    /// Both bulk operations are no-ops on an empty queue and on a queue
+    /// without FAILED items.
+    #[test]
+    fn retry_failed_and_remove_failed_are_noops_without_failed_items() {
+        let queue = BenchmarkQueue::new();
+        assert!(queue.retry_failed().is_empty(), "empty queue");
+        assert_eq!(queue.remove_failed(), 0, "empty queue");
+
+        queue.add(plain_item("pending-1"));
+        make_completed(&queue, "completed-1");
+        assert!(
+            queue.retry_failed().is_empty(),
+            "nothing to re-queue when nothing failed"
+        );
+        assert_eq!(queue.remove_failed(), 0);
+        assert_eq!(queue.get_all_items().len(), 2, "nothing was removed");
+        assert_eq!(queue.get_pending_items().len(), 1);
     }
 }

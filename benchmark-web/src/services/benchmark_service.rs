@@ -448,6 +448,19 @@ impl BenchmarkService {
         self.queue_processor.retry_item(item_id)
     }
 
+    /// Re-queue every failed queue item (any category), regardless of saved
+    /// results — for QA categories this is the queue's own retry path and
+    /// bypasses the scheduler's any-result skip. Returns the re-queued items.
+    pub fn retry_failed_queue_items(&self) -> Vec<BenchmarkQueueItem> {
+        self.queue_processor.retry_failed_queue()
+    }
+
+    /// Remove every failed queue item from the queue view (permanent for the
+    /// queue; result files on disk are untouched). Returns the count removed.
+    pub fn remove_failed_queue_items(&self) -> usize {
+        self.queue_processor.remove_failed_queue()
+    }
+
     /// Get the number of currently active workers.
     pub async fn get_active_worker_count(&self) -> usize {
         self.queue_processor.get_active_worker_count().await

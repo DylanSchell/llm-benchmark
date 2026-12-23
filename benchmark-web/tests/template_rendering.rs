@@ -72,6 +72,13 @@ fn test_dashboard_renders_with_minimal_context() {
     ctx.insert("grading_count", &0);
     ctx.insert("grading_width", &"0.0");
     ctx.insert("quick_bench", &false);
+    // Pagination/filter context (the handler inserts these from the shared
+    // paginate_queue helper): an empty queue is one page of zero items.
+    ctx.insert("queue_page", &1usize);
+    ctx.insert("queue_per_page", &50usize);
+    ctx.insert("queue_total", &0usize);
+    ctx.insert("queue_total_pages", &0usize);
+    ctx.insert("queue_status", &"PENDING");
 
     let result = engine.tera.render("dashboard.tera", &ctx);
     assert!(
@@ -146,6 +153,13 @@ fn test_dashboard_renders_grading_session_and_item() {
     ctx.insert("grading_width", &"0.0");
     ctx.insert("grading_active", &2usize);
     ctx.insert("quick_bench", &false);
+    // Pagination/filter context: one GRADING item is a single-item page of
+    // the GRADING filter.
+    ctx.insert("queue_page", &1usize);
+    ctx.insert("queue_per_page", &50usize);
+    ctx.insert("queue_total", &1usize);
+    ctx.insert("queue_total_pages", &1usize);
+    ctx.insert("queue_status", &"GRADING");
 
     let rendered = engine.tera.render("dashboard.tera", &ctx);
     assert!(

@@ -1189,6 +1189,26 @@ impl QueueProcessor {
         self.queue.retry_item(item_id)
     }
 
+    /// Re-queue every failed item (any category) — see
+    /// [`BenchmarkQueue::retry_failed`]. Returns the re-queued items.
+    pub fn retry_failed_queue(&self) -> Vec<BenchmarkQueueItem> {
+        self.queue.retry_failed()
+    }
+
+    /// Remove every failed item from the queue view — see
+    /// [`BenchmarkQueue::remove_failed`]. Returns the number removed.
+    pub fn remove_failed_queue(&self) -> usize {
+        self.queue.remove_failed()
+    }
+
+    /// Test-only accessor for the underlying queue. Used by the route tests to
+    /// arrange queue states no public API produces (e.g. FAILED items);
+    /// nothing outside the crate's tests can reach it.
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &BenchmarkQueue {
+        &self.queue
+    }
+
     /// Gracefully shut down the queue processor.
     pub async fn shutdown(&self) {
         info!("Shutting down queue processor...");

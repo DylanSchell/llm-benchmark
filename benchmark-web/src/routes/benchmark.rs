@@ -1,6 +1,7 @@
 //! Benchmark routes - mirrors Java BenchmarkController.java
 //! Handles starting, monitoring, and canceling benchmark runs.
 
+use super::queue::{canonical_status_filter, paginate_queue};
 use super::{AppState, TemplateEngine};
 use axum::extract::{Path, Query};
 use axum::response::sse::{Event, KeepAlive};
@@ -20,6 +21,31 @@ use std::collections::HashMap;
 pub struct QuickParam {
     pub quick: Option<bool>,
     pub complete: Option<bool>,
+}
+
+/// Dashboard query params: the existing quick/complete toggles plus the
+/// queue view's page/per_page/status. The status default (PENDING) is a
+/// UI-only choice applied in the handler — the JSON API default (no params)
+/// stays "all items".
+#[derive(Debug, Deserialize)]
+pub struct DashboardQueryParam {
+    pub quick: Option<bool>,
+    pub complete: Option<bool>,
+    /// 1-based page number for the queue table; absent/0 clamps to 1.
+    #[serde(
+        default,
+        deserialize_with = "crate::routes::queue::deserialize_lenient_usize"
+    )]
+    pub page: Option<usize>,
+    /// Items per page for the queue table; outside 1..=500 clamps to 50.
+    #[serde(
+        default,
+        deserialize_with = "crate::routes::queue::deserialize_lenient_usize"
+    )]
+    pub per_page: Option<usize>,
+    /// Queue status filter — exact SCREAMING_CASE; unknown values mean no
+    /// filter (all items).
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,7 +86,7 @@ pub struct ActiveSessionsResponse {
 pub async fn dashboard(
     Extension(state): Extension<AppState>,
     Extension(templates): Extension<TemplateEngine>,
-    Query(params): Query<QuickParam>,
+    Query(params): Query<DashboardQueryParam>,
 ) -> impl IntoResponse {
     let quick_only = params.quick.is_some_and(|q| q);
     let stats = state
@@ -156,8 +182,23 @@ pub async fn dashboard(
         );
     }
 
-    // Convert queue items to a simpler format for the template
-    let queue_items_simple: Vec<_> = queue_items.iter().map(queue_item_to_json).collect();
+    // Convert the queue view to a simpler format for the template: one page
+    // of the status-filtered list, in insertion order, through the same
+    // helper the JSON API uses so the two views cannot diverge. The initial
+    // render defaults to the PENDING filter (a UI-only choice; the API
+    // default stays "all items"). The per-status counts above stay GLOBAL.
+    let status_param = params
+        .status
+        .clone()
+        .unwrap_or_else(|| "PENDING".to_string());
+    let queue_page = paginate_queue(
+        &queue_items,
+        Some(&status_param),
+        params.page,
+        params.per_page,
+    );
+    let queue_status = canonical_status_filter(Some(&status_param));
+    let queue_items_simple: Vec<_> = queue_page.items.iter().map(queue_item_to_json).collect();
 
     // Convert active sessions to a simpler format
     let active_sessions_simple: Vec<_> = active_sessions
@@ -185,6 +226,11 @@ pub async fn dashboard(
     ctx.insert("grading_active", &state.service.grading_active_count());
     ctx.insert("active_sessions", &active_sessions_simple);
     ctx.insert("queue_items", &queue_items_simple);
+    ctx.insert("queue_page", &queue_page.page);
+    ctx.insert("queue_per_page", &queue_page.per_page);
+    ctx.insert("queue_total", &queue_page.total);
+    ctx.insert("queue_total_pages", &queue_page.total_pages);
+    ctx.insert("queue_status", &queue_status);
     ctx.insert("running_count", &running_count);
     ctx.insert("pending_count", &pending_count);
     ctx.insert("completed_count", &completed_count);
@@ -563,6 +609,21 @@ mod tests {
         ctx.insert("active_runs", &0);
         ctx.insert("active_sessions", &Vec::<serde_json::Value>::new());
         ctx.insert("queue_items", &queue_items);
+        // Pagination/filter context (the handler inserts these from the
+        // shared paginate_queue helper; the test items are all PENDING, so
+        // the PENDING filter and a single page mirror a real render).
+        ctx.insert("queue_page", &1usize);
+        ctx.insert("queue_per_page", &50usize);
+        ctx.insert("queue_total", &queue_items.len());
+        ctx.insert(
+            "queue_total_pages",
+            &if queue_items.is_empty() {
+                0usize
+            } else {
+                1usize
+            },
+        );
+        ctx.insert("queue_status", &"PENDING");
         ctx.insert("running_count", &0);
         ctx.insert("pending_count", &0);
         ctx.insert("completed_count", &0);
