@@ -1,0 +1,25 @@
+version: 1
+mirror:
+  base_url: https://forgejo.schell.io/api/packages/dylan/generic
+bundles:
+  exercism:
+    package: llm-benchmark-corpus-exercism
+    version: 1-ee7b3c5959f0088b
+    artifact: exercises-bundle.tar.zst
+    sha256: 3181c3dc0a5cf3dd6e91275d451ad4818fe036a60721d56604c9dbbe68e1bbca
+    bytes: 676834
+    content_lock: exercises.lock.yaml
+  qa:
+    package: llm-benchmark-corpus-qa
+    version: 1-7c41e8fc1a0568b5
+    artifact: qa-bundle.tar.zst
+    sha256: 9af01af5ba990ca5f31926aa3406a2326d8588c3072ebee30221114d28a54920
+    bytes: 2297711
+    content_lock: qa.lock.yaml
+  swebench:
+    package: llm-benchmark-corpus-swebench
+    version: 1-fb22894ada34b369
+    artifact: sweb-bundle.tar.zst
+    sha256: c1288535beeb166dc5332ef271ec3b1b0fd119a0850f3a12fd1b1305826a92c4
+    bytes: 529738
+    content_lock: swe-bench.lock.yaml

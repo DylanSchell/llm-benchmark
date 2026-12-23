@@ -20,14 +20,23 @@
 //! visible in `ps` output to every other process on the machine, and it is
 //! never written to a log line or an error message.
 //!
-//! ## What is NOT verified
+//! ## Re-publishing
 //!
-//! Whether re-uploading an already-existing version returns `201` or an error
-//! is unknown, and cannot be determined without touching the registry. The code
-//! treats any non-2xx as failure and surfaces the body, so a collision will be
-//! loud rather than silent — but it is not yet known to be idempotent.
+//! Measured 2026-12-23 against the live registry: re-uploading an existing
+//! version returns **409 `package file already exists`**, so the operation is
+//! not idempotent by default. Treating that as a hard failure would make a
+//! retry impossible — `publish` walks the lock in order and aborts on the first
+//! error, so a partially-complete run could never finish. A 409 therefore
+//! counts as "already present".
+//!
+//! It does not count as "already present" on trust. A 409 says a file exists,
+//! not that it holds these bytes, and the registry publishes no digest without
+//! a download — so the existing copy is fetched and its sha256 compared. A
+//! mismatch is a hard error: the version is derived from the inputs, so two
+//! different inputs producing one version is a real collision and must never
+//! pass quietly. Re-running `publish` is therefore safe and still verifies.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,19 +108,37 @@ pub fn run(request: Request<'_>) -> Result<()> {
     }
 
     let token = resolve_token(request.token_env)?;
+    let mut uploaded = 0;
+    let mut skipped = 0;
     for (key, bundle, artifact) in &prepared {
-        upload(
+        let outcome = upload(
             &lock.mirror.base_url,
             &bundle.package,
             &bundle.version,
             &bundle.artifact,
             artifact,
+            &bundle.sha256,
             &token,
         )
         .with_context(|| format!("uploading `{key}`"))?;
-        println!("  uploaded {key} @ {}", bundle.version);
+        match outcome {
+            UploadOutcome::Uploaded => {
+                uploaded += 1;
+                println!("  uploaded {key} @ {}", bundle.version);
+            }
+            UploadOutcome::AlreadyPresent => {
+                skipped += 1;
+                println!(
+                    "  already present {key} @ {} (digest verified, nothing written)",
+                    bundle.version
+                );
+            }
+        }
     }
-    println!("\nPublished {} package(s).", prepared.len());
+    println!(
+        "\n{uploaded} uploaded, {skipped} already present (of {}).",
+        prepared.len()
+    );
     Ok(())
 }
 
@@ -303,6 +330,41 @@ fn escape_config_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Build the curl argument vector.
+///
+/// Extracted from `curl` so the flags are unit-testable. That gap is not
+/// theoretical: the first real upload failed with `curl: option --file: is
+/// unknown`, because `-F`'s long form is `--form` and there is no `--file` at
+/// all. A dry run validates digests but cannot exercise HTTP mechanics, so the
+/// only thing standing between a typo here and a broken publish is a test.
+fn curl_args(method: &str, url: &str, file: Option<&Path>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--config".to_string(),
+        "-".to_string(),
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--request".to_string(),
+        method.to_string(),
+        "--write-out".to_string(),
+        "\n%{http_code}".to_string(),
+        "--max-time".to_string(),
+        "600".to_string(),
+    ];
+
+    if let Some(path) = file {
+        // -F makes curl send multipart/form-data, which the registry requires:
+        // a raw body 500s with "request Content-Type isn't multipart/form-data".
+        // Short form, because that is what was verified against the live
+        // instance; its long form is --form, NOT --file.
+        args.push("-F".to_string());
+        args.push(format!("file=@{}", path.display()));
+    }
+
+    // The URL goes last, after every option.
+    args.push(url.to_string());
+    args
+}
+
 /// Run curl with the auth header supplied on stdin via `--config -`.
 ///
 /// Returns (status, body). The body is kept so a rejection is legible — the
@@ -310,23 +372,7 @@ fn escape_config_value(value: &str) -> String {
 /// explains itself, which would otherwise be thrown away.
 fn curl(method: &str, url: &str, file: Option<&Path>, token: &str) -> Result<(u16, String)> {
     let mut command = Command::new("curl");
-    command
-        .arg("--config")
-        .arg("-")
-        .args(["--silent", "--show-error"])
-        .args(["--request", method])
-        .args(["--write-out", "\n%{http_code}"])
-        .arg("--max-time")
-        .arg("600")
-        .arg(url);
-
-    if let Some(path) = file {
-        // -F makes curl send multipart/form-data, which the registry requires:
-        // a raw body 500s with "request Content-Type isn't multipart/form-data".
-        command
-            .arg("--file")
-            .arg(format!("file=@{}", path.display()));
-    }
+    command.args(curl_args(method, url, file));
 
     let mut child = command
         .stdin(Stdio::piped())
@@ -362,22 +408,112 @@ fn curl(method: &str, url: &str, file: Option<&Path>, token: &str) -> Result<(u1
     Ok((status, body))
 }
 
+/// What an upload attempt amounted to.
+#[derive(Debug, PartialEq, Eq)]
+enum UploadOutcome {
+    /// The bytes were written.
+    Uploaded,
+    /// The version already held these exact bytes; nothing was written.
+    AlreadyPresent,
+}
+
 fn upload(
     base_url: &str,
     package: &str,
     version: &str,
     artifact: &str,
     file: &Path,
+    expected_sha: &str,
     token: &str,
-) -> Result<()> {
+) -> Result<UploadOutcome> {
     let url = registry_url(base_url, package, version, artifact);
     let (status, body) = curl("PUT", &url, Some(file), token)?;
-    if status == 201 || status == 200 {
-        return Ok(());
+    match status {
+        200 | 201 => Ok(UploadOutcome::Uploaded),
+        // Measured 2026-12-23 against the live registry: re-uploading an
+        // existing version returns 409 "package file already exists". Treating
+        // that as a hard error makes a retry impossible — the first family in
+        // the lock fails and the run never reaches the ones still needing an
+        // upload — so it counts as "already there". But 409 only says a file
+        // exists, not that it holds THESE bytes, and the registry offers no
+        // digest without a download. So fetch it and compare. A version is
+        // derived from the inputs, so a mismatch would mean two different
+        // inputs produced the same version, which must never pass quietly.
+        409 => {
+            let matches = verify_remote_digest(&url, expected_sha, token)
+                .context("verifying the copy the registry already holds")?;
+            anyhow::ensure!(
+                matches,
+                "the registry already holds `{artifact}` at {version} but its bytes differ from \
+                 the lock; the version is derived from the inputs, so two different inputs \
+                 produced the same version"
+            );
+            Ok(UploadOutcome::AlreadyPresent)
+        }
+        other => bail!("registry returned {other} for PUT {url}: {}", body.trim()),
     }
-    // 409 here would mean "already exists", but that is a guess: the exact
-    // behaviour was never verified and cannot be probed without publishing.
-    bail!("registry returned {status} for PUT {url}: {}", body.trim())
+}
+
+/// Download `url` and report whether its sha256 is `expected`.
+fn verify_remote_digest(url: &str, expected: &str, token: &str) -> Result<bool> {
+    let dir = std::env::temp_dir().join(format!("dataset-collect-verify-{}", std::process::id()));
+    fs::create_dir_all(&dir).context("creating a scratch directory for the digest check")?;
+    let dest = dir.join("remote-artifact");
+
+    let status = curl_download(url, &dest, token)?;
+    // A status we cannot read is not a pass: without the bytes there is no
+    // basis for calling the collision benign.
+    let verified = if status == 200 {
+        sha256_file(&dest)? == expected
+    } else {
+        bail!("the registry returned {status} when fetching the existing artifact to verify it");
+    };
+    let _ = fs::remove_file(&dest);
+    let _ = fs::remove_dir(&dir);
+    Ok(verified)
+}
+
+/// GET `url` into `dest`, returning the HTTP status.
+fn curl_download(url: &str, dest: &Path, token: &str) -> Result<u16> {
+    let mut command = Command::new("curl");
+    command
+        .arg("--config")
+        .arg("-")
+        .args(["--silent", "--show-error"])
+        .arg("--max-time")
+        .arg("600")
+        .arg("--output")
+        .arg(dest)
+        .arg("--write-out")
+        .arg("%{http_code}")
+        .arg(url);
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning curl")?;
+    let header = format!(
+        "header = \"Authorization: token {}\"\n",
+        config_escape(token).context("refusing to build an auth header from an unsafe token")?
+    );
+    child
+        .stdin
+        .take()
+        .context("curl stdin was not piped")?
+        .write_all(header.as_bytes())
+        .context("writing the auth header to curl's config")?;
+
+    let output = child.wait_with_output().context("running curl")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("curl failed while fetching {url}: {}", stderr.trim());
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u16>()
+        .with_context(|| format!("parsing the HTTP status from curl for {url}"))
 }
 
 fn delete(url: &str, token: &str) -> Result<()> {
@@ -507,6 +643,78 @@ mod tests {
         assert_eq!(
             config_escape("tok\"en").expect("printable token"),
             "tok\\\"en"
+        );
+    }
+
+    #[test]
+    fn the_upload_uses_multipart_and_never_the_nonexistent_file_option() {
+        // Regression: the first real publish died on `curl: option --file: is
+        // unknown`. -F's long form is --form; --file does not exist in curl.
+        let args = curl_args(
+            "PUT",
+            "https://example.invalid/x",
+            Some(Path::new("/tmp/a.tar.zst")),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains(" -F "), "must send multipart: {joined}");
+        assert!(
+            args.contains(&"file=@/tmp/a.tar.zst".to_string()),
+            "the file spec must be file=@path: {joined}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--file" || a == "--upload-file" || a == "-T"),
+            "--file is not a curl option, and -T sends a raw body which 500s: {joined}"
+        );
+    }
+
+    #[test]
+    fn a_delete_sends_no_file() {
+        let args = curl_args("DELETE", "https://example.invalid/x", None);
+        assert!(
+            !args.iter().any(|a| a == "-F"),
+            "DELETE carries no body: {args:?}"
+        );
+    }
+
+    #[test]
+    fn the_url_is_always_the_final_argument() {
+        // Anything after it would be read as another URL or as an option.
+        let with_file = curl_args(
+            "PUT",
+            "https://example.invalid/x",
+            Some(Path::new("/tmp/a")),
+        );
+        let without = curl_args("DELETE", "https://example.invalid/x", None);
+        assert_eq!(
+            with_file.last().map(String::as_str),
+            Some("https://example.invalid/x")
+        );
+        assert_eq!(
+            without.last().map(String::as_str),
+            Some("https://example.invalid/x")
+        );
+    }
+
+    #[test]
+    fn no_credential_ever_appears_in_the_arguments() {
+        // The token travels on stdin via --config. If it reached argv, `ps`
+        // would expose it to every other process on the machine.
+        let args = curl_args(
+            "PUT",
+            "https://example.invalid/x",
+            Some(Path::new("/tmp/a")),
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("Authorization") || a.contains("token")),
+            "no credential may appear in argv: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "--config" && w[1] == "-"),
+            "the header must come from stdin"
         );
     }
 
