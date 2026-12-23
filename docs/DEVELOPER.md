@@ -653,7 +653,10 @@ is a separate path through Forgejo and Flux:
    ("Not allowed to push to protected branch main").
 2. Push the branch and open the PR via the Forgejo API using the owner PAT (Vault path and helper:
    `~/.pi/agent/credentials/forgejo.md`).
-3. Wait for PR CI (`.forgejo/workflows/ci.yml` triggers on `pull_request`).
+3. Wait for PR CI (`.forgejo/workflows/ci.yml` triggers on `pull_request`). Docs-only PRs
+   (AGENTS.md, README.md, CHANGELOG.md, LICENSE, `docs/**`, `.agents/**`) are skipped by a
+   `paths-ignore` denylist — expected, not a stuck pipeline; any PR touching code runs the
+   full gate.
 4. Merge via the API as admin with body `{"Do":"merge","force_merge":true,
    "delete_branch_after_merge":true}`. The field is snake_case `force_merge` — a capitalized
    `ForceMerge` is silently ignored and the merge fails with "Does not have enough approvals"
