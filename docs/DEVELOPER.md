@@ -629,14 +629,16 @@ and it lives in `Cargo.toml`. Cutting one:
    ```
 
    `./build.sh docker-verify` tells you whether this is needed.
-4. Tag the same number and push. That is the release:
+4. Tag the same number and push to `origin`. That is the release:
 
    ```bash
    git tag "v$(bash -c '. ./build.sh >/dev/null 2>&1; runner_version')"
-   git push github main --follow-tags
+   git push origin main --follow-tags
    ```
 
-   The tag starts `.github/workflows/build.yml`, which builds and tests every platform
+   The Forgejo→GitHub push mirror propagates the tag within seconds — no direct `github`
+   push needed. The tag then starts `.github/workflows/build.yml` on the mirror, which
+   builds and tests every platform
    (`linux/{x64,arm64}` and `macos/{arm64,x64}`) and attaches the tarballs plus `SHA256SUMS` to a
    GitHub Release. It refuses to publish if the tag disagrees with `Cargo.toml`.
 
