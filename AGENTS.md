@@ -118,6 +118,10 @@ diagnostics from worker tasks so they survive parallel processing.
 - The user's reported symptom is the acceptance criterion: reproduce with their exact URL and
   steps (empty query params included), fix, re-verify end-to-end. Incidental bugs found along
   the way are reported separately, never presented as "the fix".
+- File a bug in the Forgejo issue tracker (`dylan/llm-benchmark`; auth via
+  `~/.pi/agent/credentials/forgejo.md`) for every pre-existing bug encountered, even when it is
+  outside the current change's scope. Filing is pre-authorized by this rule; cite every issue
+  number/URL in the final report.
 - When a fix does not change observed behavior, stop and re-trace the real call path and the
   actual data files; never offer speculative explanations as conclusions.
 
