@@ -1,9 +1,13 @@
 //! Build script for the embedded SWE-bench Lite bundle.
 //!
-//! Pipeline: fetch the pinned task repo → stage each selected instance's runtime assets
+//! Pipeline: prefer the pre-produced bundle archive (`target/sweb-bundle.tar.zst`,
+//! produced by `tools/dataset-collect collect`): unpack it into `target/sweb-bundle`
+//! and verify the tree against the committed `swe-bench.lock.yaml`. When the
+//! archive is absent (the fresh-clone case), fall back to fetching the pinned
+//! task repo → staging each selected instance's runtime assets
 //! (`problem_statement.md`, `eval.sh`, `tests.json`, `gold.patch`) into
-//! `target/sweb-bundle` → refresh `swe-bench.lock.yaml`. The staged tree is embedded by
-//! `rust-embed` through a relative `#[folder]` path.
+//! `target/sweb-bundle` → refreshing `swe-bench.lock.yaml`. The staged tree is
+//! embedded by `rust-embed` through a relative `#[folder]` path.
 //!
 //! Third-party task content is never committed to this repository; it lives in
 //! `target/` and is (re)built when the manifest changes. `cargo clean` removes it.
@@ -43,6 +47,61 @@ fn main() {
 
     let cache_root = repo_root.join("target").join("sweb-cache");
     let staging_root = repo_root.join("target").join("sweb-bundle");
+    let archive_path = repo_root.join("target").join("sweb-bundle.tar.zst");
+
+    // Bundle path: when `tools/dataset-collect collect` has produced the archive,
+    // unpack it and verify the tree against the committed lock instead of
+    // fetching from upstream. The archive watch is emitted only here: a
+    // `rerun-if-changed` pointing at a missing file makes cargo re-run this
+    // script on every build, which would re-run the fetch path on every build
+    // of a fresh clone.
+    if archive_path.is_file() {
+        println!("cargo:rerun-if-changed={}", archive_path.display());
+
+        let report = benchmark_bundle::unpack(&archive_path, &staging_root)
+            .unwrap_or_else(|e| panic!("unpacking {}: {e:#}", archive_path.display()));
+
+        // The lock is NOT regenerated on this path: the bundle path has no fetch
+        // outcome to record the resolved task-repo ref from, and the committed
+        // lock is the record the tree is verified against. Any drift is a hard
+        // error.
+        let lock_path = repo_root.join("swe-bench.lock.yaml");
+        let lock = benchmark_sweb_build::Lock::load(&lock_path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {e:#}", lock_path.display()));
+        let drift = lock.drift(&staging_root).unwrap_or_else(|e| {
+            panic!(
+                "comparing the unpacked tree against {}: {e:#}",
+                lock_path.display()
+            )
+        });
+        if !drift.is_empty() {
+            panic!(
+                "the SWE-bench bundle at {} does not match {}:\n  {}\n\
+                 Re-run `cargo run --manifest-path tools/dataset-collect/Cargo.toml -- collect`, \
+                 or delete the archive to rebuild from upstream.",
+                archive_path.display(),
+                lock_path.display(),
+                drift.join("\n  ")
+            );
+        }
+
+        println!(
+            "cargo:warning=LLM Benchmark: bundle path: unpacked {} files from {} and verified \
+             them against {} (no drift; the lock was not regenerated)",
+            report.files,
+            archive_path.display(),
+            lock_path.display()
+        );
+        return;
+    }
+
+    // Fallback path (the fresh-clone case): fetch and stage from upstream.
+    println!(
+        "cargo:warning=LLM Benchmark: {} is missing; falling back to fetching the pinned \
+         task repo. Run `cargo run --manifest-path tools/dataset-collect/Cargo.toml -- collect` \
+         to produce the archive.",
+        archive_path.display()
+    );
 
     let outcome = benchmark_sweb_build::fetch_tasks(
         &manifest.source,

@@ -295,30 +295,10 @@ pub struct Lock {
 impl Lock {
     /// Generate a lock over the staged tree: `{instance: {file: sha256}}`.
     pub fn generate(staging_root: &Path, source_ref: &str) -> Result<Self> {
-        let mut instances: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for entry in WalkDir::new(staging_root).min_depth(1) {
-            let entry = entry.with_context(|| format!("walking {}", staging_root.display()))?;
-            let rel = entry
-                .path()
-                .strip_prefix(staging_root)
-                .expect("walkdir entries are under staging_root");
-            let mut comps = rel.components();
-            let instance = comps
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                .unwrap_or_default()
-                .to_string();
-            let rest = comps.as_path().to_string_lossy().to_string();
-            if instance.is_empty() || rest.is_empty() || !entry.file_type().is_file() {
-                continue;
-            }
-            let hash = sha256_file(entry.path())?;
-            instances.entry(instance).or_default().insert(rest, hash);
-        }
         Ok(Lock {
             version: 1,
             source_ref: source_ref.to_string(),
-            instances,
+            instances: staged_instance_hashes(staging_root)?,
         })
     }
 
@@ -331,6 +311,81 @@ impl Lock {
             body
         ))
     }
+
+    /// Load a committed lock from disk. Mirrors
+    /// `benchmark_exercises_build::Lock::load` so the bundle path of
+    /// `crates/benchmark-sweb/build.rs` can verify an unpacked tree against
+    /// the committed lock.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading lock {}", path.display()))?;
+        serde_yaml::from_str(&text).with_context(|| format!("parsing lock {}", path.display()))
+    }
+
+    /// Compare this lock against a freshly staged tree; returns differing
+    /// paths. Mirrors `benchmark_exercises_build::Lock::drift`, at instance
+    /// granularity: an instance missing from the tree (or from the lock) is
+    /// reported as a whole, and each file under a shared instance as
+    /// `added`/`modified`/`removed`.
+    pub fn drift(&self, staging_root: &Path) -> Result<Vec<String>> {
+        let actual = staged_instance_hashes(staging_root)?;
+        let mut changed: Vec<String> = Vec::new();
+        for (instance, files) in &actual {
+            match self.instances.get(instance) {
+                None => changed.push(format!("added instance: {instance}")),
+                Some(locked_files) => {
+                    for (file, hash) in files {
+                        match locked_files.get(file) {
+                            Some(locked) if locked == hash => {}
+                            Some(_) => changed.push(format!("modified: {instance}/{file}")),
+                            None => changed.push(format!("added: {instance}/{file}")),
+                        }
+                    }
+                    for file in locked_files.keys() {
+                        if !files.contains_key(file) {
+                            changed.push(format!("removed: {instance}/{file}"));
+                        }
+                    }
+                }
+            }
+        }
+        for instance in self.instances.keys() {
+            if !actual.contains_key(instance) {
+                changed.push(format!("removed instance: {instance}"));
+            }
+        }
+        changed.sort();
+        Ok(changed)
+    }
+}
+
+/// Per-file hashes of the staged tree grouped by instance:
+/// `{instance: {file: sha256}}`. Shared by [`Lock::generate`] and
+/// [`Lock::drift`] so both see the tree identically.
+fn staged_instance_hashes(
+    staging_root: &Path,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let mut instances: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for entry in WalkDir::new(staging_root).min_depth(1) {
+        let entry = entry.with_context(|| format!("walking {}", staging_root.display()))?;
+        let rel = entry
+            .path()
+            .strip_prefix(staging_root)
+            .expect("walkdir entries are under staging_root");
+        let mut comps = rel.components();
+        let instance = comps
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or_default()
+            .to_string();
+        let rest = comps.as_path().to_string_lossy().to_string();
+        if instance.is_empty() || rest.is_empty() || !entry.file_type().is_file() {
+            continue;
+        }
+        let hash = sha256_file(entry.path())?;
+        instances.entry(instance).or_default().insert(rest, hash);
+    }
+    Ok(instances)
 }
 
 #[cfg(test)]
@@ -435,6 +490,53 @@ mod tests {
         let parsed: Lock = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(parsed.source_ref, "deadbeef");
         assert_eq!(parsed.instances.get("foo__bar-1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lock_load_round_trips_and_drift_detects_tree_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let inst = staging.join("foo__bar-1");
+        fs::create_dir_all(&inst).unwrap();
+        for f in [
+            "problem_statement.md",
+            "eval.sh",
+            "tests.json",
+            "gold.patch",
+        ] {
+            fs::write(inst.join(f), format!("content of {f}")).unwrap();
+        }
+
+        let lock = Lock::generate(&staging, "abc123").unwrap();
+        assert_eq!(lock.instances.len(), 1);
+        assert_eq!(lock.instances["foo__bar-1"].len(), 4);
+        assert!(lock.drift(&staging).unwrap().is_empty());
+
+        let path = tmp.path().join("swe-bench.lock.yaml");
+        fs::write(&path, lock.to_yaml().unwrap()).unwrap();
+        let reloaded = Lock::load(&path).unwrap();
+        assert_eq!(reloaded.instances, lock.instances);
+        assert_eq!(reloaded.source_ref, "abc123");
+        assert!(reloaded.drift(&staging).unwrap().is_empty());
+
+        // Modify one file, remove another, add a third, and add a whole new
+        // instance: drift must report every kind of change.
+        fs::write(inst.join("eval.sh"), "changed").unwrap();
+        fs::remove_file(inst.join("tests.json")).unwrap();
+        fs::write(inst.join("extra.txt"), "x").unwrap();
+        fs::create_dir_all(staging.join("bar__baz-2")).unwrap();
+        fs::write(staging.join("bar__baz-2").join("eval.sh"), "eval").unwrap();
+        let drift = reloaded.drift(&staging).unwrap();
+        assert_eq!(
+            drift,
+            vec![
+                "added instance: bar__baz-2".to_string(),
+                "added: foo__bar-1/extra.txt".to_string(),
+                "modified: foo__bar-1/eval.sh".to_string(),
+                "removed: foo__bar-1/tests.json".to_string(),
+            ],
+            "{drift:?}"
+        );
     }
 
     #[test]

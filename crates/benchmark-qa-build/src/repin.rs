@@ -4,12 +4,17 @@
 //! verify layer-1 pins, decrypt/convert, verify layer-2 pins. Every failure
 //! is a hard error with a re-pin instruction; nothing here rewrites the lock.
 //!
+//! [`verify_bundle_tree`] is the bundle path's counterpart: it verifies an
+//! already-unpacked `target/qa-bundle` tree against the lock's layer-2 pins
+//! without touching the network or the upstream artifacts. See its docs for
+//! what the bundle path can and cannot verify.
+//!
 //! [`repin`] is the only sanctioned lock writer: it re-runs the pipeline over
 //! the pinned inputs, refreshes the derived tallies (counts/groups) from the
 //! verified conversion, and rewrites the lock deterministically. Re-running
 //! it over unchanged inputs is byte-identical.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -62,6 +67,123 @@ pub fn stage_dataset(
              benchmark-qa-build before pinning it in qa.lock.yaml"
         ),
     }
+}
+
+/// Verify a pre-produced bundle tree (the unpacked `target/qa-bundle`) against
+/// the layer-2 pins of a loaded `qa.lock.yaml`. This is the drift gate of the
+/// bundle path in `crates/benchmark-qa/build.rs`: the counterpart of the
+/// per-dataset pin verification [`stage_dataset`] performs on the
+/// fetch/convert path.
+///
+/// What the bundle path can and cannot verify, stated plainly:
+/// * **Can**: every file the bundle embeds is checked against its layer-2
+///   sha256 pin, and any file in the tree that is not a pinned bundle file is
+///   an error — so the embedded tree is exactly the pinned question set.
+/// * **Cannot**: the layer-1 artifact pins (upstream downloads), the
+///   decrypted GPQA CSV (a cache artifact that is never embedded) and
+///   MMLU-Pro's validation-parquet byte count describe upstream inputs that
+///   never enter the bundle. Verifying those needs the sourcing pipeline and
+///   belongs to the scheduled `collect --verify` job (spec §9 step 6).
+pub fn verify_bundle_tree(lock: &QaLock, bundle_root: &Path) -> Result<()> {
+    // The files each dataset contributes to the bundle, keyed by
+    // bundle-root-relative path and paired with the label `stage_dataset`
+    // verifies them under. Mirrors the bundle writes in the `stage_*`
+    // functions below, so the bundle path and the fetch path agree on what
+    // the tree must contain.
+    let mut pinned: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (name, entry) in &lock.datasets {
+        match name.as_str() {
+            gpqa::DATASET => {
+                let jsonl = gpqa::staged_pin(entry, "jsonl")?;
+                pinned.insert(
+                    format!("{}/{}", gpqa::DATASET, gpqa::JSONL_STAGE_NAME),
+                    ("gpqa converted JSONL".to_string(), jsonl.sha256.clone()),
+                );
+            }
+            mmlupro::DATASET => {
+                let test = mmlupro::staged_pin(entry, "test_jsonl")?;
+                pinned.insert(
+                    format!("{}/{}", mmlupro::DATASET, mmlupro::TEST_JSONL_NAME),
+                    ("mmlupro test JSONL".to_string(), test.sha256.clone()),
+                );
+                let validation = mmlupro::staged_pin(entry, "validation_jsonl")?;
+                pinned.insert(
+                    format!("{}/{}", mmlupro::DATASET, mmlupro::VALIDATION_JSONL_NAME),
+                    (
+                        "mmlupro validation JSONL".to_string(),
+                        validation.sha256.clone(),
+                    ),
+                );
+            }
+            aime::DATASET => {
+                let jsonl = aime::staged_pin(entry, "jsonl")?;
+                pinned.insert(
+                    format!("{}/{}", aime::DATASET, aime::JSONL_STAGE_NAME),
+                    ("aime converted JSONL".to_string(), jsonl.sha256.clone()),
+                );
+            }
+            other => bail!(
+                "no bundle verification is registered for dataset `{other}`; add one in \
+                 benchmark-qa-build before pinning it in qa.lock.yaml"
+            ),
+        }
+    }
+
+    // Structural check first: the tree must contain exactly the pinned files.
+    // An archive that smuggles in extras would otherwise embed them silently.
+    let actual = bundle_files(bundle_root)?;
+    let mut problems: Vec<String> = Vec::new();
+    for path in &actual {
+        if !pinned.contains_key(path) {
+            problems.push(format!("unexpected file in the bundle tree: {path}"));
+        }
+    }
+    for path in pinned.keys() {
+        if !actual.contains(path) {
+            problems.push(format!("missing pinned bundle file: {path}"));
+        }
+    }
+    if !problems.is_empty() {
+        problems.sort();
+        bail!(
+            "the QA bundle tree does not match the lock's bundle file set:\n  {}",
+            problems.join("\n  ")
+        );
+    }
+
+    // Content check: every pinned file against its layer-2 sha256. Fail-fast
+    // with the standard drift message (which carries the re-pin instruction),
+    // matching `stage_dataset`.
+    for (path, (label, expected)) in &pinned {
+        verify_sha256(&bundle_root.join(path), expected, label)?;
+    }
+    Ok(())
+}
+
+/// Slash-separated relative paths of every regular file under `root`,
+/// recursively. The bundle tree is regular files only —
+/// `benchmark_bundle::unpack` rejects anything else — so a plain `read_dir`
+/// recursion is enough; no symlink or special-file handling is needed.
+fn bundle_files(root: &Path) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    collect_bundle_files(root, root, &mut files)?;
+    Ok(files)
+}
+
+fn collect_bundle_files(root: &Path, dir: &Path, files: &mut BTreeSet<String>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading an entry of {}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_bundle_files(root, &path, files)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("{} is not under {}", path.display(), root.display()))?;
+            files.insert(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
 }
 
 fn stage_gpqa(
@@ -415,4 +537,192 @@ pub fn repin(opts: &RepinOptions) -> Result<()> {
     // wrote is by construction current.
     let _ = LOCK_VERSION;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock::{ArtifactLock, LicenseLock, SourceLock, StagedFile};
+
+    const GPQA_BYTES: &[u8] = b"{\"question\": \"gpqa\"}\n";
+    const MMLUPRO_TEST_BYTES: &[u8] = b"{\"question\": \"mmlupro-test\"}\n";
+    const MMLUPRO_VAL_BYTES: &[u8] = b"{\"question\": \"mmlupro-validation\"}\n";
+    const AIME_BYTES: &[u8] = b"{\"question\": \"aime\"}\n";
+
+    /// A minimal lock entry carrying only the staged pins the bundle path
+    /// reads: (stage name, file name, sha256).
+    fn entry(staged: &[(&str, &str, &str)]) -> DatasetLock {
+        DatasetLock {
+            source: SourceLock {
+                repo: "https://example.invalid/repo".to_string(),
+                revision: "abc123".to_string(),
+            },
+            artifact: ArtifactLock {
+                path: "artifact.bin".to_string(),
+                sha256: "0".repeat(64),
+                bytes: 1,
+            },
+            staged: staged
+                .iter()
+                .map(|(stage, path, sha256)| {
+                    (
+                        (*stage).to_string(),
+                        StagedFile {
+                            path: (*path).to_string(),
+                            sha256: (*sha256).to_string(),
+                        },
+                    )
+                })
+                .collect(),
+            counts: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            license: LicenseLock {
+                code: "MIT".to_string(),
+                data: "MIT".to_string(),
+                attribution: "test fixture".to_string(),
+            },
+            id_scheme: "{name}-{nnn}".to_string(),
+            converter: None,
+        }
+    }
+
+    /// A lock over all three registered datasets, pinning whatever sha256 the
+    /// caller supplies for each bundle file.
+    fn test_lock(gpqa: &str, test: &str, validation: &str, aime: &str) -> QaLock {
+        let mut datasets = BTreeMap::new();
+        datasets.insert(
+            gpqa::DATASET.to_string(),
+            entry(&[("jsonl", gpqa::JSONL_STAGE_NAME, gpqa)]),
+        );
+        datasets.insert(
+            mmlupro::DATASET.to_string(),
+            entry(&[
+                ("test_jsonl", mmlupro::TEST_JSONL_NAME, test),
+                (
+                    "validation_jsonl",
+                    mmlupro::VALIDATION_JSONL_NAME,
+                    validation,
+                ),
+            ]),
+        );
+        datasets.insert(
+            aime::DATASET.to_string(),
+            entry(&[("jsonl", aime::JSONL_STAGE_NAME, aime)]),
+        );
+        QaLock {
+            version: LOCK_VERSION,
+            datasets,
+        }
+    }
+
+    fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// The canonical four-file bundle tree, as `collect` tars it.
+    fn write_canonical_bundle(root: &Path) {
+        write_file(
+            root,
+            &format!("{}/{}", gpqa::DATASET, gpqa::JSONL_STAGE_NAME),
+            GPQA_BYTES,
+        );
+        write_file(
+            root,
+            &format!("{}/{}", mmlupro::DATASET, mmlupro::TEST_JSONL_NAME),
+            MMLUPRO_TEST_BYTES,
+        );
+        write_file(
+            root,
+            &format!("{}/{}", mmlupro::DATASET, mmlupro::VALIDATION_JSONL_NAME),
+            MMLUPRO_VAL_BYTES,
+        );
+        write_file(
+            root,
+            &format!("{}/{}", aime::DATASET, aime::JSONL_STAGE_NAME),
+            AIME_BYTES,
+        );
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        crate::verify::sha256_hex(bytes)
+    }
+
+    fn canonical_lock() -> QaLock {
+        test_lock(
+            &sha(GPQA_BYTES),
+            &sha(MMLUPRO_TEST_BYTES),
+            &sha(MMLUPRO_VAL_BYTES),
+            &sha(AIME_BYTES),
+        )
+    }
+
+    #[test]
+    fn verify_bundle_tree_accepts_the_exact_pinned_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("qa-bundle");
+        write_canonical_bundle(&bundle);
+        verify_bundle_tree(&canonical_lock(), &bundle).unwrap();
+    }
+
+    #[test]
+    fn verify_bundle_tree_rejects_tampered_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("qa-bundle");
+        write_canonical_bundle(&bundle);
+        write_file(
+            &bundle,
+            &format!("{}/{}", gpqa::DATASET, gpqa::JSONL_STAGE_NAME),
+            b"{\"question\": \"swapped\"}\n",
+        );
+        let err = verify_bundle_tree(&canonical_lock(), &bundle)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gpqa"), "{err}");
+        assert!(err.contains("expected sha256"), "{err}");
+    }
+
+    #[test]
+    fn verify_bundle_tree_rejects_unexpected_and_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("qa-bundle");
+        write_canonical_bundle(&bundle);
+        // An extra file the lock knows nothing about, and a pinned file gone.
+        write_file(&bundle, "gpqa/extra.txt", b"smuggled");
+        fs::remove_file(bundle.join(aime::DATASET).join(aime::JSONL_STAGE_NAME)).unwrap();
+        let err = verify_bundle_tree(&canonical_lock(), &bundle)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unexpected file in the bundle tree: gpqa/extra.txt"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "missing pinned bundle file: {}/{}",
+                aime::DATASET,
+                aime::JSONL_STAGE_NAME
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn verify_bundle_tree_rejects_unregistered_datasets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("qa-bundle");
+        write_canonical_bundle(&bundle);
+        let mut lock = canonical_lock();
+        let mystery_sha = "0".repeat(64);
+        lock.datasets.insert(
+            "mystery".to_string(),
+            entry(&[("jsonl", "mystery.jsonl", &mystery_sha)]),
+        );
+        let err = verify_bundle_tree(&lock, &bundle).unwrap_err().to_string();
+        assert!(
+            err.contains("no bundle verification is registered for dataset `mystery`"),
+            "{err}"
+        );
+    }
 }
