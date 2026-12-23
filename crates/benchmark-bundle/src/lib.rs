@@ -30,6 +30,7 @@
 //! where both the collect tool and the build scripts can read the same
 //! definition.
 
+pub mod fetch;
 pub mod lock;
 
 use std::fs::{self, File};

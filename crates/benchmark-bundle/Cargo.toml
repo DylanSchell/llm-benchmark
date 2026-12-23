@@ -17,3 +17,6 @@ zstd = { workspace = true }
 # crate is a build-dependency only.
 serde = { workspace = true }
 serde_yaml = { workspace = true }
+# For verifying the fetched archive against the transport lock. Already in
+# every -build graph that consumes this crate, so no new build weight.
+sha2 = { workspace = true }
