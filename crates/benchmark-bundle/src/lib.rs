@@ -24,6 +24,13 @@
 //! drift gate live with its machinery crate) and stays in the build scripts /
 //! `benchmark-*-build` crates. This crate only turns archive bytes into a
 //! staged tree.
+//!
+//! [`lock`] is the exception to that boundary: the *transport* lock
+//! (`datasets.lock.yaml`) is cross-family by nature, so its schema lives here
+//! where both the collect tool and the build scripts can read the same
+//! definition.
+
+pub mod lock;
 
 use std::fs::{self, File};
 use std::io;

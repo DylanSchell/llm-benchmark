@@ -345,6 +345,8 @@ name = "benchmark-bundle"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_yaml",
  "tar",
  "zstd",
 ]

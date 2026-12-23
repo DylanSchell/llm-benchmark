@@ -19,6 +19,11 @@ publish = false
 # true` inheritance from the root workspace manifest.
 [dependencies]
 anyhow = "1.0"
+  # The transport-lock schema (datasets.lock.yaml) is shared with the build
+  # scripts, so exactly one definition exists. This crate stays excluded from
+  # the root workspace; the path dependency resolves benchmark-bundle's own
+  # `workspace = true` inheritance the same way the -build ones do.
+  benchmark-bundle = { path = "../../crates/benchmark-bundle" }
 clap = { version = "4.5", features = ["derive"] }
 # Already locked transitively (serde_yaml pulls serde + serde_derive); named
 # here as a direct dependency for the derive macro used by the input
