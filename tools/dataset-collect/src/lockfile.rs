@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Schema version of this transport lock.
 pub const LOCK_VERSION: u32 = 1;
@@ -32,7 +32,7 @@ pub const LOCK_VERSION: u32 = 1;
 pub const MIRROR_BASE_URL: &str = "https://forgejo.schell.io/api/packages/dylan/generic";
 
 /// One family's entry.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Bundle {
     /// Package name in the registry.
     pub package: String,
@@ -50,12 +50,12 @@ pub struct Bundle {
     pub content_lock: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Mirror {
     pub base_url: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct DatasetsLock {
     pub version: u32,
     pub mirror: Mirror,
@@ -67,6 +67,12 @@ impl DatasetsLock {
     /// is stable across runs rather than dependent on collection order.
     pub fn to_yaml(&self) -> Result<String> {
         Ok(serde_yaml::to_string(self)?)
+    }
+
+    /// Load a lock. `publish` reads one; the version and digest inside it are
+    /// the authority for what to upload.
+    pub fn from_yaml(text: &str) -> Result<DatasetsLock> {
+        Ok(serde_yaml::from_str(text)?)
     }
 }
 

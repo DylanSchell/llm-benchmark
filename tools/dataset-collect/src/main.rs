@@ -17,11 +17,15 @@
 //! * `collect` — fetch, convert, verify every pin, stage and tar the three
 //!   families, print a reviewable digest/count manifest, and emit the
 //!   `datasets.lock.yaml` transport lock (§3.5) to stdout or to `--lock PATH`.
-//!   It never commits that lock and never rewrites a family lock. `publish` is
-//!   deliberately absent: it needs explicit operator approval.
+//!   It never commits that lock and never rewrites a family lock.
 //! * `verify` — re-derive the three bundles and diff them against the three
 //!   committed locks, reporting drift. It never rewrites a lock and exits
 //!   non-zero on drift.
+//! * `publish` / `unpublish` — move bytes to and from the Forgejo package
+//!   registry. Both are dry runs unless `--execute` is passed, and `publish`
+//!   refuses to upload an artifact whose sha256 is not the one the lock
+//!   records. See `publish.rs` for why the registry's missing listing API makes
+//!   a careful default necessary.
 //!
 //! Offline mode reuses the established per-family environment variables
 //! (`LLM_BENCHMARK_{EXERCISES,SWEB,QA}_OFFLINE`); no new ones are invented.
@@ -29,12 +33,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 mod bundle;
 mod collect;
 mod fingerprint;
 mod lockfile;
+mod publish;
 mod verify;
 
 #[derive(Parser)]
@@ -44,7 +50,8 @@ mod verify;
     about = "Collect and verify the embed-ready dataset bundles",
     long_about = "Thin CLI over the benchmark-*-build crates: `collect` stages and tars the \
 three dataset families and prints a digest/count manifest; `verify` re-derives them and diffs \
-against the committed locks. Neither subcommand rewrites a lock."
+against the committed locks; `publish`/`unpublish` move those bytes to and from the mirror. \
+No subcommand rewrites a lock, and `publish`/`unpublish` are dry runs unless --execute is given."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,19 +82,110 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Upload the bundles described by the transport lock to the mirror.
+    ///
+    /// Dry run unless --execute is given. Each local artifact's sha256 is
+    /// checked against the lock before anything is uploaded, in both modes.
+    Publish {
+        /// Transport lock to read (default: datasets.lock.yaml at the repo root).
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
+
+        /// Publish one family only. Defaults to every family in the lock.
+        #[arg(long, value_name = "NAME")]
+        family: Option<String>,
+
+        /// Actually upload. Without this the command validates and prints its
+        /// plan and touches nothing.
+        #[arg(long)]
+        execute: bool,
+
+        /// Environment variable holding the registry token (default: FORGEJO_TOKEN).
+        #[arg(long, value_name = "NAME", default_value = crate::publish::DEFAULT_TOKEN_ENV)]
+        token_env: String,
+    },
+    /// Delete one published version from the mirror.
+    ///
+    /// Deletion is version-level only: this registry has no package-level
+    /// delete, so reversing an N-version publish takes N calls.
+    Unpublish {
+        #[arg(long)]
+        package: String,
+
+        #[arg(long)]
+        version: String,
+
+        /// Base URL of the registry (default: the one in the transport lock).
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+
+        /// Transport lock to read the base URL from (default: datasets.lock.yaml).
+        #[arg(long, value_name = "PATH")]
+        lock: Option<PathBuf>,
+
+        /// Actually delete. Without this the command prints the URL only.
+        #[arg(long)]
+        execute: bool,
+
+        #[arg(long, value_name = "NAME", default_value = crate::publish::DEFAULT_TOKEN_ENV)]
+        token_env: String,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Collect { offline, lock } => collect::run(offline, lock.as_deref()),
-        Command::Verify { offline } => verify::run(offline),
-    };
-    match result {
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("dataset-collect failed: {err:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Collect { offline, lock } => collect::run(offline, lock.as_deref()),
+        Command::Verify { offline } => verify::run(offline),
+        Command::Publish {
+            lock,
+            family,
+            execute,
+            token_env,
+        } => {
+            let lock_path = lock.unwrap_or_else(|| bundle::repo_root().join("datasets.lock.yaml"));
+            publish::run(publish::Request {
+                lock_path: &lock_path,
+                family: family.as_deref(),
+                execute,
+                token_env: &token_env,
+            })
+        }
+        Command::Unpublish {
+            package,
+            version,
+            base_url,
+            lock,
+            execute,
+            token_env,
+        } => {
+            // Without an explicit --base-url the lock is the authority for what
+            // "the mirror" means, so the two commands cannot disagree about it.
+            let base = unpublish_base(base_url, lock)?;
+            publish::unpublish(&base, &package, &version, execute, &token_env)
+        }
+    }
+}
+
+/// Resolve where "the mirror" means for `unpublish`: an explicit `--base-url`
+/// wins, otherwise the transport lock is the authority.
+fn unpublish_base(base_url: Option<String>, lock: Option<PathBuf>) -> anyhow::Result<String> {
+    if let Some(url) = base_url {
+        return Ok(url);
+    }
+    let lock_path = lock.unwrap_or_else(|| bundle::repo_root().join("datasets.lock.yaml"));
+    Ok(publish::load_lock(&lock_path)
+        .context("reading the transport lock for its base URL")?
+        .mirror
+        .base_url)
 }
