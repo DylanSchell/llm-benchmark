@@ -449,9 +449,12 @@ settled.
    registry, confirmed working on the live instance** (§3.1). Verified by a real upload (201),
    download (200) and delete (204); it is enabled by default and has held data since the 2026-04-18
    install. Release assets remain a fallback, not the plan.
-3. **Should the tarball carry the file modes?** §3.4 assumes yes — tar does natively — which would
-   let the mode sidecar be deleted rather than regenerated. Confirm against `write_mode_manifest`
-   before committing to it.
+3. ~~Should the tarball carry the file modes?~~ **Confirmed 2026-12-23: yes, and losslessly.**
+   Verified by extracting `exercises-bundle.tar.zst` and comparing every mode against the staged
+   tree: all 2 048 files identical, `gradlew` preserved as `-rwxr-xr-x`. So the mode sidecar
+   (`write_mode_manifest`, called from `crates/benchmark-exercises/build.rs:65`) becomes redundant
+   *once `build.rs` consumes the tarball* — that is step 3, not before. It cannot be deleted yet:
+   `rust-embed` embeds contents only, so the sidecar is still load-bearing on the current path.
 4. ~~Compression format.~~ **Resolved 2026-12-23: zstd at a fixed level 6 — the artifacts are
    `.tar.zst`** (§3.4). Converting upstream sources *expands* the data ~3.3× — the staged trees
    total 36.94 MB while the measured upstream fetch is ~11.3 MB (§2) — so an uncompressed mirror
