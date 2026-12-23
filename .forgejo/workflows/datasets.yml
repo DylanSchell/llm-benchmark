@@ -72,11 +72,16 @@ jobs:
 
       # Collect reaches upstream on purpose — this is the one workflow allowed
       # to. Everything else consumes what it publishes.
+      #
+      # The generated lock must sit at the repo root, not /tmp: `publish`
+      # resolves every tarball relative to the lock's own directory, and
+      # collect writes them under target/ — a lock outside the repo cannot
+      # find them.
       - name: Collect the bundles
         run: |
           set -euo pipefail
           cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
-            collect --lock /tmp/datasets.lock.yaml
+            collect --lock datasets.lock.candidate.yaml
 
       # Dry run first: it re-verifies every sha256 against the tarballs on disk
       # without contacting the registry, so a broken digest fails here rather
@@ -87,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
-            publish --lock /tmp/datasets.lock.yaml
+            publish --lock datasets.lock.candidate.yaml
 
       - name: Publish
         env:
@@ -95,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked --manifest-path tools/dataset-collect/Cargo.toml -- \
-            publish --lock /tmp/datasets.lock.yaml --execute
+            publish --lock datasets.lock.candidate.yaml --execute
 
       # The build reads the committed lock, so publishing a new version without
       # updating it would leave every build silently on the previous bytes. The
@@ -105,7 +110,7 @@ jobs:
       - name: Fail if the committed transport lock is now stale
         run: |
           set -euo pipefail
-          if ! diff -u datasets.lock.yaml /tmp/datasets.lock.yaml; then
+          if ! diff -u datasets.lock.yaml datasets.lock.candidate.yaml; then
             echo >&2
             echo "The bundles were published, but datasets.lock.yaml is stale." >&2
             echo "Builds will keep using the previous versions until it is updated:" >&2

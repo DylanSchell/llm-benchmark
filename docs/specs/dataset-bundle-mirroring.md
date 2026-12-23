@@ -1,7 +1,8 @@
 # Dataset bundle mirroring: stop sourcing third-party data on every build
 
-Status: **proposed** — no code yet. Supersedes the performance framing of the first draft of this
-document; the objective is egress, not latency. Requires `docs/adr/0003` (see §8).
+Status: **implemented** — merged via PR #31, 2026-12-23. Supersedes the performance framing of the
+first draft of this document; the objective is egress, not latency. The licensing position (§8) is
+recorded in `docs/adr/0003-mirror-dataset-bundles.md`.
 
 ## 1. Objective
 
@@ -506,8 +507,17 @@ Each step leaves the build green and is independently committable.
    bundles (§8 — decided, not pending).
 6. ~~Add the scheduled `collect --verify` job.~~ **Cancelled by the operator 2026-12-23** (§5):
    nothing in CI ever collects, so drift detection is a hand-run `dataset-collect verify`.
-7. Remove the now-dead dependencies from the app build graph and confirm the arrow cost is gone.
-8. Write `docs/adr/0003`; update the docs in §10.
+7. ~~Remove the now-dead dependencies from the app build graph and confirm the arrow cost is
+   gone.~~ **Dropped 2026-12-23** — the premise did not survive measurement:
+   - the dependencies are not dead: `crates/benchmark-qa/build.rs:127` still calls
+     `repin::stage_dataset` on the fresh-clone fallback path, so the converters stay in the build
+     graph by design;
+   - in a clean `benchmark-qa` build, 23 of 123 crates are the converter family, so removal would
+     not have shrunk the graph by much anyway;
+   - the alternative of moving conversion behind a nested `cargo run` from `build.rs` was tried and
+     deadlocked — the inner cargo inherited the shared `CARGO_TARGET_DIR` — and was killed at 900s.
+8. Write `docs/adr/0003`; update the docs in §10. — `docs/adr/0003-mirror-dataset-bundles.md`
+   written 2026-12-23; the docs sweep (§11) remains.
 
 Steps 2 and 3 are the bulk of the work. Step 5 is where the licensing decision (§8) has to be
 settled.
