@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::bundle::{self, Tarball};
 use crate::{fingerprint, lockfile};
@@ -39,17 +39,62 @@ struct FamilyResult {
     tarball: Tarball,
 }
 
-pub fn run(force_offline: bool, lock_path: Option<&Path>) -> Result<()> {
+/// The three families, in production order. These are the same keys the
+/// transport lock uses, so `--family` and `datasets.lock.yaml` cannot disagree.
+const FAMILIES: [&str; 3] = ["exercism", "swebench", "qa"];
+
+/// Collect the bundles.
+///
+/// `only` restricts the run to one family. It exists because a build script
+/// falling back to upstream needs exactly one family staged: fetching all three
+/// would make the fallback cost more network than the build it rescues.
+pub fn run(force_offline: bool, lock_path: Option<&Path>, only: Option<&str>) -> Result<()> {
     let root = bundle::repo_root();
     let target = root.join("target");
 
-    let families = vec![
-        collect_exercises(&root, &target, force_offline)?,
-        collect_sweb(&root, &target, force_offline)?,
-        collect_qa(&root, &target, force_offline)?,
-    ];
+    if let Some(name) = only {
+        if !FAMILIES.contains(&name) {
+            bail!(
+                "unknown family `{name}`; expected one of: {}",
+                FAMILIES.join(", ")
+            );
+        }
+    }
+
+    // Checked before any work happens. A subset run must not touch the lock, so
+    // there is no reason to spend minutes fetching and then fail.
+    if only.is_some() && lock_path.is_some() {
+        bail!(
+            "--lock writes the whole transport lock, which describes all three families. \
+             Producing it for one family would emit a lock naming only that one and silently \
+             drop the others. Run `collect` without --family to produce a lock."
+        );
+    }
+
+    let selected = |name: &str| only.is_none() || only == Some(name);
+
+    let mut families: Vec<FamilyResult> = Vec::new();
+    if selected("exercism") {
+        families.push(collect_exercises(&root, &target, force_offline)?);
+    }
+    if selected("swebench") {
+        families.push(collect_sweb(&root, &target, force_offline)?);
+    }
+    if selected("qa") {
+        families.push(collect_qa(&root, &target, force_offline)?);
+    }
 
     print_manifest(&root, &families);
+
+    if families.len() < FAMILIES.len() {
+        println!(
+            "\n(collected {} of {} families; the transport lock was not rewritten, because it \
+             describes all three)",
+            families.len(),
+            FAMILIES.len()
+        );
+        return Ok(());
+    }
 
     let lock = build_lock(&families)?;
     match lock_path {

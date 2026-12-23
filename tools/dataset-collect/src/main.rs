@@ -70,9 +70,15 @@ enum Command {
 
         /// Also write the transport lock to this path instead of only printing
         /// it. Nothing here commits it: reviewing and committing
-        /// `datasets.lock.yaml` is a separate act.
+        /// `datasets.lock.yaml` is a separate act. Mutually exclusive with
+        /// `--family`, which cannot produce a complete lock.
         #[arg(long, value_name = "PATH")]
         lock: Option<PathBuf>,
+
+        /// Collect one family only (exercism, swebench or qa). Used by a build
+        /// script that has to fall back to upstream for exactly one family.
+        #[arg(long, value_name = "NAME")]
+        family: Option<String>,
     },
     /// Re-derive the three bundles and diff them against the committed locks.
     /// Reports drift; never rewrites a lock; exits non-zero on drift.
@@ -145,7 +151,11 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
-        Command::Collect { offline, lock } => collect::run(offline, lock.as_deref()),
+        Command::Collect {
+            offline,
+            lock,
+            family,
+        } => collect::run(offline, lock.as_deref(), family.as_deref()),
         Command::Verify { offline } => verify::run(offline),
         Command::Publish {
             lock,
