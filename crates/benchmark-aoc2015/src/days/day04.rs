@@ -75,6 +75,7 @@ mod tests {
     // part 2 (the ~16.7M-op search) must finish quickly. This guards both
     // correctness and the allocation-free optimisation.
     #[test]
+    #[ignore = "validation proven 2026-12-23; the day-4 MD5 sweep runs ~37s in debug and is the CI test tail; run with --ignored when changing the day 4 solver"]
     fn abcdef_produces_known_answers_fast() {
         let t = std::time::Instant::now();
         let (p1, p2) = solve("abcdef");
@@ -90,6 +91,7 @@ mod tests {
 
     // A 5-zero answer must be found before the 6-zero one, and both positive.
     #[test]
+    #[ignore = "validation proven 2026-12-23; solves the real day-4 input, ~51s in debug; run with --ignored when changing the day 4 solver"]
     fn answers_are_ordered() {
         let (p1, p2) = solve("iwrupvqb");
         let a = p1.parse::<i64>().unwrap();

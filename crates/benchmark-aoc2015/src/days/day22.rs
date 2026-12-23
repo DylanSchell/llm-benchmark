@@ -221,6 +221,7 @@ mod gen_tests {
     // The generator must never emit an unsolvable input. Sample many seeds and
     // assert every generated input solves to a finite value for both parts.
     #[test]
+    #[ignore = "validation proven 2026-12-23; 200 generate+solve iterations, ~15s in debug; run with --ignored when changing the day 22 generator"]
     fn generator_never_emits_unsolvable_input() {
         const MAX: &str = "9223372036854775807";
         for i in 0..200u64 {

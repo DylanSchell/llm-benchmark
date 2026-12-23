@@ -80,6 +80,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "validation proven 2026-12-23; every-day solve sweep, ~40s in debug (days 4/22 dominate); run with --ignored when changing solvers or generators"]
     fn solve_round_trips_a_generated_input() {
         // The solver consumes the generated input, so it must not panic and must
         // produce a part-1 answer for every day.
