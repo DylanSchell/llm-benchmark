@@ -290,8 +290,13 @@ jobs:
             "./target/release/${bin}" --help >/dev/null
           done
 
-      - name: Verify exercises.lock.yaml is unchanged
-        # The build re-fetches the pinned tracks and rewrites the lock; a diff means the manifest
+      - name: Verify the dataset locks are unchanged
+        # The build re-fetches the pinned tracks and rewrites the locks; a diff means the manifest
         # and the committed lock disagree. Commit the regenerated lock rather than the manifest
         # change alone (see AGENTS.md).
-        run: git diff --exit-code -- exercises.lock.yaml
+        #
+        # swe-bench.lock.yaml belongs here for the same reason exercises.lock.yaml does:
+        # crates/benchmark-sweb/build.rs regenerates it the same way. qa.lock.yaml is
+        # deliberately absent — the QA build verifies its pins and fails on drift, and only the
+        # explicit `repin` binary rewrites it.
+        run: git diff --exit-code -- exercises.lock.yaml swe-bench.lock.yaml

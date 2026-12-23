@@ -166,10 +166,16 @@ jobs:
             [ "${arch}" = "x86_64" ] || { echo "FAIL: expected x86_64, got ${arch}" >&2; exit 1; }
           fi
 
-      - name: Check the exercise lock is current
-        # build.rs rewrites exercises.lock.yaml when the pinned upstreams drift, so a diff here
-        # means the committed lock no longer matches what exercises.manifest.yaml resolves to.
-        run: git diff --exit-code -- exercises.lock.yaml
+      - name: Check the dataset locks are current
+        # build.rs rewrites these locks when the pinned upstreams drift, so a diff here means the
+        # committed lock no longer matches what the manifest resolves to. Commit the regenerated
+        # lock rather than the manifest change alone (see AGENTS.md).
+        #
+        # swe-bench.lock.yaml belongs here for the same reason exercises.lock.yaml does:
+        # crates/benchmark-sweb/build.rs regenerates it the same way. qa.lock.yaml is
+        # deliberately absent — the QA build verifies its pins and fails on drift, and only the
+        # explicit `repin` binary rewrites it.
+        run: git diff --exit-code -- exercises.lock.yaml swe-bench.lock.yaml
 
       - name: Package
         run: |
