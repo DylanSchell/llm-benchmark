@@ -185,10 +185,10 @@ fn run_gpqa_template_compiles() {
     );
 }
 
-/// The GPQA run form must offer exactly the direct-run choices — model,
-/// optional parallelism, retry — and NOTHING else: no N (the pool is the full
-/// embedded 198), no shots (zero-shot CoT always), no seed (the shuffle is
-/// frozen at build time), no agent, no thinking selector.
+/// The GPQA run form must offer the direct-run choices — model, optional
+/// batch size `n`, optional parallelism, retry — and NOTHING else: no shots
+/// (zero-shot CoT always), no seed (the shuffle is frozen at build time), no
+/// agent, no thinking selector.
 #[test]
 fn run_gpqa_renders_the_direct_run_form() {
     let mut ctx = tera::Context::new();
@@ -220,8 +220,12 @@ fn run_gpqa_renders_the_direct_run_form() {
         !html.contains("198"),
         "no hardcoded pool count in the template"
     );
-    // No N, no shots, no seed: the GPQA form has exactly these fields.
-    assert!(!html.contains(r#"name="n""#), "no N field on the GPQA form");
+    // No shots, no seed: the GPQA form has exactly these fields — plus the
+    // optional batch size.
+    assert!(
+        html.contains(r#"name="n""#),
+        "the optional batch-size field on the GPQA form"
+    );
     assert!(
         !html.contains(r#"name="shots""#),
         "no shots field on the GPQA form"
@@ -318,7 +322,7 @@ async fn schedule_gpqa_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
 
-    let items = service.schedule_gpqa("m".to_string(), false, Some(4));
+    let items = service.schedule_gpqa("m".to_string(), false, Some(4), None);
     let pool = benchmark_qa::gpqa::gpqa_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -353,7 +357,11 @@ async fn schedule_gpqa_schedules_the_full_pool_with_namespace_fields() {
 
 /// The skip rule works through the GPQA namespace: a completed GPQA result
 /// under `direct-{model}/gpqa/` makes the scheduler skip that question
-/// (197 items), and `retry` re-queues it (198). This is the schedule-side
+/// (197 items), and `retry` re-queues it (198). A GRADED-WRONG result
+/// (`success: false`) is skipped the same way — in QA categories a saved
+/// result file means the question was answered (a transport/infra failure
+/// saves nothing), and a wrong answer still counts in the ranking — and
+/// `retry` re-queues it too. This is the schedule-side
 /// proof that the `results/direct-{model}/gpqa/` namespace is the one the
 /// queue reads — the executor-side proof is `gpqa_execution.rs`.
 ///
@@ -370,7 +378,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, true);
-    let skipped = service.schedule_gpqa("m".to_string(), false, None);
+    let skipped = service.schedule_gpqa("m".to_string(), false, None, None);
     assert_eq!(
         skipped.len(),
         pool.len() - 1,
@@ -384,7 +392,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     // A fresh model (nothing completed, nothing queued) gets the full pool.
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
-    let fresh = service.schedule_gpqa("fresh".to_string(), false, None);
+    let fresh = service.schedule_gpqa("fresh".to_string(), false, None, None);
     assert_eq!(
         fresh.len(),
         pool.len(),
@@ -395,10 +403,39 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, true);
-    let retried = service.schedule_gpqa("m".to_string(), true, None);
+    let retried = service.schedule_gpqa("m".to_string(), true, None, None);
     assert_eq!(
         retried.len(),
         pool.len(),
         "retry re-queues the completed question too"
+    );
+
+    // A graded-WRONG result (success = false) is skipped just the same:
+    // in QA categories a saved result file means the question was answered
+    // (a transport/infra failure saves no file), and a wrong answer is a
+    // valid measurement that still counts in the ranking.
+    let results = tempfile::tempdir().expect("tempdir");
+    let service = gpqa_test_service(results.path()).await;
+    write_gpqa_result(results.path(), "m", &q.domain, &q.id, false);
+    let skipped = service.schedule_gpqa("m".to_string(), false, None, None);
+    assert_eq!(
+        skipped.len(),
+        pool.len() - 1,
+        "the graded-wrong question is skipped without retry"
+    );
+    assert!(
+        !skipped.iter().any(|i| i.exercise == q.id),
+        "the graded-wrong question is not queued"
+    );
+
+    // ... and retry re-queues it.
+    let results = tempfile::tempdir().expect("tempdir");
+    let service = gpqa_test_service(results.path()).await;
+    write_gpqa_result(results.path(), "m", &q.domain, &q.id, false);
+    let retried = service.schedule_gpqa("m".to_string(), true, None, None);
+    assert_eq!(
+        retried.len(),
+        pool.len(),
+        "retry re-queues the graded-wrong question too"
     );
 }

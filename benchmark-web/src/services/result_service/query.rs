@@ -545,6 +545,36 @@ impl ResultService {
         }
     }
 
+    /// Check if a result file exists in the given category namespace, regardless
+    /// of its recorded verdict. Category-aware counterpart of the success check
+    /// that parses NO content: path existence alone.
+    ///
+    /// The QA scheduling path ([`crate::services::queue_processor`]'s
+    /// `schedule_qa`) uses it: in QA categories a transport/infra failure saves
+    /// NO result file (the session ends FAILED without saving), so "result file
+    /// exists" means exactly "the question was answered" — a graded-wrong result
+    /// (`success: false`) is a valid QA measurement and still suppresses the
+    /// re-queue unless `retry = true`.
+    pub fn result_file_exists_in_category(
+        &self,
+        exercise_name: &str,
+        agent_name: &str,
+        model: &str,
+        language: &str,
+        category: Category,
+        results_dir: &Path,
+    ) -> bool {
+        let result_path = Self::category_result_path(
+            results_dir,
+            agent_name,
+            model,
+            language,
+            exercise_name,
+            category,
+        );
+        result_path.exists()
+    }
+
     /// Check if a result file exists and was successful (top-level Polyglot namespace).
     pub fn result_file_success(
         &self,
@@ -714,6 +744,81 @@ mod tests {
             Some("UNRESOLVED (F2P 0/1, P2P 69/69)"),
             "the F2P/P2P verdict summary must be readable from disk"
         );
+    }
+
+    /// The QA skip rule's existence check: a graded-wrong result file counts as
+    /// "answered" (exists = true) even though the success check says false; a
+    /// successful file satisfies both; a missing file satisfies neither.
+    #[test]
+    fn existence_check_covers_graded_wrong_results_the_success_check_misses() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        write_result_file(
+            dir,
+            "direct",
+            "m",
+            "physics",
+            "q-wrong",
+            Some("gpqa"),
+            false,
+        );
+        write_result_file(dir, "direct", "m", "physics", "q-right", Some("gpqa"), true);
+        let service = ResultService::empty(dir.to_path_buf());
+
+        // Graded-wrong: the file exists, so the QA skip rule sees it ...
+        assert!(service.result_file_exists_in_category(
+            "q-wrong",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
+        // ... even though the success-based check does not.
+        assert!(!service.result_file_success_in_category(
+            "q-wrong",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
+
+        // Successful: both checks see it.
+        assert!(service.result_file_exists_in_category(
+            "q-right",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
+        assert!(service.result_file_success_in_category(
+            "q-right",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
+
+        // Missing: neither check sees it.
+        assert!(!service.result_file_exists_in_category(
+            "q-missing",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
+        assert!(!service.result_file_success_in_category(
+            "q-missing",
+            "direct",
+            "m",
+            "physics",
+            Category::Gpqa,
+            dir
+        ));
     }
 
     #[test]

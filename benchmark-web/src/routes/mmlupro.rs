@@ -15,13 +15,15 @@
 //!
 //! The run side schedules `Category::MmluPro` queue items that the executor
 //! answers with direct chat-completions calls — no agent, no sandbox. Unlike
-//! MMLU there is no N and no runtime seed: the pool is the full embedded
-//! 12,032 questions by default (the answer letters are frozen in the dataset,
-//! so nothing is drawn or shuffled at run time), with an optional stratified
-//! subset size (`?sample_n=…` query parameter — the CP3 validation enabler;
-//! see [`schedule_mmlupro`]). The form's selectors are the model, the
-//! shots mode (0-shot / 5-shot CoT — the operator decision pre-selects
-//! 5-shot), the per-run parallelism override and retry. See
+//! MMLU there is no runtime seed: the pool is the full embedded 12,032
+//! questions by default (the answer letters are frozen in the dataset, so
+//! nothing is drawn or shuffled at run time), with an optional stratified
+//! subset size — the `sample_n` form field, or the `?sample_n=…` query
+//! parameter kept for API compatibility (the CP3 validation enabler; the
+//! form-body key takes precedence when present; see [`schedule_mmlupro`]).
+//! The form's selectors are the model, the shots mode (0-shot / 5-shot CoT —
+//! the operator decision pre-selects 5-shot), the subset size, the per-run
+//! parallelism override and retry. See
 //! `services::benchmark_executor::BenchmarkExecutor::execute_qa_mmlupro`.
 
 use super::queue::FlexibleForm;
@@ -244,11 +246,13 @@ fn default_mmlupro_shots() -> u8 {
 /// MMLU-Pro run form page: /run/mmlupro.
 ///
 /// No agent or thinking selector: MMLU-Pro runs are direct chat-completions
-/// calls against the model under test. No N and no seed either: the pool is
-/// the full embedded 12,032 questions and the answer letters are frozen in
-/// the dataset (pinned in `qa.lock.yaml`), so the form's selectors are the
-/// model, the shots mode (0-shot / 5-shot CoT, 5 pre-selected) and the
-/// per-run parallelism override.
+/// calls against the model under test. No runtime seed either: the answer
+/// letters are frozen in the dataset (pinned in `qa.lock.yaml`). The pool is
+/// the full embedded 12,032 questions by default, with the optional `sample_n`
+/// batch size (blank = the full pool; a number = a stratified subset across
+/// the 14 categories at a pinned seed). The form's selectors are the model,
+/// the shots mode (0-shot / 5-shot CoT, 5 pre-selected), the subset size and
+/// the per-run parallelism override.
 pub async fn run_mmlupro_form(
     Extension(state): Extension<AppState>,
     Extension(templates): Extension<TemplateEngine>,
@@ -266,13 +270,15 @@ pub async fn run_mmlupro_form(
 
 /// Form payload for `/api/mmlupro/queue/schedule`.
 ///
-/// Deliberately smaller than the MMLU schedule payload: no `n` (the pool is
-/// the full embedded 12,032 unless the optional `sample_n` query parameter
-/// asks for a stratified subset — a query parameter, not a form field, so
-/// the form payload and its template stay untouched) and no `seed`
-/// (MMLU-Pro samples nothing at run time). The one MMLU-family field it
-/// shares is `shots` — and its default is the operator decision, 5-shot CoT
-/// (the form pre-selects 5; an absent field resolves to 5 as well).
+/// Deliberately smaller than the MMLU schedule payload: no `seed`
+/// (MMLU-Pro samples nothing at run time). The optional `sample_n` asks for a
+/// stratified batch size; blank (or absent) schedules the full embedded pool.
+/// The pre-existing `?sample_n=…` QUERY parameter keeps working for API
+/// compatibility: a form-body `sample_n` key — even a blank one — takes
+/// precedence; the query parameter is used only when the body key is absent
+/// (see [`resolve_sample_n`]). The one MMLU-family field this payload shares
+/// is `shots` — and its default is the operator decision, 5-shot CoT (the form
+/// pre-selects 5; an absent field resolves to 5 as well).
 #[derive(Debug, Deserialize)]
 pub struct ScheduleMmluProRequest {
     /// The model under test — the only question-set selector MMLU-Pro has.
@@ -284,6 +290,15 @@ pub struct ScheduleMmluProRequest {
     /// decision the form pre-selects).
     #[serde(default = "default_mmlupro_shots")]
     pub shots: u8,
+    /// Optional stratified batch size: blank (or absent) schedules the FULL
+    /// embedded pool; a whole number `n` schedules a stratified sample of `n`
+    /// questions spanning the 14 categories at a pinned seed (reproducible —
+    /// the same `sample_n` always draws the same subset; `n` above the pool
+    /// size clamps to the pool per the sampler's contract). When this key is
+    /// present in the form body it takes precedence over the `?sample_n=`
+    /// query parameter, even when blank.
+    #[serde(default)]
+    pub sample_n: Option<String>,
     /// Optional per-run concurrency override for this MMLU-Pro batch: blank
     /// (or absent) inherits the global queue parallelism; a number in
     /// `1..=MMLU_MAX_PARALLELISM` runs the batch under its own batch-scoped
@@ -296,21 +311,23 @@ pub struct ScheduleMmluProRequest {
 
 /// Query payload for `/api/mmlupro/queue/schedule`: the optional
 /// stratified-subset size (the CP3 validation enabler), carried as a query
-/// parameter (`?sample_n=50`) so the form payload — and its template — stay
-/// untouched. The value is taken as a string and parsed leniently by
-/// [`parse_sample_n`], so a malformed value gets the endpoint's JSON error
-/// shape instead of an extractor rejection.
+/// parameter (`?sample_n=50`) for API compatibility with the pre-form-field
+/// surface. The form body's own `sample_n` key takes precedence when present;
+/// this query parameter is the fallback (see [`resolve_sample_n`]). The value
+/// is taken as a string and parsed leniently by [`parse_sample_n`], so a
+/// malformed value gets the endpoint's JSON error shape instead of an
+/// extractor rejection.
 #[derive(Debug, Deserialize, Default)]
 pub struct ScheduleMmluProQuery {
     /// Optional stratified subset size: absent (or blank) schedules the FULL
-    /// embedded pool (12,032); a whole number `n` schedules a stratified
-    /// sample of `n` questions spanning the 14 categories (clamped to the
-    /// pool size per the sampler's contract).
+    /// embedded pool; a whole number `n` schedules a stratified sample of `n`
+    /// questions spanning the 14 categories (clamped to the pool size per the
+    /// sampler's contract).
     #[serde(default)]
     pub sample_n: Option<String>,
 }
 
-/// Parse the optional `sample_n` query parameter into a schedule parameter.
+/// Parse the optional `sample_n` value into a schedule parameter.
 ///
 /// Absent or blank → `None` (the FULL embedded pool — the previous
 /// behavior); a whole number → `Some(n)` (the stratified subset; `n` above
@@ -327,6 +344,15 @@ fn parse_sample_n(raw: Option<&str>) -> Result<Option<usize>, String> {
             )),
         },
     }
+}
+
+/// Resolve the stratified-subset size across its two carriers, with the
+/// documented precedence: a form-body `sample_n` key — even a blank one —
+/// takes precedence over the `?sample_n=` query parameter; when the body key
+/// is absent the query parameter is used. Blank in either place resolves to
+/// the FULL embedded pool (`None`).
+fn resolve_sample_n(body: Option<&str>, query: Option<&str>) -> Result<Option<usize>, String> {
+    parse_sample_n(body.or(query))
 }
 
 /// The schedule parameters a form payload resolves to, after validation.
@@ -387,13 +413,16 @@ fn validate_schedule(request: &ScheduleMmluProRequest) -> Result<ValidatedMmluPr
 
 /// Schedule an MMLU-Pro run: /api/mmlupro/queue/schedule.
 ///
-/// Queues one direct item per question of the FULL embedded pool (12,032
-/// questions) by default — no stratified sampling; the answer letters are
-/// frozen in the dataset. An optional `?sample_n=…` query parameter (the CP3
-/// validation enabler) instead schedules a stratified subset of that many
-/// questions, drawn by benchmark-qa's stratified sampler (grouped by the
-/// question's category) at a fixed seed: the same `sample_n` always draws
-/// the same subset, and `n` above the pool size clamps to the pool. The
+/// Queues one direct item per question of the FULL embedded pool by default
+/// — no stratified sampling; the answer letters are frozen in the dataset. An
+/// optional `sample_n` — the form-body field, or the `?sample_n=…` query
+/// parameter kept for API compatibility (a body key present, even blank,
+/// takes precedence; see [`resolve_sample_n`]) — instead schedules a
+/// stratified subset of that many questions (the CP3 validation enabler),
+/// drawn by benchmark-qa's stratified sampler (grouped by the question's
+/// category) at a fixed seed: the same `sample_n` always draws the same
+/// subset, and `n` above the pool size clamps to the pool. The response echoes
+/// the resolved selection (`sample_n`, `null` = the full pool). The
 /// `shots` mode (0 or 5, default 5 per the operator decision) is recorded on
 /// every queue item and reported in the response. The response carries no
 /// seed: MMLU-Pro has no runtime seed (the recorded queue value is the
@@ -414,7 +443,7 @@ pub async fn schedule_mmlupro(
         }
     };
 
-    let sample_n = match parse_sample_n(query.sample_n.as_deref()) {
+    let sample_n = match resolve_sample_n(request.sample_n.as_deref(), query.sample_n.as_deref()) {
         Ok(sample_n) => sample_n,
         Err(error) => {
             return Json(serde_json::json!({
@@ -438,6 +467,8 @@ pub async fn schedule_mmlupro(
         "count": items.len(),
         // The shots mode the run will use (0 or 5; the form's default is 5).
         "shots": validated.shots,
+        // The resolved stratified subset size (null = the FULL embedded pool).
+        "sample_n": sample_n,
         // The per-run concurrency override in effect (null = global limit).
         // No seed key: MMLU-Pro has no runtime seed (see the handler docs).
         "parallelism": validated.parallelism,
@@ -477,6 +508,7 @@ mod tests {
         ScheduleMmluProRequest {
             model: "test-model".to_string(),
             shots,
+            sample_n: None,
             parallelism: parallelism.map(str::to_string),
             retry: false,
         }
@@ -555,7 +587,7 @@ mod tests {
     }
 
     /// Model is required and trimmed; retry passes through. The payload has
-    /// no n/seed to validate — the fields do not exist.
+    /// no seed to validate — the field does not exist.
     #[test]
     fn model_required_and_retry_passthrough() {
         let mut r = request(None, 5);
@@ -572,11 +604,9 @@ mod tests {
         assert_eq!(validated.parallelism, None);
     }
 
-    /// The `sample_n` query parameter: absent or blank → the full pool
-    /// (`None` — the previous behavior); a whole number (trimmed) →
-    /// `Some(n)`; anything else → an error naming the field. The subset size
-    /// is a query parameter, never a form field, so the form payload and
-    /// its template stay untouched.
+    /// The `sample_n` value (from either carrier): absent or blank → the full
+    /// pool (`None` — the previous behavior); a whole number (trimmed) →
+    /// `Some(n)`; anything else → an error naming the field.
     #[test]
     fn sample_n_query_absent_blank_or_whole_number() {
         assert_eq!(parse_sample_n(None).unwrap(), None);
@@ -591,6 +621,29 @@ mod tests {
                 "the message names the field for {bad:?}: {err}"
             );
         }
+    }
+
+    /// The carrier precedence: a form-body `sample_n` key — even a blank one —
+    /// takes precedence over the `?sample_n=` query parameter; when the body
+    /// key is absent the query parameter is used; blank in either place
+    /// resolves to the full pool.
+    #[test]
+    fn sample_n_body_takes_precedence_over_query() {
+        // Both present, differing values → the body wins.
+        assert_eq!(resolve_sample_n(Some("10"), Some("50")).unwrap(), Some(10));
+        // Body present but blank → full pool, even with a query value.
+        assert_eq!(resolve_sample_n(Some(""), Some("50")).unwrap(), None);
+        assert_eq!(resolve_sample_n(Some("   "), Some("50")).unwrap(), None);
+        // Body absent → the query parameter is used.
+        assert_eq!(resolve_sample_n(None, Some("50")).unwrap(), Some(50));
+        assert_eq!(resolve_sample_n(None, None).unwrap(), None);
+        // A malformed body value errors (the body wins, so the query's valid
+        // value cannot rescue it).
+        let err = resolve_sample_n(Some("abc"), Some("50")).unwrap_err();
+        assert!(
+            err.contains("sample_n"),
+            "the message names the field: {err}"
+        );
     }
 
     /// The pool compositions the page renders are computed from the embedded

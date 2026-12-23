@@ -26,12 +26,21 @@
         <div class="form-group">
             <label>Question pool</label>
             <p style="margin: 0.25rem 0 0; color: #666;">
-                The full embedded pool of <strong>{{ question_pool_size }} problems</strong> (competition years
-                1983&ndash;2025) &mdash; no sampling (there is no N field: every run answers every problem). There is
+                Blank (or absent) runs the <strong>full embedded pool of {{ question_pool_size }} problems</strong>
+                (competition years 1983&ndash;2025). A number instead draws a <strong>stratified sample</strong>
+                of that many problems spanning the competition years at a pinned seed &mdash; the same number
+                always draws the same subset, reproducible across runs. There is
                 no shots field (AIME is always zero-shot CoT) and no seed field (the accepted-answer sets are frozen
                 in the dataset, pinned in <code>qa.lock.yaml</code>). A year subset can be scheduled through the
-                schedule API's <code>years</code> query parameter; this form always schedules the full pool.
+                schedule API's <code>years</code> query parameter; when both are given the year filter applies
+                first and the sample is drawn from the filtered pool.
             </p>
+        </div>
+
+        <div class="form-group">
+            <label for="n">Problems (optional)</label>
+            <input type="number" id="n" name="n" value="" min="1" max="{{ question_pool_size }}" step="1" placeholder="blank = all problems">
+            <small style="color: #666;">How many problems to answer (1&ndash;{{ question_pool_size }}). Blank answers every problem; a number draws a stratified sample across the competition years.</small>
         </div>
 
         <div class="form-group">
@@ -57,10 +66,15 @@
     document.getElementById('aime-form').addEventListener('submit', async function(e) {
         e.preventDefault();
         const model = document.getElementById('model').value;
+        const n = document.getElementById('n').value.trim();
         const parallelism = document.getElementById('parallelism').value.trim();
         const retry = document.getElementById('retry').checked;
 
         if (!model) { alert('Please select a model'); return; }
+        if (n && (!Number.isInteger(Number(n)) || Number(n) < 1 || Number(n) > {{ question_pool_size }})) {
+            alert('Problems must be a whole number between 1 and {{ question_pool_size }}, or blank for the full pool');
+            return;
+        }
         if (parallelism && (!Number.isInteger(Number(parallelism)) || Number(parallelism) < 1 || Number(parallelism) > 64)) {
             alert('Parallelism must be a number between 1 and 64, or blank for the global limit');
             return;
@@ -68,6 +82,9 @@
 
         const params = new URLSearchParams();
         params.append('model', model);
+        // Always appended: a blank value means the full pool (the endpoint
+        // resolves blank to "no sampling").
+        params.append('n', n);
         if (parallelism) params.append('parallelism', parallelism);
         params.append('retry', retry.toString());
 

@@ -157,7 +157,7 @@ embedded test pool with a seeded stratified sample and queues one item per quest
 | `shots` | int, optional | Default `0`. Exactly `0` (zero-shot) or `5` (five-shot, dev-split exemplars) — no other value is accepted or clamped |
 | `seed` | string, optional | Blank generates and records a fresh one; anything else must parse as a number |
 | `parallelism` | string, optional | Blank (or absent) inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped semaphore, which may exceed the global limit |
-| `retry` | bool, optional | `false` (default) skips questions that already have a successful result or a pending queue item; `true` re-runs them |
+| `retry` | bool, optional | `false` (default) skips questions that already have a saved result — graded correct OR wrong (in QA categories a transport/infra failure saves no file, so "result file exists" means the question was answered) — or a pending queue item; `true` re-runs them |
 
 The success response is `{"status": "scheduled", "count": N, "seed": …, "parallelism": …, "items": […]}`. It
 always reports the `seed` the draw used — generated when the form left it blank — even when every question was
@@ -189,38 +189,52 @@ lenient parser also accepts the parse-only aliases `gpqa-diamond`, `mmlu-pro` an
 | GET | `/gpqa` | `qa_dashboard` | GPQA Diamond accuracy ranking page |
 | GET | `/api/gpqa-ranking` | `get_gpqa_ranking` | `GpqaRankingResponse` (below) |
 | GET | `/run/gpqa` | `run_gpqa_form` | GPQA run form (page) |
-| POST | `/api/gpqa/queue/schedule` | `schedule_gpqa` | `{status, count, parallelism, items}` |
+| POST | `/api/gpqa/queue/schedule` | `schedule_gpqa` | `{status, count, n, parallelism, items}` |
 | GET | `/mmlupro` | `mmlupro_dashboard` | MMLU-Pro accuracy ranking page |
 | GET | `/api/mmlupro-ranking` | `get_mmlupro_ranking` | `MmluProRankingResponse` (below) |
 | GET | `/run/mmlupro` | `run_mmlupro_form` | MMLU-Pro run form (page) |
-| POST | `/api/mmlupro/queue/schedule` | `schedule_mmlupro` | `{status, count, shots, parallelism, items}` |
+| POST | `/api/mmlupro/queue/schedule` | `schedule_mmlupro` | `{status, count, shots, sample_n, parallelism, items}` |
 | GET | `/aime` | `aime_dashboard` | AIME accuracy ranking page |
 | GET | `/api/aime-ranking` | `get_aime_ranking` | `AimeRankingResponse` (below) |
 | GET | `/run/aime` | `run_aime_form` | AIME run form (page) |
-| POST | `/api/aime/queue/schedule` | `schedule_aime` | `{status, count, years, parallelism, items}` |
+| POST | `/api/aime/queue/schedule` | `schedule_aime` | `{status, count, years, n, parallelism, items}` |
 
 The schedule endpoints accept a form **or** JSON body with `model` (required — the only question-set
 selector; there is no agent or thinking-level choice), an optional `parallelism` override (blank or absent
 inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped
 semaphore, which may exceed the global limit) and `retry` (`false`, the default, skips questions that
-already have a successful result or a pending queue item; `true` re-runs them). Per category:
+already have a saved result — graded correct OR wrong: in QA categories a transport/infra failure saves
+no result file, so "result file exists" means exactly "the question was answered", and a wrong answer is
+a valid measurement that still counts in the ranking — or a pending queue item; `true` re-runs them).
+Per category:
 
-- `/api/gpqa/queue/schedule` queues one item per question of the **full** embedded pool (198): no `n`, no
-  shots and no seed — the choice shuffle is frozen at build time (pinned in `qa.lock.yaml`), so the
-  response carries no seed key.
+- `/api/gpqa/queue/schedule` accepts an optional **`n`** form field: blank (or absent) schedules the
+  FULL embedded pool (198); a whole number `n` schedules a stratified sample of `n` questions spanning
+  the three domains (Biology / Chemistry / Physics) at a fixed seed, so the same `n` always draws the
+  same subset (reproducible across runs and processes). `0` and unparsable values are rejected with a
+  field-naming error; `n` above the pool size is rejected, naming the computed pool size (not clamped).
+  The response echoes the resolved selection (`n`, `null` = the full pool). There is no shots and no
+  seed: the choice shuffle is frozen at build time (pinned in `qa.lock.yaml`), so the response carries
+  no seed key.
 - `/api/mmlupro/queue/schedule` additionally accepts a `shots` field — exactly `0` (zero-shot CoT) or `5`
   (five-shot CoT with the question's category's validation-split exemplars); no other value is accepted or
-  clamped, and the default is `5` — and the optional **`?sample_n=N`** query parameter: absent (or blank)
-  schedules the FULL embedded pool (12,032); a whole number `n` schedules a stratified sample of `n`
-  questions spanning the 14 categories at a fixed seed, so the same `sample_n` always draws the same
-  subset (clamped to the pool size). Malformed values get the endpoint's JSON error.
-- `/api/aime/queue/schedule` additionally accepts the optional **`?years=YYYY,YYYY`** query parameter:
-  absent (or blank) schedules the FULL embedded pool (all 1,020 problems, every year 1983–2025); a
-  comma-separated list of 4-digit competition years schedules exactly the problems in those years — a pure
-  membership filter over the pool's deterministic order, no sampling and no seed; a year not in the pool
-  contributes nothing. The response echoes the parsed filter (`years`, `null` = the full pool). The year
-  subset is API-only for now — the run form deliberately has no year selector, mirroring MMLU-Pro's
-  API-only `sample_n`.
+  clamped, and the default is `5` — and the optional stratified batch size **`sample_n`**: a form-body
+  field (blank or absent = the FULL embedded pool; a whole number `n` schedules a stratified sample of
+  `n` questions spanning the 14 categories at a fixed seed, so the same `sample_n` always draws the same
+  subset — clamped to the pool size per the sampler's contract). The pre-existing **`?sample_n=N`** query
+  parameter keeps working for API compatibility: a form-body `sample_n` key — even a blank one — takes
+  precedence; the query parameter is used only when the body key is absent. Malformed values get the
+  endpoint's JSON error. The response echoes the resolved selection (`sample_n`, `null` = the full pool).
+- `/api/aime/queue/schedule` accepts an optional **`n`** form field (same semantics as GPQA's: blank =
+  the FULL pool; a whole number draws a stratified sample across the competition years at a fixed seed;
+  `0`/unparsable/above-pool are field-naming errors, above-pool naming the computed pool size) and the
+  optional **`?years=YYYY,YYYY`** query parameter:
+  absent (or blank) applies no year filter; a
+  comma-separated list of 4-digit competition years restricts the pool to the problems in those years — a
+  pure membership filter over the pool's deterministic order; a year not in the pool contributes nothing.
+  When BOTH are given the years filter applies FIRST and the stratified sample is drawn from the
+  filtered pool. The response echoes both selections (`years` and `n`, `null` each = the full pool / no
+  sampling). The year subset is API-only — the run form deliberately has no year selector.
 
 As for MMLU, validation errors return `{"status": "error", "error": "…"}` with an HTTP 200, naming the
 field and the accepted values; none of the three success responses carries a `seed` key (no QA category

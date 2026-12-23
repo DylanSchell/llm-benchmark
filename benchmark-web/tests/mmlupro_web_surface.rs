@@ -272,9 +272,9 @@ fn run_mmlupro_template_compiles() {
 }
 
 /// The MMLU-Pro run form mirrors the GPQA direct-run form (model, optional
-/// parallelism, retry — no N, no seed, no agent, no thinking selector) and
-/// adds the shots selector: 0-shot / 5-shot with 5-SHOT PRE-SELECTED (the
-/// operator decision).
+/// batch size `sample_n`, optional parallelism, retry — no seed, no agent,
+/// no thinking selector) and adds the shots selector: 0-shot / 5-shot with
+/// 5-SHOT PRE-SELECTED (the operator decision).
 #[test]
 fn run_mmlupro_renders_the_run_form_with_shots_selector_defaulting_to_five() {
     let mut ctx = tera::Context::new();
@@ -321,10 +321,11 @@ fn run_mmlupro_renders_the_run_form_with_shots_selector_defaulting_to_five() {
         "the 0-shot option must be offered"
     );
 
-    // No N, no seed: the form's fields are exactly model/shots/parallelism/retry.
+    // No seed: the form's fields are exactly model/shots/sample_n/
+    // parallelism/retry.
     assert!(
-        !html.contains(r#"name="n""#),
-        "no N field on the MMLU-Pro form"
+        html.contains(r#"name="sample_n""#),
+        "the optional batch-size field on the MMLU-Pro form"
     );
     assert!(
         !html.contains(r#"name="seed""#),
