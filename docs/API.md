@@ -78,12 +78,44 @@ it back to the original model string. The on-disk directory is sanitised (`{agen
 
 | Method | Path | Handler | Purpose |
 |---|---|---|---|
-| GET | `/api/benchmark/queue` | `get_queue` | `QueueResponse`: items plus pending/running/completed/failed/cancelled counts, `active_workers`, `parallelism_limit` |
+| GET | `/api/benchmark/queue` | `get_queue` | `QueueResponse`: one **page** of queue items plus pending/running/grading/completed/failed/cancelled counts, `active_workers`, `parallelism_limit`, and the pagination keys `page`, `per_page`, `total`, `total_pages` (query params below) |
 | POST | `/api/benchmark/queue/schedule` | `schedule_batch` | Schedule a batch; body is a form **or** JSON (below) |
 | POST | `/api/benchmark/queue/cancel/{id}` | `cancel_queue_item` | Cancel one pending/running item |
 | POST | `/api/benchmark/queue/clear` | `clear_pending_queue` | Drop pending items |
 | POST | `/api/benchmark/queue/clear-terminal` | `clear_completed_and_cancelled` | Drop finished items |
 | POST | `/api/benchmark/queue/retry/{id}` | `retry_queue_item` | Re-queue a failed item |
+| POST | `/api/benchmark/queue/retry-failed` | `retry_failed_queue` | Re-queue **every** failed item (any category): `{"status": "retried", "count": N}` |
+| POST | `/api/benchmark/queue/remove-failed` | `remove_failed_queue` | Remove **every** failed item from the queue: `{"status": "removed", "count": N}` |
+
+`GET /api/benchmark/queue` accepts three query params:
+
+| Param | Meaning |
+|---|---|
+| `status` | Exact `SCREAMING_CASE` status — `PENDING`, `RUNNING`, `GRADING`, `COMPLETED`, `FAILED`, `CANCELLED`; absent or unknown → no filter (all items). The per-status counts in the response are always **global** (all items), never the filtered set. |
+| `page` | 1-based page number; absent/0/unparsable → 1; beyond the last page → clamped to the last page. |
+| `per_page` | Items per page; absent/unparsable or outside 1..=500 → 50. |
+
+Items keep queue-insertion order (never re-sorted). The filter applies first,
+then the filtered set is paged: `total` is the count **after** filtering,
+`total_pages` is `ceil(total / per_page)` (0 when the filtered set is empty),
+and the response echoes the clamped `page`/`per_page` (an empty queue echoes
+page 1).
+
+> **Default change:** `GET /api/benchmark/queue` with no params now returns
+> page 1 of 50 items, not the whole list — QA batches grow the queue to
+> thousands of items (a MMLU-Pro batch is 12,032), and the dashboard used to
+> render and poll the full list. Use `total`/`total_pages` to page through,
+> or `per_page` (up to 500) to bound the payload; the dashboard sends its
+> status filter explicitly.
+
+`POST /api/benchmark/queue/retry-failed` re-queues every FAILED item
+regardless of category or saved results — for QA categories this is the
+queue's retry path and bypasses the scheduler's any-result skip. Each item is
+reset to PENDING in place (no duplicate queue entries). `POST
+/api/benchmark/queue/remove-failed` is permanent for the queue view: result
+files on disk are untouched, and a later schedule can still re-queue a failed
+question that has no saved result (the QA scheduler skips only questions
+**with** a result).
 
 ### Exercises
 

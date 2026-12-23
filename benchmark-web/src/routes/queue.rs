@@ -197,11 +197,132 @@ pub struct QueueResponse {
     pub cancelled: usize,
     pub active_workers: usize,
     pub parallelism_limit: usize,
+    /// 1-based page number (clamped to the last page; echoes 1 when empty).
+    pub page: usize,
+    /// Items per page (clamped to 1..=500, default 50).
+    pub per_page: usize,
+    /// Count AFTER the status filter — not the global total.
+    pub total: usize,
+    /// `ceil(total / per_page)`; 0 when the filtered set is empty.
+    pub total_pages: usize,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct QueryParam {
+    /// Exact SCREAMING_CASE status match (`PENDING`, `RUNNING`, …); absent or
+    /// unknown values mean no filter (all items).
     pub status: Option<String>,
+    /// 1-based page number. Absent/unparsable/0 clamps to 1 silently
+    /// (see [`paginate_queue`]).
+    #[serde(default, deserialize_with = "deserialize_lenient_usize")]
+    pub page: Option<usize>,
+    /// Items per page. Absent/unparsable or outside 1..=500 clamps to 50.
+    #[serde(default, deserialize_with = "deserialize_lenient_usize")]
+    pub per_page: Option<usize>,
+}
+
+/// Lenient `usize` query-param deserializer: query values arrive as strings,
+/// and unparsable (or negative) ones deserialize to `None` instead of
+/// rejecting the request — silent clamping is the house style for query
+/// params, and [`paginate_queue`] applies the defaults. Absent values use
+/// `#[serde(default)]` and never reach this function.
+pub(crate) fn deserialize_lenient_usize<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.and_then(|s| s.parse().ok()))
+}
+
+/// Default items per page for the queue view.
+pub(crate) const DEFAULT_QUEUE_PER_PAGE: usize = 50;
+/// Upper bound for `per_page`; anything above it falls back to the default.
+pub(crate) const MAX_QUEUE_PER_PAGE: usize = 500;
+
+/// One page of the queue view: the filtered, page-sliced items plus the
+/// pagination metadata both consumers — [`get_queue`] and the dashboard
+/// handler — need, so the two views cannot diverge.
+#[derive(Debug)]
+pub(crate) struct PaginatedQueue {
+    pub items: Vec<BenchmarkQueueItem>,
+    pub page: usize,
+    pub per_page: usize,
+    /// Count AFTER filtering.
+    pub total: usize,
+    pub total_pages: usize,
+}
+
+/// The canonical status-filter value: an exact SCREAMING_CASE match against
+/// the wire format, or `None` when absent or unknown. Unknown values are
+/// silently ignored (the house style for query params), which means "no
+/// filter, all items".
+pub(crate) fn parse_status_filter(status: Option<&str>) -> Option<QueueItemStatus> {
+    let status = status?;
+    [
+        QueueItemStatus::PENDING,
+        QueueItemStatus::RUNNING,
+        QueueItemStatus::GRADING,
+        QueueItemStatus::COMPLETED,
+        QueueItemStatus::FAILED,
+        QueueItemStatus::CANCELLED,
+    ]
+    .into_iter()
+    .find(|variant| variant.to_string() == status)
+}
+
+/// The canonical status-filter value as a template-facing string: the exact
+/// SCREAMING_CASE spelling, or `""` for "no filter" (the UI's "All").
+pub(crate) fn canonical_status_filter(status: Option<&str>) -> String {
+    parse_status_filter(status)
+        .map(|variant| variant.to_string())
+        .unwrap_or_default()
+}
+
+/// Filter by status (exact SCREAMING_CASE match; absent/unknown → no
+/// filter), keep `all_items` insertion order — never re-sort — and slice one
+/// page out of the filtered set.
+///
+/// Silent clamping (house style for query params): page absent/0/unparsable
+/// → 1; page beyond the last page → the last page (when total > 0; an empty
+/// queue always echoes page 1); per_page outside 1..=500 →
+/// [`DEFAULT_QUEUE_PER_PAGE`].
+pub(crate) fn paginate_queue(
+    items: &[BenchmarkQueueItem],
+    status: Option<&str>,
+    page: Option<usize>,
+    per_page: Option<usize>,
+) -> PaginatedQueue {
+    let filtered: Vec<BenchmarkQueueItem> = match parse_status_filter(status) {
+        Some(status) => items
+            .iter()
+            .filter(|item| item.status == status)
+            .cloned()
+            .collect(),
+        None => items.to_vec(),
+    };
+    let total = filtered.len();
+    let per_page = per_page
+        .filter(|per_page| (1..=MAX_QUEUE_PER_PAGE).contains(per_page))
+        .unwrap_or(DEFAULT_QUEUE_PER_PAGE);
+    let total_pages = if total == 0 {
+        0
+    } else {
+        total.div_ceil(per_page)
+    };
+    let page = if total == 0 {
+        1
+    } else {
+        page.unwrap_or(1).max(1).min(total_pages)
+    };
+    let start = (page - 1).saturating_mul(per_page);
+    let end = start.saturating_add(per_page).min(total);
+    let items = filtered[start..end].to_vec();
+    PaginatedQueue {
+        items,
+        page,
+        per_page,
+        total,
+        total_pages,
+    }
 }
 
 // =============================================================================
@@ -209,6 +330,11 @@ pub struct QueryParam {
 // =============================================================================
 
 /// Get the benchmark queue.
+///
+/// The `items` list is paginated (`page`/`per_page`, default 50) and
+/// optionally status-filtered (`status`, exact SCREAMING_CASE match);
+/// the per-status counts stay GLOBAL (computed over all items, not the
+/// filtered set).
 pub async fn get_queue(
     Extension(state): Extension<AppState>,
     Query(params): Query<QueryParam>,
@@ -239,15 +365,14 @@ pub async fn get_queue(
         .filter(|i| i.status == QueueItemStatus::CANCELLED)
         .count();
 
-    let filtered_items: Vec<HashMap<String, String>> = if let Some(ref status) = params.status {
-        items
-            .iter()
-            .filter(|i| i.status.to_string() == *status)
-            .map(item_to_map)
-            .collect()
-    } else {
-        items.iter().map(item_to_map).collect()
-    };
+    // One page of the (optionally filtered) queue, in insertion order.
+    let page = paginate_queue(
+        &items,
+        params.status.as_deref(),
+        params.page,
+        params.per_page,
+    );
+    let filtered_items: Vec<HashMap<String, String>> = page.items.iter().map(item_to_map).collect();
 
     Json(QueueResponse {
         items: filtered_items,
@@ -259,6 +384,10 @@ pub async fn get_queue(
         cancelled,
         active_workers: state.service.get_active_worker_count().await,
         parallelism_limit: state.service.get_parallelism_limit(),
+        page: page.page,
+        per_page: page.per_page,
+        total: page.total,
+        total_pages: page.total_pages,
     })
 }
 
@@ -385,6 +514,28 @@ pub async fn retry_queue_item(
     }
 }
 
+/// Re-queue ALL failed queue items (any category). Additive action — no
+/// client-side confirm. For QA categories this bypasses the scheduler's
+/// any-result skip: it is the queue's own retry path.
+pub async fn retry_failed_queue(Extension(state): Extension<AppState>) -> Json<serde_json::Value> {
+    let count = state.service.retry_failed_queue_items().len();
+    Json(serde_json::json!({
+        "status": "retried",
+        "count": count,
+    }))
+}
+
+/// Remove ALL failed queue items from the queue view. Permanent for the
+/// queue (result files on disk are untouched); destructive — the dashboard
+/// confirms before calling.
+pub async fn remove_failed_queue(Extension(state): Extension<AppState>) -> Json<serde_json::Value> {
+    let count = state.service.remove_failed_queue_items();
+    Json(serde_json::json!({
+        "status": "removed",
+        "count": count,
+    }))
+}
+
 /// Helper to convert a queue item to a map.
 fn item_to_map(item: &BenchmarkQueueItem) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -421,11 +572,30 @@ pub fn register(app: Router<()>) -> Router<()> {
         )
         .route("/api/benchmark/queue/clear-all", post(clear_all_queue))
         .route("/api/benchmark/queue/retry/{id}", post(retry_queue_item))
+        .route(
+            "/api/benchmark/queue/retry-failed",
+            post(retry_failed_queue),
+        )
+        .route(
+            "/api/benchmark/queue/remove-failed",
+            post(remove_failed_queue),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::Metrics;
+    use crate::models::queue::BenchmarkQueue;
+    use crate::services::benchmark_executor::{BenchmarkExecutor, ExecutorConfig};
+    use crate::services::{
+        BenchmarkService, QueueConfig, QueueProcessor, ResultService, SessionManager,
+    };
+    use axum::extract::Query;
+    use benchmark_core::exercise_runner::ExerciseRunner;
+    use benchmark_types::config::Config;
+    use std::fs;
+    use std::sync::Arc;
 
     #[derive(Debug, Deserialize)]
     struct DaysReq {
@@ -494,5 +664,341 @@ mod tests {
         let ser = serde_urlencoded::to_string(&flattened).unwrap();
         let req: LangsReq = serde_urlencoded::from_str(&ser).unwrap();
         assert_eq!(req.langs, vec!["java".to_string(), "python".to_string()]);
+    }
+
+    // =========================================================================
+    // Pagination helper (shared by the API and the dashboard)
+    // =========================================================================
+
+    fn item_with_status(exercise: &str, status: QueueItemStatus) -> BenchmarkQueueItem {
+        let mut item = BenchmarkQueueItem::new(
+            "pi".to_string(),
+            "m".to_string(),
+            None,
+            "python".to_string(),
+            exercise.to_string(),
+            false,
+        );
+        item.status = status;
+        item
+    }
+
+    fn items(n: usize) -> Vec<BenchmarkQueueItem> {
+        (0..n)
+            .map(|i| item_with_status(&format!("item-{i}"), QueueItemStatus::PENDING))
+            .collect()
+    }
+
+    fn exercises(page: &PaginatedQueue) -> Vec<&str> {
+        page.items.iter().map(|i| i.exercise.as_str()).collect()
+    }
+
+    /// Absent params: page 1 of 50, `total`/`total_pages` over the whole set.
+    #[test]
+    fn paginate_queue_defaults_to_page_one_of_fifty() {
+        let items = items(120);
+        let page = paginate_queue(&items, None, None, None);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.per_page, 50);
+        assert_eq!(page.total, 120);
+        assert_eq!(page.total_pages, 3);
+        assert_eq!(page.items.len(), 50);
+        assert_eq!(exercises(&page)[0], "item-0");
+        assert_eq!(exercises(&page)[49], "item-49");
+    }
+
+    /// Page clamping: absent/0 → 1; beyond the last page → the last page;
+    /// an in-range page slices as requested.
+    #[test]
+    fn paginate_queue_clamps_page_to_bounds() {
+        let items = items(10);
+        assert_eq!(paginate_queue(&items, None, None, Some(3)).page, 1);
+        assert_eq!(paginate_queue(&items, None, Some(0), Some(3)).page, 1);
+        // 10 items of 3 per page → 4 pages; page 99 clamps to 4.
+        assert_eq!(paginate_queue(&items, None, Some(99), Some(3)).page, 4);
+        let second = paginate_queue(&items, None, Some(2), Some(3));
+        assert_eq!(exercises(&second), vec!["item-3", "item-4", "item-5"]);
+        let last = paginate_queue(&items, None, Some(99), Some(3));
+        assert_eq!(exercises(&last), vec!["item-9"]);
+    }
+
+    /// per_page bounds: absent, below 1, or above 500 → the 50 default;
+    /// in-range values pass through (500 itself included).
+    #[test]
+    fn paginate_queue_bounds_per_page() {
+        let items = items(10);
+        assert_eq!(paginate_queue(&items, None, None, None).per_page, 50);
+        assert_eq!(paginate_queue(&items, None, None, Some(0)).per_page, 50);
+        assert_eq!(paginate_queue(&items, None, None, Some(501)).per_page, 50);
+        assert_eq!(paginate_queue(&items, None, None, Some(3)).per_page, 3);
+        assert_eq!(paginate_queue(&items, None, None, Some(500)).per_page, 500);
+    }
+
+    /// The filter applies FIRST, then the filtered set is paged; an unknown
+    /// status value is silently ignored (no filter, all items), as is an
+    /// absent one. The match is the exact SCREAMING_CASE wire format.
+    #[test]
+    fn paginate_queue_filters_before_paging() {
+        let mut items = items(10);
+        for idx in [2, 5, 7] {
+            items[idx].status = QueueItemStatus::FAILED;
+        }
+        // 3 failed items, 2 per page, page 2 → the third failed item only.
+        let page = paginate_queue(&items, Some("FAILED"), Some(2), Some(2));
+        assert_eq!(page.total, 3);
+        assert_eq!(page.total_pages, 2);
+        assert_eq!(exercises(&page), vec!["item-7"]);
+
+        assert_eq!(
+            paginate_queue(&items, Some("BOGUS"), None, None).total,
+            10,
+            "unknown status → no filter"
+        );
+        assert_eq!(paginate_queue(&items, None, None, None).total, 10);
+        assert_eq!(
+            paginate_queue(&items, Some("failed"), None, None).total,
+            10,
+            "lowercase is an unknown value, not a match"
+        );
+    }
+
+    /// An empty queue: no items, zero totals, page echoes 1 whatever was
+    /// requested.
+    #[test]
+    fn paginate_queue_empty_queue() {
+        let page = paginate_queue(&[], None, Some(5), Some(25));
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        assert_eq!(page.total_pages, 0);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.per_page, 25);
+    }
+
+    /// Queue-insertion order is preserved — never re-sorted — across pages.
+    #[test]
+    fn paginate_queue_preserves_insertion_order() {
+        let items = items(7);
+        let all = paginate_queue(&items, None, None, Some(50));
+        assert_eq!(
+            exercises(&all),
+            vec!["item-0", "item-1", "item-2", "item-3", "item-4", "item-5", "item-6"]
+        );
+        let second = paginate_queue(&items, None, Some(2), Some(5));
+        assert_eq!(exercises(&second), vec!["item-5", "item-6"]);
+    }
+
+    /// Unparsable/negative `page`/`per_page` values deserialize to `None`
+    /// (silent clamping) instead of rejecting the request; valid values and
+    /// the absent case still parse.
+    #[test]
+    fn query_params_clamp_unparsable_page_values_silently() {
+        let parsed: QueryParam =
+            serde_urlencoded::from_str("status=FAILED&page=abc&per_page=-3").unwrap();
+        assert_eq!(parsed.status.as_deref(), Some("FAILED"));
+        assert_eq!(parsed.page, None);
+        assert_eq!(parsed.per_page, None);
+
+        let parsed: QueryParam = serde_urlencoded::from_str("page=2&per_page=25").unwrap();
+        assert_eq!(parsed.page, Some(2));
+        assert_eq!(parsed.per_page, Some(25));
+
+        let parsed: QueryParam = serde_urlencoded::from_str("").unwrap();
+        assert_eq!(parsed.status, None);
+        assert_eq!(parsed.page, None);
+        assert_eq!(parsed.per_page, None);
+    }
+
+    // =========================================================================
+    // Endpoints (the hermetic service pattern from benchmark_service.rs tests)
+    // =========================================================================
+
+    /// A BenchmarkService whose executor is hermetic: the config names an
+    /// unreachable endpoint and results are redirected into a temp dir.
+    async fn test_state() -> (AppState, tempfile::TempDir) {
+        let results = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.yaml");
+        fs::write(
+            &config_path,
+            "inference_endpoint: \"http://127.0.0.1:9/v1\"\n",
+        )
+        .unwrap();
+        let executor = BenchmarkExecutor::new(ExecutorConfig {
+            config_path: config_path.to_str().unwrap().to_string(),
+            results_dir_override: Some(results.path().to_path_buf()),
+            web_port: 0,
+        })
+        .await
+        .expect("hermetic executor construction");
+        let result_service = ResultService::empty(results.path().to_path_buf());
+        let queue_processor = QueueProcessor::new(
+            SessionManager::new(),
+            result_service.clone(),
+            Arc::new(executor),
+            ExerciseRunner::new(Arc::new(Config::default())),
+            QueueConfig { parallelism: 1 },
+        );
+        let service = BenchmarkService::new(
+            SessionManager::new(),
+            queue_processor,
+            result_service,
+            ExerciseRunner::new(Arc::new(Config::default())),
+        );
+        let state = AppState {
+            service,
+            shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metrics: Metrics::new(),
+        };
+        (state, results)
+    }
+
+    /// A plain PENDING item added to the queue; returns its id.
+    fn add_pending(queue: &BenchmarkQueue, exercise: &str) -> String {
+        let item = BenchmarkQueueItem::new(
+            "pi".to_string(),
+            "m".to_string(),
+            None,
+            "python".to_string(),
+            exercise.to_string(),
+            false,
+        );
+        let id = item.id.clone();
+        queue.add(item);
+        id
+    }
+
+    /// A FAILED item: queued, dispatched (RUNNING), then failed — the state
+    /// a real run leaves behind. Returns its id.
+    fn add_failed(queue: &BenchmarkQueue, exercise: &str) -> String {
+        let id = add_pending(queue, exercise);
+        queue.poll_by_id(&id).expect("item dispatched");
+        queue.fail_current(&id);
+        id
+    }
+
+    /// `GET /api/benchmark/queue` with no params now returns page 1 of 50
+    /// (the deliberate default change) with the additive pagination keys;
+    /// the per-status counts stay global, and the explicit status+page
+    /// params filter-then-page.
+    #[tokio::test]
+    async fn get_queue_defaults_to_page_one_of_fifty_with_pagination_keys() {
+        let (state, _results) = test_state().await;
+        let queue_processor = state.service.get_queue_processor();
+        let queue = queue_processor.queue();
+        for i in 0..60 {
+            add_pending(queue, &format!("item-{i}"));
+        }
+
+        let Json(body) = get_queue(
+            Extension(state.clone()),
+            Query(QueryParam {
+                status: None,
+                page: None,
+                per_page: None,
+            }),
+        )
+        .await;
+        assert_eq!(body.items.len(), 50, "the default page size");
+        assert_eq!(body.page, 1);
+        assert_eq!(body.per_page, 50);
+        assert_eq!(body.total, 60);
+        assert_eq!(body.total_pages, 2);
+        // The existing keys are unchanged (the contract is additive).
+        assert_eq!(body.pending, 60);
+        assert_eq!(body.running, 0);
+        assert_eq!(body.active_workers, 0, "no worker was started");
+        assert_eq!(body.parallelism_limit, 1);
+
+        // Explicit params: filter first, then page the filtered set.
+        let Json(body) = get_queue(
+            Extension(state),
+            Query(QueryParam {
+                status: Some("PENDING".to_string()),
+                page: Some(2),
+                per_page: Some(25),
+            }),
+        )
+        .await;
+        assert_eq!(body.items.len(), 25);
+        assert_eq!(body.page, 2);
+        assert_eq!(body.per_page, 25);
+        assert_eq!(body.total, 60);
+        assert_eq!(body.total_pages, 3);
+    }
+
+    /// `POST /api/benchmark/queue/retry-failed` re-queues every failed item
+    /// regardless of category and reports the count; non-failed items are
+    /// untouched and land back in the pending queue.
+    #[tokio::test]
+    async fn retry_failed_endpoint_requeues_every_failed_item() {
+        let (state, _results) = test_state().await;
+        let queue_processor = state.service.get_queue_processor();
+        let queue = queue_processor.queue();
+        let pending_id = add_pending(queue, "pending-1");
+        let failed_1 = add_failed(queue, "failed-1");
+        let failed_2 = add_failed(queue, "failed-2");
+
+        let Json(body) = retry_failed_queue(Extension(state.clone())).await;
+        assert_eq!(body["status"], "retried");
+        assert_eq!(body["count"], 2);
+
+        let items = state.service.get_queue_items();
+        let by_exercise: std::collections::HashMap<&str, QueueItemStatus> = items
+            .iter()
+            .map(|i| (i.exercise.as_str(), i.status))
+            .collect();
+        assert_eq!(by_exercise["failed-1"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["failed-2"], QueueItemStatus::PENDING);
+        assert_eq!(by_exercise["pending-1"], QueueItemStatus::PENDING);
+        assert_eq!(items.len(), 3, "nothing was removed");
+        // The re-queued items are dispatchable again.
+        let pending = queue.get_pending_items();
+        assert!(pending.iter().any(|i| i.id == failed_1));
+        assert!(pending.iter().any(|i| i.id == failed_2));
+        assert!(pending.iter().any(|i| i.id == pending_id));
+    }
+
+    /// `POST /api/benchmark/queue/remove-failed` removes every failed item
+    /// from the queue view and reports the count; the rest survives.
+    #[tokio::test]
+    async fn remove_failed_endpoint_removes_every_failed_item() {
+        let (state, _results) = test_state().await;
+        let queue_processor = state.service.get_queue_processor();
+        let queue = queue_processor.queue();
+        add_pending(queue, "pending-1");
+        add_failed(queue, "failed-1");
+        add_failed(queue, "failed-2");
+
+        let Json(body) = remove_failed_queue(Extension(state.clone())).await;
+        assert_eq!(body["status"], "removed");
+        assert_eq!(body["count"], 2);
+
+        let items = state.service.get_queue_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].exercise, "pending-1");
+        assert_eq!(items[0].status, QueueItemStatus::PENDING);
+    }
+
+    /// Both bulk endpoints are safe no-ops reporting zero on an empty queue.
+    #[tokio::test]
+    async fn bulk_failed_endpoints_report_zero_on_an_empty_queue() {
+        let (state, _results) = test_state().await;
+        let Json(body) = retry_failed_queue(Extension(state.clone())).await;
+        assert_eq!(body["status"], "retried");
+        assert_eq!(body["count"], 0);
+        let Json(body) = remove_failed_queue(Extension(state)).await;
+        assert_eq!(body["status"], "removed");
+        assert_eq!(body["count"], 0);
+    }
+
+    /// The new bulk routes must register without colliding with the existing
+    /// `retry/{id}` path pattern — axum panics on an overlapping route at
+    /// construction, so simply building the router proves the registration.
+    #[test]
+    fn register_does_not_collide_with_existing_routes() {
+        let app = register(Router::new());
+        // A Router that built without panicking is a Router with distinct
+        // route patterns; nothing else to assert here.
+        let _ = app;
     }
 }

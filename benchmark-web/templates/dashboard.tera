@@ -75,11 +75,9 @@
         <h3 style="margin-bottom: 0.75rem; cursor: pointer; user-select: none;" onclick="toggleQueue()">
             <span id="queue-chevron" class="chevron collapsed"></span>
             Benchmark Queue
-            {% if queue_items | length > 0 %}
-            <span style="font-size: 0.875rem; color: #7f8c8d; font-weight: normal;">
-                ({{ queue_items | length }} items)
+            <span id="queue-total-count" style="font-size: 0.875rem; color: #7f8c8d; font-weight: normal;{% if queue_total == 0 %} display:none;{% endif %}">
+                ({{ queue_total }} items)
             </span>
-            {% endif %}
             {% if grading_active is defined and grading_active > 0 %}
             <span class="status-badge status-grading" style="margin-left: 0.5rem;"
                   title="Agent phases finished; verification still running on the item's pod">
@@ -112,12 +110,14 @@
 
         <!-- Collapsible Table Body -->
         <div id="queue-table-body" style="display:none;">
-            {% if queue_items | length == 0 %}
-            <div style="color: #7f8c8d; padding: 1rem 0;">
+            <div id="queue-empty-state" style="color: #7f8c8d; padding: 1rem 0;{% if queue_items | length > 0 %} display:none;{% endif %}">
+                {% if queue_status == "" %}
                 No items in queue
+                {% else %}
+                No {{ queue_status }} items
+                {% endif %}
             </div>
-            {% else %}
-            <table style="width: 100%; border-collapse: collapse;">
+            <table id="queue-table" style="width: 100%; border-collapse: collapse;{% if queue_items | length == 0 %} display:none;{% endif %}">
             <thead>
                 <tr style="background: #f5f5f5; border-bottom: 2px solid #ddd;">
                     <th style="padding: 0.5rem; text-align: left;">Status</th>
@@ -128,7 +128,7 @@
                     <th style="padding: 0.5rem; text-align: left;">Actions</th>
                 </tr>
             </thead>
-            <tbody>
+            <tbody id="queue-tbody">
                 {% for item in queue_items %}
                 <tr data-item-id="{{ item.id }}" style="border-bottom: 1px solid #eee;">
                     <td style="padding: 0.5rem;">
@@ -173,12 +173,45 @@
                 {% endfor %}
             </tbody>
         </table>
-            {% endif %}
         </div>
-        
+
+        <!-- Queue view: status filter + pagination. The whole row hides only
+             when the queue is empty across all statuses; a filtered-empty
+             view keeps the filter reachable (the prev/page/next chrome hides
+             with the empty page). -->
+        {% set queue_global_total = pending_count + running_count + grading_count + completed_count + failed_count + cancelled_count %}
+        <div id="queue-pagination" style="display:{% if queue_global_total == 0 %}none{% else %}flex{% endif %}; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-top: 1rem;">
+            <label style="display: flex; align-items: center; gap: 0.375rem; font-size: 0.875rem;">Status
+                <select id="queue-status-filter" onchange="onQueueFilterChange()" style="font-size: 0.875rem; padding: 0.25rem;">
+                    <option value="PENDING"{% if queue_status == "PENDING" %} selected{% endif %}>Pending</option>
+                    <option value="RUNNING"{% if queue_status == "RUNNING" %} selected{% endif %}>Running</option>
+                    <option value="GRADING"{% if queue_status == "GRADING" %} selected{% endif %}>Grading</option>
+                    <option value="COMPLETED"{% if queue_status == "COMPLETED" %} selected{% endif %}>Completed</option>
+                    <option value="FAILED"{% if queue_status == "FAILED" %} selected{% endif %}>Failed</option>
+                    <option value="CANCELLED"{% if queue_status == "CANCELLED" %} selected{% endif %}>Cancelled</option>
+                    <option value=""{% if queue_status == "" %} selected{% endif %}>All</option>
+                </select>
+            </label>
+            <label style="display: flex; align-items: center; gap: 0.375rem; font-size: 0.875rem;">Per page
+                <select id="queue-per-page" onchange="onQueuePerPageChange()" style="font-size: 0.875rem; padding: 0.25rem;">
+                    <option value="25"{% if queue_per_page == 25 %} selected{% endif %}>25</option>
+                    <option value="50"{% if queue_per_page == 50 %} selected{% endif %}>50</option>
+                    <option value="100"{% if queue_per_page == 100 %} selected{% endif %}>100</option>
+                </select>
+            </label>
+            <span id="queue-page-controls" style="display:{% if queue_total == 0 %}none{% else %}inline-flex{% endif %}; gap: 0.5rem; align-items: center;">
+                <span id="queue-count-label" style="color: #7f8c8d; font-size: 0.875rem;">{{ queue_total }} items</span>
+                <button id="queue-prev" onclick="queueGotoPage(-1)" class="btn btn-secondary" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;"{% if queue_page <= 1 %} disabled{% endif %}>Prev</button>
+                <span id="queue-page-label" style="font-size: 0.875rem;">Page {{ queue_page }} of {{ queue_total_pages }}</span>
+                <button id="queue-next" onclick="queueGotoPage(1)" class="btn btn-secondary" style="font-size: 0.75rem; padding: 0.25rem 0.5rem;"{% if queue_page >= queue_total_pages %} disabled{% endif %}>Next</button>
+            </span>
+        </div>
+
         <!-- Queue Actions -->
         <div style="display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 1rem;">
             <button onclick="clearCompletedQueue()" class="btn btn-secondary">Clear Completed/Cancelled</button>
+            <button id="retry-failed-btn" onclick="retryFailedQueue()" class="btn btn-secondary"{% if failed_count == 0 %} disabled{% endif %}>Retry Failed</button>
+            <button id="delete-failed-btn" onclick="deleteFailedQueue()" class="btn btn-danger" style="background: #e74c3c; color: white;"{% if failed_count == 0 %} disabled{% endif %}>Delete Failed</button>
             <button onclick="resetApp()" class="btn btn-danger" style="background: #e74c3c; color: white;">Reset</button>
         </div>
     </div>
@@ -440,42 +473,156 @@
     }
 
     // ---- Queue polling (every 5 s) ----
+    // Queue view state: the status filter ('' = All, omitted from the query
+    // string), page and per_page. Initialized from the server-rendered
+    // controls, then kept in sync with the server's echo (the API clamps
+    // page/per_page itself: a page beyond the last collapses to the last
+    // page, an emptied list collapses to page 1).
     let lastQueueHash = '';
+    let queueFilter = '';
+    let queuePage = 1;
+    let queuePerPage = 50;
+    let queueTotalPages = 0;
 
-    async function pollQueue() {
+    function initQueueViewState() {
+        const statusSel = document.getElementById('queue-status-filter');
+        const perPageSel = document.getElementById('queue-per-page');
+        if (statusSel) queueFilter = statusSel.value;
+        if (perPageSel) queuePerPage = parseInt(perPageSel.value, 10) || 50;
+    }
+
+    function queueQueryString() {
+        const params = new URLSearchParams();
+        if (queueFilter) params.set('status', queueFilter);
+        params.set('page', String(queuePage));
+        params.set('per_page', String(queuePerPage));
+        return params.toString();
+    }
+
+    async function pollQueue(force) {
         try {
-            const res = await fetch('/api/benchmark/queue');
+            const res = await fetch('/api/benchmark/queue?' + queueQueryString());
             if (!res.ok) { console.warn('pollQueue: HTTP', res.status); return; }
             const data = await res.json();
             const items = data.items || [];
 
+            // Follow the server's echo of the clamped page/per_page.
+            queuePage = data.page || 1;
+            queuePerPage = data.per_page || 50;
+            queueTotalPages = data.total_pages || 0;
+
             // Hash includes id, status, exercise, and language so we detect
             // when the running item actually changes (new session linked, etc.)
             const hash = JSON.stringify(items.map(i => i.id + '|' + i.status + '|' + (i.exercise||'') + '|' + (i.language||'')));
-            if (hash === lastQueueHash) return;
+            if (!force && hash === lastQueueHash) return;
             lastQueueHash = hash;
             console.log('[dashboard] queue:', items.length, 'items,', data.running, 'running', JSON.stringify(items.map(i => i.id.substring(0,8)+' '+i.status)));
 
-            // Update progress bar segments
+            // Update progress bar segments, bulk buttons, pagination controls,
+            // then rebuild the table body from the page slice.
             updateProgressBar(data);
-
-            // Find the actual <tbody> inside the queue table
-            const tbodyEl = document.getElementById('queue-table-body');
-            if (!tbodyEl) return;
-            const tbody = tbodyEl.querySelector('tbody') || tbodyEl;
-
-            // Always rebuild from scratch to avoid stale DOM state
-            tbody.innerHTML = '';
-
-            items.forEach(item => {
-                const row = document.createElement('tr');
-                row.dataset.itemId = item.id;
-                row.innerHTML = buildQueueRowHTML(item);
-                tbody.appendChild(row);
-            });
+            updateQueueBulkButtons(data);
+            updateQueuePagination(data);
+            renderQueueRows(items);
+            updateQueueEmptyState(items);
 
             console.log('[dashboard] queue: rebuilt', items.length, 'rows');
         } catch (e) { console.warn('pollQueue failed:', e); }
+    }
+
+    function renderQueueRows(items) {
+        // Find the actual <tbody> inside the queue table
+        const tbodyEl = document.getElementById('queue-table-body');
+        if (!tbodyEl) return;
+        const tbody = tbodyEl.querySelector('tbody') || tbodyEl;
+
+        // Always rebuild from scratch to avoid stale DOM state
+        tbody.innerHTML = '';
+
+        items.forEach(item => {
+            const row = document.createElement('tr');
+            row.dataset.itemId = item.id;
+            row.innerHTML = buildQueueRowHTML(item);
+            tbody.appendChild(row);
+        });
+    }
+
+    function updateQueueEmptyState(items) {
+        const empty = document.getElementById('queue-empty-state');
+        const table = document.getElementById('queue-table');
+        if (items.length === 0) {
+            if (empty) {
+                // The message reflects the active filter; the unfiltered
+                // empty case keeps the original wording.
+                empty.textContent = queueFilter ? ('No ' + queueFilter + ' items') : 'No items in queue';
+                empty.style.display = 'block';
+            }
+            if (table) table.style.display = 'none';
+        } else {
+            if (empty) empty.style.display = 'none';
+            if (table) table.style.display = 'table';
+        }
+    }
+
+    function updateQueueBulkButtons(data) {
+        // Retry/Delete Failed act on ALL failed items regardless of the
+        // active filter, so they key off the GLOBAL failed count.
+        const failed = data.failed || 0;
+        const retryBtn = document.getElementById('retry-failed-btn');
+        const deleteBtn = document.getElementById('delete-failed-btn');
+        if (retryBtn) retryBtn.disabled = failed === 0;
+        if (deleteBtn) deleteBtn.disabled = failed === 0;
+    }
+
+    function updateQueuePagination(data) {
+        const total = data.total || 0;
+        const totalPages = data.total_pages || 0;
+        queueTotalPages = totalPages;
+
+        // The whole controls row hides only when the queue is empty across
+        // all statuses; a filtered-empty view keeps the filter reachable.
+        const globalTotal = (data.pending || 0) + (data.running || 0) + (data.grading || 0)
+            + (data.completed || 0) + (data.failed || 0) + (data.cancelled || 0);
+        const row = document.getElementById('queue-pagination');
+        if (row) row.style.display = globalTotal > 0 ? 'flex' : 'none';
+
+        const pageControls = document.getElementById('queue-page-controls');
+        if (pageControls) pageControls.style.display = total > 0 ? 'inline-flex' : 'none';
+
+        const countLabel = document.getElementById('queue-count-label');
+        if (countLabel) countLabel.textContent = total + ' items';
+        const pageLabel = document.getElementById('queue-page-label');
+        if (pageLabel) pageLabel.textContent = 'Page ' + queuePage + ' of ' + totalPages;
+        const prev = document.getElementById('queue-prev');
+        const next = document.getElementById('queue-next');
+        if (prev) prev.disabled = queuePage <= 1;
+        if (next) next.disabled = queuePage >= totalPages;
+
+        // The queue header count follows the filtered total (what the table shows).
+        const headerCount = document.getElementById('queue-total-count');
+        if (headerCount) {
+            headerCount.textContent = '(' + total + ' items)';
+            headerCount.style.display = total > 0 ? 'inline' : 'none';
+        }
+    }
+
+    function onQueueFilterChange() {
+        queueFilter = document.getElementById('queue-status-filter').value;
+        queuePage = 1;
+        pollQueue(true);
+    }
+
+    function onQueuePerPageChange() {
+        queuePerPage = parseInt(document.getElementById('queue-per-page').value, 10) || 50;
+        queuePage = 1;
+        pollQueue(true);
+    }
+
+    function queueGotoPage(delta) {
+        const target = queuePage + delta;
+        if (target < 1 || target > queueTotalPages) return;
+        queuePage = target;
+        pollQueue(true);
     }
 
     function buildQueueRowHTML(item) {
@@ -553,6 +700,7 @@
     updateElapsedTimes();  // initial call
     setInterval(pollActiveRuns, 5000);
     pollActiveRuns();      // initial call
+    initQueueViewState();  // read the server-rendered filter/page/per_page
     setInterval(pollQueue, 5000);
     pollQueue();           // initial call
 
@@ -778,6 +926,43 @@
         } catch (e) {
             console.error('Error clearing completed items:', e);
             showToast('Failed to clear completed items');
+        }
+    }
+
+    // Retry ALL failed queue items (any category) — additive action, no
+    // confirm; then refresh the queue view immediately.
+    async function retryFailedQueue() {
+        try {
+            const response = await fetch('/api/benchmark/queue/retry-failed', {
+                method: 'POST'
+            });
+            const data = await response.json();
+            showToast('Re-queued ' + (data.count || 0) + ' failed item(s)');
+            pollQueue(true);
+        } catch (e) {
+            console.error('Error retrying failed items:', e);
+            showToast('Failed to retry failed items');
+        }
+    }
+
+    // Delete ALL failed queue items — destructive, so confirm first. After
+    // the shrink the current page may be beyond the last page; the server
+    // clamps to the last page (or 1) and echoes it, and pollQueue(true)
+    // syncs the view state from the echo.
+    async function deleteFailedQueue() {
+        if (!confirm('Delete ALL failed items from the queue? This is permanent for the queue view (result files on disk are kept). Are you sure?')) {
+            return;
+        }
+        try {
+            const response = await fetch('/api/benchmark/queue/remove-failed', {
+                method: 'POST'
+            });
+            const data = await response.json();
+            showToast('Removed ' + (data.count || 0) + ' failed item(s)');
+            pollQueue(true);
+        } catch (e) {
+            console.error('Error removing failed items:', e);
+            showToast('Failed to remove failed items');
         }
     }
 
