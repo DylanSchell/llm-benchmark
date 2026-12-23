@@ -146,8 +146,12 @@ launch) unless explicitly asked.
 - `config.yaml` carries a pre-existing local modification (the dependency-mirror block) and is
   never committed; `config.example.yaml` is the canonical doc. Leave it unstaged or
   `git restore` it — never re-"discover" it as an unexplained change.
-- Two remotes: `origin` (Forgejo, `ssh://dylan@git.schell.io:2222/dylan/llm-benchmark.git`)
-  and `github` (DylanSchell/llm-benchmark). "Push" means both unless the user names one.
+- Push to `origin` only (Forgejo, `ssh://dylan@git.schell.io:2222/dylan/llm-benchmark.git`).
+  A Forgejo push mirror syncs every branch and tag to `github` (DylanSchell/llm-benchmark,
+  public) within seconds of any push — event-driven, with an 8h periodic safety net — so
+  "push" never means two remotes. Never push to `github` directly: the mirror uses
+  `git push --mirror` semantics and force-pushes, so direct-side divergence is overwritten
+  at the next sync. Ref deletions propagate at the next sync and can lag a few minutes.
 - "Ready for CI" means committed AND pushed — CI and Flux only act on pushed commits. Report
   the hash and diff stats; verify CI started; if you cannot push, say so.
 - Substantive work goes on a feature branch; never commit feature work to main while a run is
