@@ -1,0 +1,32 @@
+[package]
+name = "dataset-collect"
+version = "0.1.0"
+edition = "2021"
+authors = ["llm-benchmark contributors"]
+license = "MIT"
+description = "Collect and verify the embed-ready dataset bundles (docs/specs/dataset-bundle-mirroring.md §4)"
+publish = false
+
+# This package is deliberately EXCLUDED from the root workspace (see `exclude`
+# in the root Cargo.toml): it drags in the whole sourcing stack (parquet,
+# arrow, zip, csv), and the app build must not pay to compile it. Being
+# excluded, it cannot use `workspace = true` inheritance and carries its own
+# committed Cargo.lock (CI lints it with --locked). No empty `[workspace]`
+# table is needed: a package outside any workspace root is its own root.
+#
+# Dependency versions mirror the root [workspace.dependencies] declarations
+# verbatim; the three -build path dependencies resolve their own `workspace =
+# true` inheritance from the root workspace manifest.
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+walkdir = "2.5"
+
+# The sourcing machinery — called into, never reimplemented (constraint: reuse
+# the same entry points the build scripts call).
+benchmark-exercises-build = { path = "../../crates/benchmark-exercises-build" }
+benchmark-sweb-build = { path = "../../crates/benchmark-sweb-build" }
+benchmark-qa-build = { path = "../../crates/benchmark-qa-build" }

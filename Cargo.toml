@@ -16,6 +16,11 @@ members = [
     "benchmark-reporter",
     "benchmark-cli",
 ]
+# tools/dataset-collect is deliberately excluded: it carries the whole dataset
+# sourcing stack (parquet, arrow, zip, csv), which the app build must not pay to
+# compile, and it keeps its own committed Cargo.lock. See
+# docs/specs/dataset-bundle-mirroring.md §4.
+exclude = ["tools"]
 default-members = ["."]
 
 [package]

@@ -64,6 +64,14 @@ jobs:
         # --all-targets lints tests too; the build job compiles them but never lints them.
         run: cargo clippy --all --workspace --all-targets --locked -- -D warnings
 
+      - name: Lint dataset-collect tool
+        # tools/dataset-collect is excluded from the root workspace (it carries the dataset
+        # sourcing stack the app build must not compile), so `--workspace` above does not
+        # lint it; gate it here with the same bars. Same pair as `./build.sh lint`.
+        run: |
+          cargo fmt --manifest-path tools/dataset-collect/Cargo.toml --check
+          cargo clippy --manifest-path tools/dataset-collect/Cargo.toml --all-targets --locked -- -D warnings
+
   build:
     name: build
     runs-on: ubuntu-latest
