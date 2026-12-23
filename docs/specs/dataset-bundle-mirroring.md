@@ -440,8 +440,10 @@ settled.
 ## 10. Open questions
 
 1. ~~QA: converted bundle or raw bytes?~~ **Resolved 2026-12-23: converted bundles** (§8).
-2. **Generic package registry or release assets?** Needs one API call against the instance to
-   confirm the registry is enabled (§3.1).
+2. ~~Generic package registry or release assets?~~ **Resolved 2026-12-23: the generic package
+   registry, confirmed working on the live instance** (§3.1). Verified by a real upload (201),
+   download (200) and delete (204); it is enabled by default and has held data since the 2026-04-18
+   install. Release assets remain a fallback, not the plan.
 3. **Should the tarball carry the file modes?** §3.4 assumes yes — tar does natively — which would
    let the mode sidecar be deleted rather than regenerated. Confirm against `write_mode_manifest`
    before committing to it.
