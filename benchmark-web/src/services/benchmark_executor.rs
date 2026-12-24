@@ -708,11 +708,12 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): the reply text itself, framed by
-        // first-token and completion lines, streams to the session output
-        // (and thus the dashboard preview) while the request runs. Prompts
-        // and reasoning text never reach it. The thinking level (issue
-        // #44) is extracted before the reporter takes its mutable borrow.
+        // Live progress (issue #43): the model's full output — reasoning
+        // and reply alike — framed by first-token and completion lines,
+        // streams to the session output (and thus the dashboard preview)
+        // while the request runs. Prompts never reach it. The thinking
+        // level (issue #44) is extracted before the reporter takes its
+        // mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "MMLU", question.id.as_str());
         let reply = client
@@ -886,11 +887,12 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): the reply text itself, framed by
-        // first-token and completion lines, streams to the session output
-        // (and thus the dashboard preview) while the request runs. Prompts
-        // and reasoning text never reach it. The thinking level (issue
-        // #44) is extracted before the reporter takes its mutable borrow.
+        // Live progress (issue #43): the model's full output — reasoning
+        // and reply alike — framed by first-token and completion lines,
+        // streams to the session output (and thus the dashboard preview)
+        // while the request runs. Prompts never reach it. The thinking
+        // level (issue #44) is extracted before the reporter takes its
+        // mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "GPQA", question.id.as_str());
         let reply = client
@@ -1079,11 +1081,12 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): the reply text itself, framed by
-        // first-token and completion lines, streams to the session output
-        // (and thus the dashboard preview) while the request runs. Prompts
-        // and reasoning text never reach it. The thinking level (issue
-        // #44) is extracted before the reporter takes its mutable borrow.
+        // Live progress (issue #43): the model's full output — reasoning
+        // and reply alike — framed by first-token and completion lines,
+        // streams to the session output (and thus the dashboard preview)
+        // while the request runs. Prompts never reach it. The thinking
+        // level (issue #44) is extracted before the reporter takes its
+        // mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter =
             QaProgressReporter::new(session, "MMLU-Pro", question.question_id.as_str());
@@ -1303,11 +1306,12 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): the reply text itself, framed by
-        // first-token and completion lines, streams to the session output
-        // (and thus the dashboard preview) while the request runs. Prompts
-        // and reasoning text never reach it. The thinking level (issue
-        // #44) is extracted before the reporter takes its mutable borrow.
+        // Live progress (issue #43): the model's full output — reasoning
+        // and reply alike — framed by first-token and completion lines,
+        // streams to the session output (and thus the dashboard preview)
+        // while the request runs. Prompts never reach it. The thinking
+        // level (issue #44) is extracted before the reporter takes its
+        // mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "AIME", question.id.as_str());
         let reply = client
@@ -2187,12 +2191,10 @@ impl BenchmarkExecutor {
 /// activity instead of silence — the preview streams session output
 /// generically, so these lines reach it without any preview change.
 ///
-/// The reply text itself is the product: content events append verbatim
-/// between the first-token line and the completion line — that stream IS
-/// the progress signal. Prompts never reach logs or session output, and
-/// reasoning text is never emitted (the events count it for liveness only),
-/// so there is no path by which this reporter could leak benchmark prompts
-/// or the model's hidden deliberation.
+/// The model's full output is the product: reasoning and content events
+/// append verbatim between the first-token line and the completion line —
+/// that stream IS the progress signal, exactly as agent runs already stream
+/// theirs. Prompts never reach logs or session output.
 ///
 /// Count events are deliberately NOT rendered: the visible text is the
 /// liveness proof, and interleaving count lines would break the answer
@@ -2224,9 +2226,10 @@ impl<'a> QaProgressReporter<'a> {
                     format_duration(latency)
                 ));
             }
-            // The reply text: appended verbatim — this is what the preview
-            // exists to show.
-            QaProgressEvent::Content(text) => {
+            // The model's output — reasoning and the reply alike — appended
+            // verbatim: the preview shows everything, exactly as agent runs
+            // already stream theirs.
+            QaProgressEvent::Reasoning(text) | QaProgressEvent::Content(text) => {
                 self.session.emit_output(&text);
             }
             // Count events are ignored: the visible text is the progress
@@ -2505,16 +2508,18 @@ mod tests {
     // QA progress reporting (issue #43): metadata-only session output.
     // ------------------------------------------------------------------
 
-    /// The preview's product is the reply text: content events append
-    /// verbatim between the first-token line and the completion line; count
-    /// events are ignored (the visible text is the progress signal).
+    /// The preview's product is the model's full output: reasoning and
+    /// content events append verbatim between the first-token line and the
+    /// completion line; count events are ignored (the visible text is the
+    /// progress signal).
     #[test]
-    fn progress_reporter_streams_content_with_framing() {
+    fn progress_reporter_streams_reasoning_and_content() {
         let mut session = test_session();
         let mut reporter = QaProgressReporter::new(&mut session, "GPQA", "gpqa-042");
         reporter.handle(QaProgressEvent::FirstToken {
             latency: Duration::from_secs(45),
         });
+        reporter.handle(QaProgressEvent::Reasoning("Deliberating".to_string()));
         reporter.handle(QaProgressEvent::Content("The answer is C".to_string()));
         // Count events produce no lines — the text is the liveness signal.
         reporter.handle(QaProgressEvent::Tokens { total: 256 });
@@ -2523,10 +2528,12 @@ mod tests {
             duration: Duration::from_secs(782),
         });
         // Readable only after the reporter's borrow of the session ends.
+        // Reasoning and content concatenate verbatim — no separator is
+        // inserted, matching the agent stream.
         let output = session.get_accumulated_output();
         assert_eq!(
             output,
-            "GPQA gpqa-042: first token after 45s\nThe answer is C\nGPQA gpqa-042: completed in 13m02s (256 tokens)\n",
+            "GPQA gpqa-042: first token after 45s\nDeliberatingThe answer is C\nGPQA gpqa-042: completed in 13m02s (256 tokens)\n",
             "got: {output}"
         );
     }
