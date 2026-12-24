@@ -415,6 +415,24 @@ impl BenchmarkQueue {
             .cloned()
             .collect()
     }
+
+    /// Get all non-terminal items — PENDING, RUNNING and GRADING.
+    ///
+    /// This is the set the schedulers de-dupe against: an item that is queued,
+    /// running, or mid-grading must suppress a re-schedule of the same key
+    /// exactly like a pending one does (issue #37 — de-dupe used to read only
+    /// the pending items, so re-scheduling while a run was in flight
+    /// double-queued the in-flight item). Terminal items never suppress:
+    /// re-running a FAILED item is a retry, and re-benchmarking a COMPLETED
+    /// one is a deliberate act.
+    pub fn get_active_items(&self) -> Vec<BenchmarkQueueItem> {
+        let data = recover_poisoned(self.data.lock());
+        data.all_items
+            .iter()
+            .filter(|item| !item.status.is_terminal())
+            .cloned()
+            .collect()
+    }
     /// Returns a future that resolves when the queue may have new items.
     /// Used by the queue worker to avoid busy-polling.
     pub async fn wait_for_item(&self) {
@@ -521,6 +539,61 @@ mod tests {
             .find(|i| i.id == first.id)
             .expect("first item");
         assert_eq!(finished.status, QueueItemStatus::COMPLETED);
+    }
+
+    /// get_active_items returns PENDING + RUNNING + GRADING and excludes every
+    /// terminal state — the set the schedulers de-dupe against (issue #37):
+    /// in-flight items must suppress a re-queue exactly like pending ones.
+    #[test]
+    fn get_active_items_covers_pending_running_grading_only() {
+        let queue = BenchmarkQueue::new();
+        let make = |id: &str| {
+            BenchmarkQueueItem::new(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                "python".to_string(),
+                id.to_string(),
+                false,
+            )
+        };
+
+        let running = make("running");
+        let grading = make("grading");
+        let completed = make("completed");
+        let failed = make("failed");
+        let cancelled = make("cancelled");
+        let pending = make("pending");
+        for item in [
+            &running, &grading, &completed, &failed, &cancelled, &pending,
+        ] {
+            queue.add(item.clone());
+        }
+
+        // Drive each into a distinct lifecycle state through the real transitions.
+        assert_eq!(
+            queue.poll_by_id(&running.id).expect("poll").status,
+            QueueItemStatus::RUNNING
+        );
+        let p2 = queue.poll_by_id(&grading.id).expect("poll");
+        assert!(queue.mark_grading_current(&p2.id));
+        let p3 = queue.poll_by_id(&completed.id).expect("poll");
+        assert!(queue.complete_current(&p3.id));
+        let p4 = queue.poll_by_id(&failed.id).expect("poll");
+        assert!(queue.fail_current(&p4.id));
+        assert!(queue.cancel_item(&cancelled.id));
+
+        let mut active: Vec<String> = queue.get_active_items().into_iter().map(|i| i.id).collect();
+        active.sort();
+        let mut expected = vec![grading.id.clone(), pending.id.clone(), running.id.clone()];
+        expected.sort();
+        assert_eq!(
+            active, expected,
+            "only PENDING/RUNNING/GRADING items are active"
+        );
+
+        // The pending-only accessor is unchanged: one PENDING item remains.
+        assert_eq!(queue.get_pending_items().len(), 1);
     }
 
     /// An MMLU item with a concurrency override + batch id, built the way the

@@ -129,7 +129,8 @@ impl QueueProcessor {
     /// Schedule a batch of benchmark runs.
     /// Never uses "all" exercises - always expands to individual exercise items.
     /// Skips exercises that have already been completed successfully (unless retry mode).
-    /// Also, skip exercises that are already pending/running in the queue (unless retry mode).
+    /// Also, skip exercises that are already pending, running, or grading in the queue
+    /// (unless retry mode) — see [`BenchmarkQueue::get_active_items`].
     pub fn schedule_batch(
         &self,
         agent_name: String,
@@ -143,7 +144,7 @@ impl QueueProcessor {
         let effective_model = &model;
 
         // Get existing queue items to check for duplicates
-        let existing_items = self.queue.get_pending_items();
+        let existing_items = self.queue.get_active_items();
         let existing_keys: std::collections::HashSet<(String, String, String)> = existing_items
             .iter()
             .map(|item| {
@@ -397,7 +398,7 @@ impl QueueProcessor {
         retry: bool,
     ) -> Vec<BenchmarkQueueItem> {
         let mut items = Vec::new();
-        let existing = self.queue.get_pending_items();
+        let existing = self.queue.get_active_items();
         let existing_keys: std::collections::HashSet<(String, String, String)> = existing
             .iter()
             .map(|i| (i.agent_name.clone(), i.language.clone(), i.exercise.clone()))
@@ -451,7 +452,7 @@ impl QueueProcessor {
         retry: bool,
     ) -> Vec<BenchmarkQueueItem> {
         let mut items = Vec::new();
-        let existing = self.queue.get_pending_items();
+        let existing = self.queue.get_active_items();
         let existing_keys: std::collections::HashSet<(String, String, String)> = existing
             .iter()
             .map(|i| (i.agent_name.clone(), i.language.clone(), i.exercise.clone()))
@@ -553,7 +554,7 @@ impl QueueProcessor {
     ) -> Vec<BenchmarkQueueItem> {
         let batch_id = Uuid::new_v4().to_string();
         let mut items = Vec::new();
-        let existing = self.queue.get_pending_items();
+        let existing = self.queue.get_active_items();
         let existing_keys: std::collections::HashSet<(String, String, String)> = existing
             .iter()
             .map(|i| (i.agent_name.clone(), i.language.clone(), i.exercise.clone()))
@@ -1347,6 +1348,202 @@ mod tests {
         );
         assert_eq!(items.len(), 1, "completed day01 must be skipped");
         assert_eq!(items[0].exercise, "day02");
+    }
+
+    // =====================================================================
+    // In-flight dedupe (issue #37): RUNNING and GRADING items suppress a
+    // re-schedule exactly like PENDING ones — only terminal items
+    // (COMPLETED/FAILED/CANCELLED) let a re-queue through, and retry=true
+    // bypasses dedupe entirely.
+    // =====================================================================
+
+    /// Seed an item as in-flight through the real worker path: add it, poll
+    /// it (→ RUNNING in all three queue views), optionally advance it to
+    /// GRADING. Mirrors what the queue worker does while a run is live.
+    fn seed_in_flight(processor: &QueueProcessor, item: BenchmarkQueueItem, grading: bool) {
+        processor.queue().add(item);
+        let polled = processor.queue().poll_next().expect("seeded item polls");
+        if grading {
+            assert!(processor.queue().mark_grading_current(&polled.id));
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_aoc_skips_running_and_grading_days() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+
+        seed_in_flight(
+            &processor,
+            BenchmarkQueueItem::with_category(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                "aoc2015".to_string(),
+                "day01".to_string(),
+                false,
+                Category::Aoc2015,
+            ),
+            false, // RUNNING
+        );
+        seed_in_flight(
+            &processor,
+            BenchmarkQueueItem::with_category(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                "aoc2015".to_string(),
+                "day02".to_string(),
+                false,
+                Category::Aoc2015,
+            ),
+            true, // GRADING
+        );
+
+        let items = processor.schedule_aoc(
+            "pi".to_string(),
+            vec![1, 2, 3],
+            "m".to_string(),
+            None,
+            "tester".to_string(),
+            false,
+        );
+        assert_eq!(
+            items.len(),
+            1,
+            "in-flight day01 (RUNNING) and day02 (GRADING) must suppress a re-schedule"
+        );
+        assert_eq!(items[0].exercise, "day03");
+
+        let items = processor.schedule_aoc(
+            "pi".to_string(),
+            vec![1, 2, 3],
+            "m".to_string(),
+            None,
+            "tester".to_string(),
+            true,
+        );
+        assert_eq!(items.len(), 3, "retry=true bypasses dedupe");
+    }
+
+    #[tokio::test]
+    async fn schedule_sweb_skips_running_instance() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+
+        seed_in_flight(
+            &processor,
+            BenchmarkQueueItem::with_category(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                benchmark_core::sweb_runner::SWEB_LANGUAGE.to_string(),
+                "inst-1".to_string(),
+                false,
+                Category::Sweb,
+            ),
+            false, // RUNNING
+        );
+
+        let items = processor.schedule_sweb(
+            "pi".to_string(),
+            vec!["inst-1".to_string(), "inst-2".to_string()],
+            "m".to_string(),
+            None,
+            false,
+        );
+        assert_eq!(
+            items.len(),
+            1,
+            "the RUNNING instance must suppress its re-queue"
+        );
+        assert_eq!(items[0].exercise, "inst-2");
+
+        let items = processor.schedule_sweb(
+            "pi".to_string(),
+            vec!["inst-1".to_string(), "inst-2".to_string()],
+            "m".to_string(),
+            None,
+            true,
+        );
+        assert_eq!(items.len(), 2, "retry=true bypasses dedupe");
+    }
+
+    #[tokio::test]
+    async fn schedule_mmlu_skips_running_question() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+
+        seed_in_flight(
+            &processor,
+            BenchmarkQueueItem::with_category(
+                QA_AGENT.to_string(),
+                "m".to_string(),
+                None,
+                "college_biology".to_string(),
+                "college_biology-0001".to_string(),
+                false,
+                Category::Mmlu,
+            ),
+            true, // GRADING — the detached grading task has not saved yet
+        );
+
+        let questions = vec![
+            mmlu_question("college_biology-0001", "college_biology"),
+            mmlu_question("college_biology-0002", "college_biology"),
+        ];
+        let items = processor.schedule_mmlu(questions.clone(), "m".to_string(), 0, 7, false);
+        assert_eq!(
+            items.len(),
+            1,
+            "the GRADING question must suppress its re-queue"
+        );
+        assert_eq!(items[0].exercise, "college_biology-0002");
+
+        let items = processor.schedule_mmlu(questions, "m".to_string(), 0, 7, true);
+        assert_eq!(items.len(), 2, "retry=true bypasses dedupe");
+    }
+
+    #[tokio::test]
+    async fn schedule_batch_skips_running_exercise() {
+        let results = tempdir().expect("tempdir");
+        let processor = test_processor(results.path()).await;
+
+        seed_in_flight(
+            &processor,
+            BenchmarkQueueItem::new(
+                "pi".to_string(),
+                "m".to_string(),
+                None,
+                "rust".to_string(),
+                "two-sum".to_string(),
+                false,
+            ),
+            false, // RUNNING
+        );
+
+        let items = processor.schedule_batch(
+            "pi".to_string(),
+            vec!["rust".to_string()],
+            "m".to_string(),
+            None,
+            Some("two-sum".to_string()),
+            false,
+        );
+        assert!(
+            items.is_empty(),
+            "the RUNNING exercise must suppress its re-queue"
+        );
+
+        let items = processor.schedule_batch(
+            "pi".to_string(),
+            vec!["rust".to_string()],
+            "m".to_string(),
+            None,
+            Some("two-sum".to_string()),
+            true,
+        );
+        assert_eq!(items.len(), 1, "retry=true bypasses dedupe");
     }
 
     // =====================================================================
