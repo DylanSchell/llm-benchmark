@@ -405,7 +405,8 @@ fn pool_accessor_returns_198_unique_ids_with_valid_answers() {
 /// A correct answer saves a graded result and leaves the session COMPLETED;
 /// the result carries the GPQA plumbing (`qa_graded = Some(true)`,
 /// `qa_shots = Some(0)`, no seed/year/part; no MMLU fields), the concise
-/// verdict, and nothing of the prompt or the raw reply.
+/// verdict; the session output streams the reply text itself (the preview's
+/// product), but never the prompt.
 #[tokio::test]
 async fn gpqa_correct_answer_completes_and_saves_a_graded_result() {
     let question = &benchmark_qa::gpqa::gpqa_questions()[0];
@@ -481,9 +482,10 @@ async fn gpqa_correct_answer_completes_and_saves_a_graded_result() {
         !output.contains(question.question.as_str()),
         "the prompt must never be emitted"
     );
+    // The reply text IS the preview's product: it streams verbatim.
     assert!(
-        !output.contains(filler),
-        "the raw reply must never be emitted"
+        output.contains(filler),
+        "the streamed reply reaches the preview; got: {output}"
     );
 
     // The prompt the endpoint received: the zero-shot CoT shape over the
