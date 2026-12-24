@@ -169,14 +169,16 @@ impl BenchmarkQueueItem {
         }
     }
 
-    /// Retry: reset to pending and return a clone.
+    /// Retry: reset to pending in place and return the RESET entry (a clone
+    /// of the post-reset state). Callers re-queue what is returned — the
+    /// pre-reset state (FAILED + stale session fields) must never reach the
+    /// pending queue or `all_items` again (issue #38's ghost row).
     pub fn retry(&mut self) -> Self {
-        let cloned = self.clone();
         self.status = QueueItemStatus::PENDING;
         self.session_id = None;
         self.started_at = None;
         self.finished_at = None;
-        cloned
+        self.clone()
     }
 
     /// The benchmark category as a lowercase string (for serialization/UI).
