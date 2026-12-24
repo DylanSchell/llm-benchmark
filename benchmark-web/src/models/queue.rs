@@ -141,11 +141,12 @@ impl BenchmarkQueue {
     /// removed the item from `inner`.
     fn mark_running(data: &mut InnerQueue, item: &mut BenchmarkQueueItem) {
         item.status = QueueItemStatus::RUNNING;
-        // Update all_items so get_all_items() reflects RUNNING status
+        // Update all_items so get_all_items() reflects RUNNING status. Every
+        // same-id entry is updated, not just the first: a transient duplicate
+        // must never leave a stale row behind (issue #38 hardening).
         for existing in data.all_items.iter_mut() {
             if existing.id == item.id {
                 *existing = item.clone();
-                break;
             }
         }
         // Track the item by ID so multiple parallel workers can coexist
@@ -160,7 +161,6 @@ impl BenchmarkQueue {
                 if existing.id == item_id {
                     existing.status = QueueItemStatus::COMPLETED;
                     existing.finished_at = Some(chrono::Utc::now());
-                    break;
                 }
             }
             true
@@ -177,7 +177,6 @@ impl BenchmarkQueue {
                 if existing.id == item_id {
                     existing.status = QueueItemStatus::FAILED;
                     existing.finished_at = Some(chrono::Utc::now());
-                    break;
                 }
             }
             true
@@ -281,11 +280,14 @@ impl BenchmarkQueue {
         removed
     }
 
-    /// Retry a failed item by re-adding it to the queue.
-    /// Lock is released before calling self.add() to avoid deadlock
-    /// (std::sync::Mutex is not reentrant).
+    /// Retry a failed item by id: reset its `all_items` entry in place
+    /// (`BenchmarkQueueItem::retry`) and push the RESET entry onto the
+    /// pending queue — `inner` only. Never `add()`: that appends a second
+    /// `all_items` entry for the same id, and `mark_running`/`complete_current`
+    /// update only the first same-id entry, so the appended clone stays FAILED
+    /// forever — the ghost row of issue #38. Returns the reset (PENDING) entry.
     pub fn retry_item(&self, item_id: &str) -> Option<BenchmarkQueueItem> {
-        let new_item = {
+        let reset = {
             let mut data = recover_poisoned(self.data.lock());
             let mut found = None;
             for item in data.all_items.iter_mut() {
@@ -294,14 +296,16 @@ impl BenchmarkQueue {
                     break;
                 }
             }
+            if let Some(ref item) = found {
+                data.inner.push_back(item.clone());
+            }
             found
-            // MutexGuard dropped here — lock released before add()
         };
-
-        if let Some(ref item) = new_item {
-            self.add(item.clone());
+        if reset.is_some() {
+            // Wake the worker outside the lock, the way add() does.
+            self.notifier.notify_waiters();
         }
-        new_item
+        reset
     }
 
     /// Re-queue every FAILED item (any category) — the bulk counterpart of
@@ -312,9 +316,10 @@ impl BenchmarkQueue {
     /// onto the pending queue. No pre-retry clone, no second `all_items`
     /// entry, no duplicate ids, one `notify_waiters` for the whole batch.
     ///
-    /// A stale FAILED clone left in the pending queue by the single-item
-    /// retry path (its `add()` queues the pre-retry state) is dropped for the
-    /// re-queued ids, so exactly one pending entry per id survives.
+    /// A stale FAILED clone in the pending queue — an artifact of the
+    /// pre-#38 single-item retry path, which the current `retry_item` no
+    /// longer produces — is dropped for the re-queued ids, so exactly one
+    /// pending entry per id survives. The retain is purely defensive now.
     ///
     /// Returns the re-queued (reset) items in `all_items` insertion order.
     pub fn retry_failed(&self) -> Vec<BenchmarkQueueItem> {
@@ -876,6 +881,79 @@ mod tests {
         );
         assert_eq!(data.inner[0].id, failed_id);
         assert_eq!(data.inner[0].status, QueueItemStatus::PENDING);
+    }
+
+    /// Issue #38 regression: a single-item retry must not leave a ghost row.
+    /// The old path re-queued the PRE-retry FAILED clone via `add()`, which
+    /// also appends to `all_items` — the id existed twice, and
+    /// `mark_running`/`complete_current` only ever update the FIRST same-id
+    /// entry, so the appended FAILED clone stayed FAILED for the lifetime of
+    /// the process (and survived "Clear Completed/Cancelled", which keeps
+    /// FAILED rows visible). The fix resets the entry in place and pushes the
+    /// RESET entry onto the pending queue only.
+    #[test]
+    fn retry_item_leaves_no_ghost_row_through_completion() {
+        let queue = BenchmarkQueue::new();
+        let failed_id = make_failed(&queue, "ghost-1");
+
+        // Sanity: exactly one entry, FAILED.
+        assert_eq!(queue.get_all_items().len(), 1);
+
+        let retried = queue.retry_item(&failed_id).expect("retry succeeds");
+        assert_eq!(
+            retried.status,
+            QueueItemStatus::PENDING,
+            "retry returns the reset entry, not the pre-retry FAILED clone"
+        );
+        assert!(
+            retried.session_id.is_none()
+                && retried.started_at.is_none()
+                && retried.finished_at.is_none(),
+            "the reset entry carries no stale session state"
+        );
+
+        // No ghost: still exactly one all_items entry, now PENDING.
+        let entries: Vec<_> = queue
+            .get_all_items()
+            .into_iter()
+            .filter(|i| i.id == failed_id)
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "retry must not append a second all_items entry for the id"
+        );
+        assert_eq!(entries[0].status, QueueItemStatus::PENDING);
+
+        // The pending queue holds exactly the reset entry.
+        let pending: Vec<_> = queue
+            .get_pending_items()
+            .into_iter()
+            .filter(|i| i.id == failed_id)
+            .collect();
+        assert_eq!(pending.len(), 1);
+
+        // Run it to completion.
+        let polled = queue.poll_next().expect("the reset entry is pollable");
+        assert_eq!(polled.id, failed_id);
+        assert_eq!(polled.status, QueueItemStatus::RUNNING);
+        assert!(queue.complete_current(&failed_id));
+
+        // Exactly one entry with the final status — no FAILED ghost anywhere.
+        let final_entries: Vec<_> = queue
+            .get_all_items()
+            .into_iter()
+            .filter(|i| i.id == failed_id)
+            .collect();
+        assert_eq!(final_entries.len(), 1, "exactly one entry after completion");
+        assert_eq!(final_entries[0].status, QueueItemStatus::COMPLETED);
+        assert!(
+            !queue
+                .get_all_items()
+                .iter()
+                .any(|i| i.status == QueueItemStatus::FAILED),
+            "no FAILED ghost row survives the re-run"
+        );
     }
 
     /// `remove_failed` removes exactly the FAILED items from BOTH
