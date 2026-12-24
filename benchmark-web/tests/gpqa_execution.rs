@@ -66,12 +66,14 @@ impl MockReply {
 }
 
 /// Shared mock state: the reply script (last entry repeats), the call count,
-/// and every prompt the endpoint received (for prompt-shape assertions).
+/// every prompt the endpoint received (for prompt-shape assertions), and
+/// every request body (for the issue-#44 `reasoning_effort` assertions).
 #[derive(Clone)]
 struct MockState {
     script: Arc<Mutex<Vec<MockReply>>>,
     calls: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 async fn chat_handler(
@@ -83,6 +85,7 @@ async fn chat_handler(
         .unwrap_or_default()
         .to_string();
     state.prompts.lock().unwrap().push(prompt);
+    state.bodies.lock().unwrap().push(body);
 
     let n = state.calls.fetch_add(1, Ordering::SeqCst);
     let reply = {
@@ -104,12 +107,13 @@ async fn chat_handler(
 }
 
 /// Spawn the mock endpoint on a loopback port. Returns its base URL and a
-/// handle to the shared state (call count, received prompts).
+/// handle to the shared state (call count, received prompts and bodies).
 async fn spawn_mock(script: Vec<MockReply>) -> (String, MockState) {
     let state = MockState {
         script: Arc::new(Mutex::new(script)),
         calls: Arc::new(AtomicUsize::new(0)),
         prompts: Arc::new(Mutex::new(Vec::new())),
+        bodies: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_handler))
@@ -503,6 +507,62 @@ async fn gpqa_correct_answer_completes_and_saves_a_graded_result() {
         !prompts[0].contains("with answers"),
         "zero-shot: no exemplar header"
     );
+
+    // Issue #44's byte-identical default: no thinking level on the session,
+    // so the request body carries NO `reasoning_effort` key and the saved
+    // result records none.
+    let bodies = mock.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].get("reasoning_effort").is_none(),
+        "an unselected run must not add the key"
+    );
+    drop(bodies);
+    assert_eq!(
+        saved.thinking_level, None,
+        "an unselected run records no level"
+    );
+    assert!(
+        wire.get("thinking_level").is_none(),
+        "the unset level is skipped in the saved result"
+    );
+}
+
+/// Issue #44 (executor leg, end to end): a GPQA session carrying a thinking
+/// level sends it to the endpoint as `reasoning_effort` — verbatim, the
+/// serving side does the alias handling — and the saved result records the
+/// level, so the effort behind the score is part of the result.
+#[tokio::test]
+async fn gpqa_thinking_level_reaches_the_endpoint_and_the_result() {
+    let question = &benchmark_qa::gpqa::gpqa_questions()[0];
+    let letter = (b'A' + question.answer) as char;
+    let (endpoint, mock) = spawn_mock(vec![MockReply::ok(&format!("Answer: {letter}"))]).await;
+    let harness = harness(&endpoint).await;
+    let sm = SessionManager::new();
+    let mut session = gpqa_session(&sm, &question.id, &question.domain);
+    session.thinking_level = Some("high".to_string());
+
+    let final_session = run(&harness, &sm, session).await;
+
+    assert_eq!(final_session.status, RunStatus::COMPLETED);
+
+    // The request body: `reasoning_effort` carries the selected level
+    // verbatim, and the rest of the well-formed request is untouched.
+    let bodies = mock.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["reasoning_effort"], serde_json::json!("high"));
+    assert_eq!(bodies[0]["model"], serde_json::json!(MODEL));
+    assert_eq!(bodies[0]["temperature"], serde_json::json!(0.0));
+    assert_eq!(bodies[0]["stream"], serde_json::json!(false));
+    drop(bodies);
+
+    // The saved result records the level.
+    let path = result_path(&harness.results_dir, &question.domain, &question.id);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let saved: AgentResult = serde_json::from_str(&raw).expect("parses");
+    assert_eq!(saved.thinking_level.as_deref(), Some("high"));
+    let wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(wire["thinking_level"], serde_json::json!("high"));
 }
 
 /// A graded-wrong answer is the measurement, not a failure: the result is
@@ -703,6 +763,7 @@ async fn schedule_qa_schedules_the_full_gpqa_pool_without_sampling() {
         0, // zero-shot
         0, // placeholder: GPQA has no runtime seed (see the test docs)
         false,
+        None,
         None,
     );
 

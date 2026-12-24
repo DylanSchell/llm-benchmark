@@ -26,14 +26,16 @@
 //! optional deterministic YEAR SUBSET (`?years=…` query parameter — a pure
 //! membership filter) stays query-only; when both are given the years filter
 //! applies FIRST and the sample is drawn from the filtered pool. The form's
-//! selectors are the model, the batch size, the per-run parallelism override
-//! and retry. See `services::benchmark_executor::BenchmarkExecutor::execute_qa_aime`.
+//! selectors are the model, the batch size, the reasoning-effort (thinking)
+//! level (issue #44), the per-run parallelism override and retry. See
+//! `services::benchmark_executor::BenchmarkExecutor::execute_qa_aime`.
 
 use super::queue::FlexibleForm;
-use super::{AppState, TemplateEngine};
+use super::{validate_qa_thinking_level, AppState, TemplateEngine};
 use crate::services::queue_processor::MMLU_MAX_PARALLELISM;
 use crate::services::result_service::qa::{self, QaRanking};
 use axum::extract::Query;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -196,8 +198,11 @@ pub async fn get_aime_ranking(Extension(state): Extension<AppState>) -> Json<Aim
 
 /// AIME run form page: /run/aime.
 ///
-/// No agent or thinking selector: AIME runs are direct chat-completions calls
-/// against the model under test. No shots or seed either: the prompts are
+/// No agent selector: AIME runs are direct chat-completions calls
+/// against the model under test. The form carries the issue-#44
+/// thinking-level selector, whose Default ("") option is the selection — an
+/// unselected run sends no `thinking_level` and stays byte-identical to a run
+/// from before the field existed. No shots or seed either: the prompts are
 /// zero-shot CoT and the accepted-answer sets are frozen in the dataset
 /// (pinned in `qa.lock.yaml`). The form's selectors are the model, the
 /// optional batch size `n` (blank = the full embedded pool; a number = a
@@ -250,6 +255,13 @@ pub struct ScheduleAimeRequest {
     /// semaphore, which may exceed the global limit.
     #[serde(default)]
     pub parallelism: Option<String>,
+    /// Optional reasoning-effort level (issue #44): blank (or absent) leaves
+    /// the run's inference request byte-identical to one without the field;
+    /// one of [`QA_THINKING_LEVELS`] otherwise — anything else is a 400
+    /// naming the field and the accepted values (see
+    /// [`validate_qa_thinking_level`]).
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     #[serde(default)]
     pub retry: bool,
 }
@@ -417,28 +429,59 @@ fn validate_schedule(request: &ScheduleAimeRequest) -> Result<ValidatedAimeSched
 /// executor ignores). The response's `count` reflects the selection;
 /// `years` echoes the parsed filter and `n` the resolved batch size (`null`
 /// each = the full pool / no sampling).
+///
+/// The optional `thinking_level` field (issue #44) is recorded on every
+/// queue item and echoed in the response (`null` = no level): the run's
+/// chat-completions requests then carry it as `reasoning_effort`. An invalid
+/// value is a real HTTP 400 naming the field and the accepted values; the
+/// other fields keep the historical 200 + error-JSON shape.
 pub async fn schedule_aime(
     Extension(state): Extension<AppState>,
     Query(query): Query<ScheduleAimeQuery>,
     FlexibleForm(request): FlexibleForm<ScheduleAimeRequest>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
+    // The thinking-level field (issue #44) answers an invalid value with a
+    // real HTTP 400 — the form's selector cannot produce one, so it only
+    // arrives hand-crafted, and a silent 200 would hide it. Route validation
+    // is the guard: a level is never silently dropped on the way to the
+    // endpoint. Every other field keeps the historical 200 + error-JSON
+    // shape below.
+    let thinking_level = match validate_qa_thinking_level(request.thinking_level.as_deref()) {
+        Ok(level) => level,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
+        }
+    };
+
     let validated = match validate_schedule(&request) {
         Ok(validated) => validated,
         Err(error) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "error": error,
-            }))
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
         }
     };
 
     let years = match parse_years(query.years.as_deref()) {
         Ok(years) => years,
         Err(error) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "error": error,
-            }))
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
         }
     };
 
@@ -448,24 +491,31 @@ pub async fn schedule_aime(
         validated.parallelism,
         years.clone(),
         validated.n,
+        thinking_level.clone(),
     );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(aime_item_to_map).collect();
-    Json(serde_json::json!({
-        "status": "scheduled",
-        "count": items.len(),
-        // The year subset in effect (null = the FULL embedded pool — every
-        // year 1983–2025). Order/duplicates are irrelevant to the filter;
-        // the echo shows what was requested.
-        "years": years,
-        // The resolved batch size (null = the FULL — or years-filtered —
-        // pool, no sampling).
-        "n": validated.n,
-        // The per-run concurrency override in effect (null = global limit).
-        // No seed key: AIME has no runtime seed (see the handler docs).
-        "parallelism": validated.parallelism,
-        "items": items_map,
-    }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "scheduled",
+            "count": items.len(),
+            // The year subset in effect (null = the FULL embedded pool — every
+            // year 1983–2025). Order/duplicates are irrelevant to the filter;
+            // the echo shows what was requested.
+            "years": years,
+            // The resolved batch size (null = the FULL — or years-filtered —
+            // pool, no sampling).
+            "n": validated.n,
+            // The per-run concurrency override in effect (null = global limit).
+            // No seed key: AIME has no runtime seed (see the handler docs).
+            "parallelism": validated.parallelism,
+            // The reasoning-effort level in effect (null = no level; the
+            // request body then stays byte-identical).
+            "thinking_level": thinking_level,
+            "items": items_map,
+        })),
+    )
 }
 
 /// Map an AIME queue item to a simple serializable shape (the same wire
@@ -501,6 +551,7 @@ mod tests {
             model: "test-model".to_string(),
             n: None,
             parallelism: parallelism.map(str::to_string),
+            thinking_level: None,
             retry: false,
         }
     }
@@ -733,5 +784,22 @@ mod tests {
                 year.questions
             );
         }
+    }
+
+    /// Issue #44: the schedule payload parses the `thinking_level` form
+    /// field; an absent field is `None` (the byte-identical default), a blank
+    /// one is `Some("")` — both resolve to "no level" in validation.
+    #[test]
+    fn schedule_request_parses_the_thinking_level_field() {
+        let parsed: ScheduleAimeRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=high").unwrap();
+        assert_eq!(parsed.thinking_level.as_deref(), Some("high"));
+
+        let absent: ScheduleAimeRequest = serde_urlencoded::from_str("model=m").unwrap();
+        assert_eq!(absent.thinking_level, None);
+
+        let blank: ScheduleAimeRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=").unwrap();
+        assert_eq!(blank.thinking_level.as_deref(), Some(""));
     }
 }

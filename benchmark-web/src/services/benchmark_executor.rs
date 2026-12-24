@@ -708,7 +708,14 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        let reply = client.chat(&model, &prompt, cancellation).await;
+        let reply = client
+            .chat(
+                &model,
+                &prompt,
+                cancellation,
+                session.thinking_level.as_deref(),
+            )
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let end_time = chrono::Utc::now();
 
@@ -767,6 +774,10 @@ impl BenchmarkExecutor {
                     .mmlu_seed(session.mmlu_seed)
                     .mmlu_shots(Some(shots))
                     .mmlu_graded(Some(true))
+                    // The reasoning-effort level the run was scheduled with
+                    // (issue #44): None when the form left it blank, and the
+                    // saved result then records no level.
+                    .thinking_level(session.thinking_level.clone())
                     .build();
 
                 session.emit_output(&format!("{verdict}\n"));
@@ -867,7 +878,14 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        let reply = client.chat(&model, &prompt, cancellation).await;
+        let reply = client
+            .chat(
+                &model,
+                &prompt,
+                cancellation,
+                session.thinking_level.as_deref(),
+            )
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let end_time = chrono::Utc::now();
 
@@ -931,6 +949,10 @@ impl BenchmarkExecutor {
                     .qa_seed(None)
                     .qa_year(None)
                     .qa_part(None)
+                    // The reasoning-effort level the run was scheduled with
+                    // (issue #44): None when the form left it blank, and the
+                    // saved result then records no level.
+                    .thinking_level(session.thinking_level.clone())
                     .build();
 
                 session.emit_output(&format!("{verdict}\n"));
@@ -1041,7 +1063,14 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        let reply = client.chat(&model, &prompt, cancellation).await;
+        let reply = client
+            .chat(
+                &model,
+                &prompt,
+                cancellation,
+                session.thinking_level.as_deref(),
+            )
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let end_time = chrono::Utc::now();
 
@@ -1105,6 +1134,10 @@ impl BenchmarkExecutor {
                     .qa_seed(None)
                     .qa_year(None)
                     .qa_part(None)
+                    // The reasoning-effort level the run was scheduled with
+                    // (issue #44): None when the form left it blank, and the
+                    // saved result then records no level.
+                    .thinking_level(session.thinking_level.clone())
                     .build();
 
                 session.emit_output(&format!("{verdict}\n"));
@@ -1245,7 +1278,14 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        let reply = client.chat(&model, &prompt, cancellation).await;
+        let reply = client
+            .chat(
+                &model,
+                &prompt,
+                cancellation,
+                session.thinking_level.as_deref(),
+            )
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let end_time = chrono::Utc::now();
 
@@ -1310,6 +1350,10 @@ impl BenchmarkExecutor {
                     .qa_seed(None)
                     .qa_year(Some(qa_year))
                     .qa_part(Some(question.part.label().to_string()))
+                    // The reasoning-effort level the run was scheduled with
+                    // (issue #44): None when the form left it blank, and the
+                    // saved result then records no level.
+                    .thinking_level(session.thinking_level.clone())
                     .build();
 
                 session.emit_output(&format!("{verdict}\n"));

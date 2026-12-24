@@ -513,7 +513,7 @@ impl QueueProcessor {
         seed: u64,
         retry: bool,
     ) -> Vec<BenchmarkQueueItem> {
-        self.schedule_mmlu_with_parallelism(questions, model, shots, seed, retry, None)
+        self.schedule_mmlu_with_parallelism(questions, model, shots, seed, retry, None, None)
     }
 
     /// Schedule a QA run: one queue item per question on the dispatch
@@ -522,7 +522,11 @@ impl QueueProcessor {
     /// entirely, so every item carries `agent_name = QA_AGENT` ("direct").
     /// The draw's `seed` and the few-shot `shots` are recorded on every
     /// item, so the run is reproducible from the queue (and from each saved
-    /// result) alone. The batch runs under the global worker semaphore — see
+    /// result) alone. The optional `thinking_level` (issue #44) is recorded
+    /// on every item when set: the run's chat-completions requests then carry
+    /// it as `reasoning_effort`; `None` leaves every item's level unset and
+    /// the run byte-identical to one from before the field existed. The batch
+    /// runs under the global worker semaphore — see
     /// [`Self::schedule_mmlu_with_parallelism`] for a per-run concurrency
     /// override.
     ///
@@ -551,6 +555,7 @@ impl QueueProcessor {
         seed: u64,
         retry: bool,
         parallelism: Option<u8>,
+        thinking_level: Option<String>,
     ) -> Vec<BenchmarkQueueItem> {
         let batch_id = Uuid::new_v4().to_string();
         let mut items = Vec::new();
@@ -580,7 +585,7 @@ impl QueueProcessor {
             let item = BenchmarkQueueItem::with_category(
                 QA_AGENT.to_string(),
                 model.clone(),
-                None,
+                thinking_level.clone(),
                 language.to_string(),
                 id.to_string(),
                 retry,
@@ -618,6 +623,7 @@ impl QueueProcessor {
     /// Delegates to [`Self::schedule_qa`] with the MMLU category: the
     /// questions convert to the dispatch surface's [`QaItem`], and every
     /// outcome rule is the generalized scheduler's.
+    #[allow(clippy::too_many_arguments)]
     pub fn schedule_mmlu_with_parallelism(
         &self,
         questions: Vec<MmluQuestion>,
@@ -626,6 +632,7 @@ impl QueueProcessor {
         seed: u64,
         retry: bool,
         parallelism: Option<u8>,
+        thinking_level: Option<String>,
     ) -> Vec<BenchmarkQueueItem> {
         let items: Vec<QaItem> = questions
             .iter()
@@ -639,6 +646,7 @@ impl QueueProcessor {
             seed,
             retry,
             parallelism,
+            thinking_level,
         )
     }
 
@@ -1636,6 +1644,7 @@ mod tests {
             99,
             false,
             Some(8),
+            None,
         );
         assert_eq!(items.len(), 2);
         let mut batch_ids = std::collections::HashSet::new();
@@ -1656,6 +1665,7 @@ mod tests {
             99,
             true,
             Some(1),
+            None,
         );
         assert_eq!(items2.len(), 1, "retry=true bypasses the queue dedupe");
         assert_eq!(items2[0].mmlu_parallelism, Some(1));
