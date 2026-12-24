@@ -7,15 +7,25 @@
 //!
 //! The client is deliberately small and leak-free:
 //!
-//! - It reads the endpoint and API key from [`Config`]
-//!   (`inference_endpoint`, `api_key`) and its request timeout from the knob
-//!   of the path that builds it: [`MmluClient::from_config`] reads
-//!   `mmlu.request_timeout_secs` (MMLU runs), [`MmluClient::from_qa_config`]
-//!   reads `qa.request_timeout_secs` (the GPQA/MMLU-Pro/AIME runs).
+//! - It reads the endpoint and API key from [`Config`] (`inference_endpoint`,
+//!   `api_key`) and its request timeout from the knob of the path that
+//!   builds it: [`MmluClient::from_config`] reads `mmlu.request_timeout_secs`
+//!   (MMLU runs), [`MmluClient::from_qa_config`] reads `qa.request_timeout_secs`
+//!   (the GPQA/MMLU-Pro/AIME runs).
+//! - QA requests stream (issue #43): `chat` sends `stream: true` and
+//!   accumulates the SSE deltas (`choices[0].delta.content`) across `data:`
+//!   lines until the `[DONE]` sentinel; an endpoint that ignores `stream`
+//!   and answers a single JSON body (non-SSE `Content-Type`) keeps working
+//!   through a fallback parse. QA clients carry a second timeout tier —
+//!   `qa.idle_timeout_secs`: the request fails when no bytes arrive for
+//!   that long, on top of the `qa.request_timeout_secs` total backstop.
+//! - Streaming progress is injectable ([`MmluClient::chat_with_progress`],
+//!   [`QaProgressEvent`]): counts and timings only — never prompt or model
+//!   text — so a session can surface live activity without leaking content.
 //! - Requests are cancellation-token-aware: the token is checked before every
-//!   attempt and raced against the in-flight send and the response body read,
-//!   so a cancelled session aborts the HTTP request — including a 200 whose
-//!   body is delayed — instead of waiting out the timeout.
+//!   attempt and raced against the in-flight send, the response body read —
+//!   including MID-STREAM — and the retry backoff, so a cancelled session
+//!   aborts the HTTP request instead of waiting out the timeout.
 //! - Transient failures (HTTP 429, HTTP 5xx, connection errors) are retried a
 //!   bounded number of times with a short backoff; every other failure is
 //!   final.
@@ -81,6 +91,73 @@ impl std::fmt::Display for MmluClientError {
 
 impl std::error::Error for MmluClientError {}
 
+/// Live-progress events of a chat request (issue #43).
+///
+/// Emitted by [`MmluClient::chat_with_progress`] while the response
+/// streams. Events carry counts and timings ONLY — never prompt text and
+/// never model text (content or reasoning) — so any sink (session output,
+/// logs, the dashboard preview) may surface them without leaking benchmark
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QaProgressEvent {
+    /// The first output delta of any kind arrived (content or reasoning —
+    /// the first delta is what proves the stream is alive); `latency` is
+    /// the wall time since the request started.
+    FirstToken { latency: Duration },
+    /// Cumulative progress tokens: one per stream chunk that carried any
+    /// output delta (content or reasoning; reasoning deltas are counted for
+    /// liveness, their text is never surfaced). Emitted once per chunk — a
+    /// sink that displays them should throttle with [`ProgressThrottle`].
+    Tokens { total: u64 },
+    /// The response completed. On the streaming path `tokens` is the
+    /// cumulative count and `duration` the wall time since the request
+    /// started; on the non-streaming JSON fallback (an endpoint that
+    /// ignored `stream: true`) `tokens` is 0 — nothing streamed to count.
+    Done { tokens: u64, duration: Duration },
+}
+
+/// Throttling policy for [`QaProgressEvent::Tokens`]: a sink emits a count
+/// line when EITHER gate crosses — at least `min_interval` since the last
+/// emission (or since the first-token anchor, when nothing has been emitted
+/// yet), or at least `min_tokens` new tokens since the same reference point.
+///
+/// The time gate keeps a dashboard live during long reasoning phases (the
+/// endpoint streams reasoning deltas continuously, so tokens keep arriving
+/// even before the answer text starts); the token gate keeps a fast model
+/// from flooding the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressThrottle {
+    min_interval: Duration,
+    min_tokens: u64,
+}
+
+impl ProgressThrottle {
+    /// The QA default: one progress line per ~5s or ~256 tokens, whichever
+    /// gate crosses first.
+    pub fn qa_default() -> Self {
+        Self {
+            min_interval: Duration::from_secs(5),
+            min_tokens: 256,
+        }
+    }
+
+    /// A policy with explicit gates (for tests and callers with other
+    /// cadences in mind).
+    pub fn new(min_interval: Duration, min_tokens: u64) -> Self {
+        Self {
+            min_interval,
+            min_tokens,
+        }
+    }
+
+    /// Whether to emit now: `since_last` is the time since the last emitted
+    /// count line (or the first-token anchor), `new_tokens` the tokens
+    /// accumulated since that same reference point.
+    pub fn should_emit(&self, since_last: Duration, new_tokens: u64) -> bool {
+        since_last >= self.min_interval || new_tokens >= self.min_tokens
+    }
+}
+
 /// A client for direct MMLU chat-completion calls against one inference
 /// endpoint.
 #[derive(Clone)]
@@ -93,6 +170,11 @@ pub struct MmluClient {
     /// the allow.
     #[allow(dead_code)]
     request_timeout: Duration,
+    /// The idle-timeout tier (issue #43): when `Some`, an in-flight request
+    /// fails if the endpoint sends no bytes for this long — liveness on top
+    /// of the total `request_timeout` backstop. `None` for MMLU clients
+    /// (seconds-scale requests; the total backstop alone is their budget).
+    idle_timeout: Option<Duration>,
     client: reqwest::Client,
 }
 
@@ -113,6 +195,10 @@ impl MmluClient {
                 .filter(|k| !k.is_empty())
                 .map(str::to_string),
             request_timeout,
+            // No idle tier: `new` is the plain total-backstop constructor
+            // (MMLU runs and tests). QA runs go through `from_qa_config`,
+            // which wires `qa.idle_timeout_secs`.
+            idle_timeout: None,
             client,
         }
     }
@@ -122,34 +208,50 @@ impl MmluClient {
     /// MMLU runs have nothing to call then. The per-request timeout comes
     /// from `mmlu.request_timeout_secs`.
     pub fn from_config(config: &Config) -> Option<Self> {
-        Self::from_config_with_timeout(
+        Self::from_config_with_timeouts(
             config,
             Duration::from_secs(config.mmlu.request_timeout_secs),
+            // MMLU requests are seconds-scale: the total backstop alone is
+            // their budget — issue #43's idle tier is QA-scoped.
+            None,
         )
     }
 
     /// Build the client for the QA categories other than MMLU (GPQA,
     /// MMLU-Pro, AIME) from the benchmark config. `None` when no inference
-    /// endpoint is configured and none was detected at startup. The
-    /// per-request timeout comes from `qa.request_timeout_secs` — a budget of
-    /// its own, since AIME CoT replies on reasoning models can run long.
+    /// endpoint is configured and none was detected at startup. The total
+    /// timeout comes from `qa.request_timeout_secs` — a budget of its own,
+    /// since AIME CoT replies on reasoning models can run long — and the
+    /// idle tier from `qa.idle_timeout_secs` (issue #43): a request fails
+    /// when the endpoint sends no bytes for that long. Reasoning models can
+    /// sit in prefill for minutes with zero bytes on the wire, and a stalled
+    /// stream must not await out the whole total budget.
     pub fn from_qa_config(config: &Config) -> Option<Self> {
-        Self::from_config_with_timeout(config, Duration::from_secs(config.qa.request_timeout_secs))
+        Self::from_config_with_timeouts(
+            config,
+            Duration::from_secs(config.qa.request_timeout_secs),
+            Some(Duration::from_secs(config.qa.idle_timeout_secs)),
+        )
     }
 
     /// Shared endpoint/API-key handling for the two config constructors:
     /// `None` when no inference endpoint is configured, otherwise a client
-    /// bounded by `request_timeout`.
-    fn from_config_with_timeout(config: &Config, request_timeout: Duration) -> Option<Self> {
+    /// bounded by `request_timeout` (the total backstop) and, when given,
+    /// `idle_timeout` (the liveness tier).
+    fn from_config_with_timeouts(
+        config: &Config,
+        request_timeout: Duration,
+        idle_timeout: Option<Duration>,
+    ) -> Option<Self> {
         let endpoint = config.inference_endpoint.as_deref()?;
-        Some(Self::new(
-            endpoint,
-            config.api_key.as_deref(),
-            request_timeout,
-        ))
+        let mut client = Self::new(endpoint, config.api_key.as_deref(), request_timeout);
+        client.idle_timeout = idle_timeout;
+        Some(client)
     }
 
-    /// Send `prompt` to `model` and return the assistant's reply text.
+    /// Send `prompt` to `model` and return the assistant's reply text, with
+    /// no progress reporting — see [`Self::chat_with_progress`] for the
+    /// streaming + progress path.
     ///
     /// `cancellation`, when given, aborts the request, its response body
     /// read (or the retry backoff) the moment its token fires. Transient
@@ -170,12 +272,80 @@ impl MmluClient {
         cancellation: Option<&CancellationToken>,
         reasoning_effort: Option<&str>,
     ) -> Result<String, MmluClientError> {
+        self.chat_with_progress(model, prompt, cancellation, reasoning_effort, |_event| {})
+            .await
+    }
+
+    /// Send `prompt` to `model` and return the assistant's reply text,
+    /// reporting live progress through `on_progress`.
+    ///
+    /// # Streaming (issue #43)
+    ///
+    /// The request asks for a streamed response (`stream: true`) and
+    /// accumulates the SSE `choices[0].delta.content` deltas across `data:`
+    /// lines until the `[DONE]` sentinel. An endpoint that ignores
+    /// `stream: true` and answers a single JSON body (non-SSE `Content-Type`)
+    /// is parsed as a complete reply instead — the graceful fallback that
+    /// keeps non-streaming endpoints working (see [`is_event_stream`]).
+    ///
+    /// `on_progress` receives [`QaProgressEvent`]s: first-token latency,
+    /// cumulative token counts (emitted per chunk — throttle with
+    /// [`ProgressThrottle`]), and completion. Events carry counts and
+    /// timings only, never prompt or model text. Reasoning deltas
+    /// (`reasoning_content` & friends) count toward liveness; their text is
+    /// never stored, emitted, or returned.
+    ///
+    /// # Timeouts (issue #43)
+    ///
+    /// Two tiers: the client's `request_timeout` (reqwest) is the TOTAL
+    /// backstop — connect, prefill, and the whole streamed body; `idle_timeout`
+    /// (when the client carries one) fails the request when no bytes arrive
+    /// for that long, so a dead connection is caught within minutes instead
+    /// of awaiting out the total budget.
+    ///
+    /// # Cancellation
+    ///
+    /// `cancellation`, when given, aborts the request, its response body
+    /// read — including MID-STREAM — and the retry backoff the moment its
+    /// token fires.
+    ///
+    /// # Retry semantics (issue #43)
+    ///
+    /// Transient failures (429, 5xx, connection errors) are retried up to
+    /// [`MAX_ATTEMPTS`] times — but only because they all occur BEFORE the
+    /// first content byte: statuses and connection errors resolve at the
+    /// request level, before any body byte is consumed, so retrying them is
+    /// transparent. A failure once the body is streaming CANNOT be retried —
+    /// partial output has already been consumed and counted — so mid-stream
+    /// failures (idle timeout, truncated stream, protocol errors,
+    /// body-read errors) are surfaced as errors, never retried. A timed-out
+    /// or non-retryable failure is returned as-is.
+    ///
+    /// `reasoning_effort`, when given, is added to the request body as the
+    /// OpenAI-style `reasoning_effort` field (issue #44) — see [`Self::chat`]
+    /// for the verbatim pass-through rationale.
+    pub async fn chat_with_progress<F>(
+        &self,
+        model: &str,
+        prompt: &str,
+        cancellation: Option<&CancellationToken>,
+        reasoning_effort: Option<&str>,
+        mut on_progress: F,
+    ) -> Result<String, MmluClientError>
+    where
+        F: FnMut(QaProgressEvent),
+    {
         let url = format!("{}/chat/completions", self.endpoint);
+        let start = std::time::Instant::now();
         let mut body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
-            "stream": false,
+            // Streamed so a reasoning model emits deltas instead of
+            // buffering the whole completion behind one wall-clock timeout
+            // (issue #43). An endpoint that ignores the flag answers JSON,
+            // which `is_event_stream` routes to the fallback parse.
+            "stream": true,
         });
         // Reasoning-effort selection (issue #44): when the run carries a
         // thinking level, send it as `reasoning_effort`. The value is a
@@ -219,7 +389,27 @@ impl MmluClient {
                 SendOutcome::Response(response) => {
                     let status = response.status().as_u16();
                     if status == 200 {
-                        return parse_chat_completion(response, cancellation).await;
+                        // Body phase from here on: every failure below is
+                        // surfaced, never retried — partial output may
+                        // already be consumed (retry-semantics note above).
+                        if is_event_stream(&response) {
+                            return parse_chat_completion_stream(
+                                response,
+                                self.idle_timeout,
+                                cancellation,
+                                start,
+                                &mut on_progress,
+                            )
+                            .await;
+                        }
+                        return parse_chat_completion(
+                            response,
+                            self.idle_timeout,
+                            cancellation,
+                            start,
+                            &mut on_progress,
+                        )
+                        .await;
                     }
                     let transient = status == 429 || (500..=599).contains(&status);
                     if transient && attempt < MAX_ATTEMPTS {
@@ -334,45 +524,319 @@ fn classify_send_error(e: &reqwest::Error) -> String {
     }
 }
 
-/// Extract the assistant's reply from a 200 chat-completions response.
+/// Whether a 200 response is an SSE stream (`Content-Type:
+/// text/event-stream`, with or without parameters). The choice between the
+/// streaming parse and the single-JSON parse is made on the Content-Type
+/// alone: an endpoint that ignores `stream: true` and answers JSON keeps
+/// working — issue #43's graceful fallback.
+fn is_event_stream(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|mime| {
+            mime.split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+/// A fixed, content-free description of an idle-timeout failure: the
+/// configured budget, no response content (issue #43's liveness tier).
+fn idle_timeout_error(idle_timeout: Duration) -> MmluClientError {
+    MmluClientError::Transport(format!(
+        "the inference endpoint sent no data for {}s (idle timeout)",
+        idle_timeout.as_secs()
+    ))
+}
+
+/// A fixed, content-free description of a body-read failure.
+fn body_transport_error(e: reqwest::Error) -> MmluClientError {
+    MmluClientError::Transport(classify_send_error(&e.without_url()))
+}
+
+/// Read the next chunk of an in-flight response body into `out`, under both
+/// timeout tiers and the cancellation race:
+///
+/// - `idle_timeout` (the liveness tier, issue #43): when `Some(d)`, the read
+///   fails with a content-free transport error when no bytes arrive for `d`.
+///   The client's total `request_timeout` backstop applies underneath —
+///   reqwest enforces it across the whole body read.
+/// - `cancellation`: the read — and with it the connection — is dropped the
+///   moment the token fires, so a cancelled session aborts a MID-STREAM
+///   response exactly as it aborts a delayed body (the pre-streaming race
+///   this extends; see the send race for the request head).
+///
+/// Returns `false` at end of stream. A body-read failure classifies as a
+/// transport failure exactly as the buffered read did before.
+async fn next_chunk_into(
+    response: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
+    cancellation: Option<&CancellationToken>,
+    out: &mut Vec<u8>,
+) -> Result<bool, MmluClientError> {
+    match (idle_timeout, cancellation) {
+        (None, None) => match response.chunk().await.map_err(body_transport_error)? {
+            Some(data) => {
+                out.extend_from_slice(&data);
+                Ok(true)
+            }
+            None => Ok(false),
+        },
+        (Some(idle), None) => {
+            let chunk = tokio::time::timeout(idle, response.chunk())
+                .await
+                .map_err(|_elapsed| idle_timeout_error(idle))?
+                .map_err(body_transport_error)?;
+            match chunk {
+                Some(data) => {
+                    out.extend_from_slice(&data);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+        (None, Some(token)) => tokio::select! {
+            chunk = response.chunk() => match chunk.map_err(body_transport_error)? {
+                Some(data) => {
+                    out.extend_from_slice(&data);
+                    Ok(true)
+                }
+                None => Ok(false),
+            },
+            _ = poll_cancellation(token) => Err(MmluClientError::Cancelled),
+        },
+        (Some(idle), Some(token)) => tokio::select! {
+            read = tokio::time::timeout(idle, response.chunk()) => {
+                let chunk = read
+                    .map_err(|_elapsed| idle_timeout_error(idle))?
+                    .map_err(body_transport_error)?;
+                match chunk {
+                    Some(data) => {
+                        out.extend_from_slice(&data);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            }
+            _ = poll_cancellation(token) => Err(MmluClientError::Cancelled),
+        },
+    }
+}
+
+/// Read a whole (non-streaming) response body chunk-by-chunk, under the same
+/// idle timeout and cancellation race as the streaming path.
+async fn read_body(
+    response: &mut reqwest::Response,
+    idle_timeout: Option<Duration>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Vec<u8>, MmluClientError> {
+    let mut out = Vec::new();
+    while next_chunk_into(response, idle_timeout, cancellation, &mut out).await? {}
+    Ok(out)
+}
+
+/// Accumulated state of one streaming response.
+#[derive(Default)]
+struct SseState {
+    /// The assistant's reply: `choices[0].delta.content` deltas, in order.
+    content: String,
+    /// Progress tokens: one per chunk carrying any output delta (content or
+    /// reasoning). Reasoning deltas count here for liveness — their text is
+    /// never stored in `content`, emitted, or returned (prompt-leak safety).
+    tokens: u64,
+    /// Whether the first output delta has arrived (drives the FirstToken
+    /// progress event).
+    first_token: bool,
+}
+
+/// Consume one SSE line. `data:` lines carry the chunks; blank lines, SSE
+/// comments (`:`-prefixed keep-alives), and other fields (`event:`, `id:`,
+/// `retry:`) are ignored. `data: [DONE]` ends the stream.
+///
+/// A `data:` line that is neither the sentinel nor valid JSON is a protocol
+/// failure: a stream that silently dropped chunks could grade a wrong
+/// answer, so it fails loudly instead.
+///
+/// Content deltas are accumulated; reasoning deltas (`reasoning_content`,
+/// `reasoning`, `thinking` — the field names across OpenAI-compatible
+/// reasoning endpoints) are COUNTED for liveness, but their text is never
+/// stored, emitted, or returned — progress metadata only, never model text.
+///
+/// Returns `true` when the `[DONE]` sentinel was seen.
+fn consume_sse_line(
+    line: &str,
+    state: &mut SseState,
+    start: std::time::Instant,
+    on_progress: &mut impl FnMut(QaProgressEvent),
+) -> Result<bool, MmluClientError> {
+    let text = line.trim();
+    if text.is_empty() || text.starts_with(':') {
+        return Ok(false);
+    }
+    let Some(data) = text.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let value: serde_json::Value = serde_json::from_str(data).map_err(|e| {
+        // serde_json's errors are structural ("expected value at line 1
+        // column 5"), never body content.
+        MmluClientError::Protocol(format!("stream chunk is not valid JSON: {e}"))
+    })?;
+    // No `choices[0].delta` (a usage-only chunk, say): nothing to count.
+    let Some(delta) = value.pointer("/choices/0/delta") else {
+        return Ok(false);
+    };
+    let mut output = false;
+    if let Some(text) = delta
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        state.content.push_str(text);
+        output = true;
+    }
+    // Reasoning deltas: counted, never surfaced — the text is dropped here.
+    for field in ["reasoning_content", "reasoning", "thinking"] {
+        if delta
+            .get(field)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            output = true;
+        }
+    }
+    if output {
+        state.tokens += 1;
+        if !state.first_token {
+            state.first_token = true;
+            on_progress(QaProgressEvent::FirstToken {
+                latency: start.elapsed(),
+            });
+        }
+        on_progress(QaProgressEvent::Tokens {
+            total: state.tokens,
+        });
+    }
+    Ok(false)
+}
+
+/// Accumulate a streamed chat completion: SSE `data:` lines are consumed
+/// across chunk boundaries (a line may straddle chunks),
+/// `choices[0].delta.content` deltas are concatenated, and the `[DONE]`
+/// sentinel ends the stream. Progress (first token, counts, completion)
+/// goes to `on_progress` — counts and timings only, never model text.
+///
+/// A stream that ends without `[DONE]` is a truncated response — a protocol
+/// failure, never a silently-short answer. A complete stream whose content
+/// is empty fails with the same protocol error the buffered parse uses
+/// (`response has no choices[0].message.content`).
+async fn parse_chat_completion_stream(
+    mut response: reqwest::Response,
+    idle_timeout: Option<Duration>,
+    cancellation: Option<&CancellationToken>,
+    start: std::time::Instant,
+    on_progress: &mut impl FnMut(QaProgressEvent),
+) -> Result<String, MmluClientError> {
+    let mut state = SseState::default();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut done = false;
+
+    while !done {
+        if !next_chunk_into(&mut response, idle_timeout, cancellation, &mut buf).await? {
+            break; // EOF: a trailing line may still be pending, handled below.
+        }
+        // Consume every complete line; the trailing partial line stays in
+        // `buf` for the next chunk. UTF-8 continuation bytes never equal
+        // `\n` (0x0A), so a line cut at a newline is always whole characters.
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            done = consume_sse_line(
+                &String::from_utf8_lossy(&line),
+                &mut state,
+                start,
+                on_progress,
+            )?;
+            if done {
+                break;
+            }
+        }
+    }
+
+    if !done && !buf.is_empty() {
+        // EOF with a pending line (a server that closed without a trailing
+        // newline): consume it — it may carry the last chunk or `[DONE]`.
+        done = consume_sse_line(
+            &String::from_utf8_lossy(&buf),
+            &mut state,
+            start,
+            on_progress,
+        )?;
+    }
+
+    if !done {
+        return Err(MmluClientError::Protocol(
+            "stream ended without a [DONE] sentinel".to_string(),
+        ));
+    }
+    if state.content.is_empty() {
+        return Err(MmluClientError::Protocol(
+            "response has no choices[0].message.content".to_string(),
+        ));
+    }
+    on_progress(QaProgressEvent::Done {
+        tokens: state.tokens,
+        duration: start.elapsed(),
+    });
+    Ok(state.content)
+}
+
+/// Extract the assistant's reply from a 200 chat-completions response whose
+/// `Content-Type` is not `text/event-stream` — the endpoint ignored
+/// `stream: true` and answered a single JSON body (the graceful fallback,
+/// issue #43).
+///
+/// The body is read chunk-by-chunk under the same idle timeout and
+/// cancellation race as the streaming path — a body withheld past the idle
+/// budget fails exactly like a stalled stream, and a fired token aborts it
+/// — then parsed as a complete chat completion.
 ///
 /// The raw body is parsed but never logged: only the extracted string (which
 /// the caller grades) or a content-free protocol error leaves this function.
-///
-/// The body read is raced against a cancellation watcher — the same race
-/// [`send_with_cancellation`] runs for the request itself. The send race
-/// only covers the time to the response head: a 200 whose body is delayed
-/// would otherwise be awaited to completion even after the token fired. With
-/// a token, the body read is dropped (the connection aborted) the moment the
-/// token fires and [`MmluClientError::Cancelled`] is returned; with none,
-/// this is a plain read. A body-read failure classifies as a transport
-/// failure exactly as before — cancellation only changes what happens to a
-/// read that would have succeeded.
 async fn parse_chat_completion(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
+    idle_timeout: Option<Duration>,
     cancellation: Option<&CancellationToken>,
+    start: std::time::Instant,
+    on_progress: &mut impl FnMut(QaProgressEvent),
 ) -> Result<String, MmluClientError> {
-    let read = response.bytes();
-    let bytes = match cancellation {
-        None => read.await,
-        Some(token) => tokio::select! {
-            read = read => read,
-            _ = poll_cancellation(token) => return Err(MmluClientError::Cancelled),
-        },
-    }
-    .map_err(|e| MmluClientError::Transport(classify_send_error(&e.without_url())))?;
+    let bytes = read_body(&mut response, idle_timeout, cancellation).await?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
         // serde_json's errors are structural ("expected value at line 1
         // column 5"), never body content.
         MmluClientError::Protocol(format!("response is not valid JSON: {e}"))
     })?;
-    value
+    let content = value
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| {
             MmluClientError::Protocol("response has no choices[0].message.content".to_string())
-        })
+        })?;
+    // Nothing streamed to count (the endpoint answered the whole body at
+    // once); the completion line still fires, so a dashboard watching the
+    // session sees the run finish.
+    on_progress(QaProgressEvent::Done {
+        tokens: 0,
+        duration: start.elapsed(),
+    });
+    Ok(content)
 }
 
 // =============================================================================
@@ -388,15 +852,22 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// One scripted endpoint reply: status, body, an optional delay before
-    /// answering (for timeout/cancellation tests), and an optional delay
+    /// answering (for timeout/cancellation tests), an optional delay
     /// between the response head and the body (delayed-body cancellation
-    /// tests).
+    /// tests), and the response Content-Type (the streaming/fallback split
+    /// keys on it — issue #43).
     #[derive(Clone)]
     struct Scripted {
         status: u16,
         body: String,
+        content_type: String,
         delay: Option<Duration>,
         body_delay: Option<Duration>,
+        /// When non-empty, the body is written as these fragments instead of
+        /// the single `body` write — each fragment optionally preceded by a
+        /// stall delay and flushed as written: SSE streaming and
+        /// mid-stream-stall tests (issue #43).
+        sse_parts: Vec<(Option<Duration>, String)>,
     }
 
     impl Scripted {
@@ -407,16 +878,39 @@ mod tests {
                     "choices": [{"message": {"role": "assistant", "content": content}}]
                 })
                 .to_string(),
+                content_type: "application/json".to_string(),
                 delay: None,
                 body_delay: None,
+                sse_parts: Vec::new(),
             }
         }
         fn status(status: u16, body: &str) -> Self {
             Self {
                 status,
                 body: body.to_string(),
+                content_type: "application/json".to_string(),
                 delay: None,
                 body_delay: None,
+                sse_parts: Vec::new(),
+            }
+        }
+        /// An SSE endpoint answer (issue #43): `Content-Type:
+        /// text/event-stream`, no Content-Length (the body ends at stream
+        /// close), and the body written fragment-by-fragment — each
+        /// fragment optionally preceded by a delay (a stalled-stream test),
+        /// flushed as it is written.
+        fn sse(parts: Vec<(Option<Duration>, &str)>) -> Self {
+            let body = parts.iter().map(|(_, p)| *p).collect::<String>();
+            Self {
+                status: 200,
+                body,
+                content_type: "text/event-stream".to_string(),
+                delay: None,
+                body_delay: None,
+                sse_parts: parts
+                    .into_iter()
+                    .map(|(delay, part)| (delay, part.to_string()))
+                    .collect(),
             }
         }
         fn delayed(mut self, delay: Duration) -> Self {
@@ -429,7 +923,32 @@ mod tests {
             self.body_delay = Some(delay);
             self
         }
+        /// Override the response Content-Type (the default is
+        /// `application/json`; the fallback parse keys on it).
+        fn with_content_type(mut self, content_type: &str) -> Self {
+            self.content_type = content_type.to_string();
+            self
+        }
     }
+
+    /// One SSE `data:` line carrying a JSON chunk.
+    fn sse_chunk(value: &serde_json::Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    /// An SSE chunk carrying a content delta.
+    fn sse_content(text: &str) -> String {
+        sse_chunk(&serde_json::json!({"choices": [{"delta": {"content": text}}]}))
+    }
+
+    /// An SSE chunk carrying a reasoning delta (the `reasoning_content`
+    /// field name across OpenAI-compatible reasoning endpoints).
+    fn sse_reasoning(text: &str) -> String {
+        sse_chunk(&serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]}))
+    }
+
+    /// The SSE end-of-stream sentinel.
+    const SSE_DONE: &str = "data: [DONE]\n\n";
 
     /// A request the mock endpoint actually received, for assertion.
     #[derive(Default)]
@@ -482,12 +1001,22 @@ mod tests {
                         503 => "Service Unavailable",
                         _ => "Error",
                     };
-                    let head = format!(
-                        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        response.status,
-                        reason,
-                        response.body.len(),
-                    );
+                    let head = if response.sse_parts.is_empty() {
+                        format!(
+                            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            response.status,
+                            reason,
+                            response.content_type,
+                            response.body.len(),
+                        )
+                    } else {
+                        // SSE answers stream without a Content-Length: the
+                        // body ends at stream close (issue #43).
+                        format!(
+                            "HTTP/1.1 {} {}\r\ncontent-type: {}\r\nconnection: close\r\n\r\n",
+                            response.status, reason, response.content_type,
+                        )
+                    };
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.flush();
                     // Delayed-body scripts answer the head first and hold the
@@ -495,8 +1024,22 @@ mod tests {
                     if let Some(delay) = response.body_delay {
                         std::thread::sleep(delay);
                     }
-                    let _ = stream.write_all(response.body.as_bytes());
-                    let _ = stream.flush();
+                    if response.sse_parts.is_empty() {
+                        let _ = stream.write_all(response.body.as_bytes());
+                        let _ = stream.flush();
+                    } else {
+                        // Fragmented SSE body: each part flushed as written,
+                        // each optionally preceded by a stall delay — a
+                        // stalled part is a stream that went quiet mid-flight
+                        // (the idle-timeout test).
+                        for (delay, part) in &response.sse_parts {
+                            if let Some(delay) = delay {
+                                std::thread::sleep(*delay);
+                            }
+                            let _ = stream.write_all(part.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
                     let _ = stream.shutdown(Shutdown::Both);
                 });
             }
@@ -583,6 +1126,9 @@ mod tests {
             body.get("reasoning_effort").is_none(),
             "unset level must not add the key"
         );
+        // QA requests stream (issue #43); non-streaming endpoints fall
+        // back through the Content-Type check.
+        assert_eq!(body["stream"], true);
     }
 
     /// Issue #44: when the run carries a reasoning-effort level, the request
@@ -606,12 +1152,13 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "What is 2+2?\nAnswer:");
         assert_eq!(body["temperature"], 0.0);
-        assert_eq!(body["stream"], false);
+        // Streamed since issue #43; the reasoning-effort field is orthogonal.
+        assert_eq!(body["stream"], true);
     }
 
     /// Issue #44: with no reasoning-effort selection the body is byte-
     /// identical to a request from before the field existed — exactly the
-    /// four historical keys, no `reasoning_effort`.
+    /// historical key set, no `reasoning_effort`.
     #[tokio::test]
     async fn chat_omits_reasoning_effort_when_unset() {
         let (endpoint, _, received) = spawn_mock(vec![Scripted::ok("B")]);
@@ -852,6 +1399,7 @@ mod tests {
         // constructor pins which one was read: `from_qa_config` must yield
         // the `qa` value, `from_config` the `mmlu` value.
         config.qa.request_timeout_secs = 42;
+        config.qa.idle_timeout_secs = 7;
         config.mmlu.request_timeout_secs = 99;
 
         let qa = MmluClient::from_qa_config(&config).expect("endpoint configured");
@@ -862,6 +1410,11 @@ mod tests {
             Duration::from_secs(42),
             "from_qa_config must read qa.request_timeout_secs"
         );
+        assert_eq!(
+            qa.idle_timeout,
+            Some(Duration::from_secs(7)),
+            "from_qa_config must wire the qa.idle_timeout_secs liveness tier"
+        );
 
         let mmlu = MmluClient::from_config(&config).expect("endpoint configured");
         assert_eq!(mmlu.endpoint, "http://localhost:8080/v1");
@@ -870,6 +1423,24 @@ mod tests {
             mmlu.request_timeout,
             Duration::from_secs(99),
             "from_config must keep reading mmlu.request_timeout_secs"
+        );
+        assert_eq!(
+            mmlu.idle_timeout, None,
+            "MMLU keeps the total backstop alone — the idle tier is QA-scoped"
+        );
+    }
+
+    #[test]
+    fn from_qa_config_defaults_the_idle_tier_to_the_config_default() {
+        let config = Config {
+            inference_endpoint: Some("http://localhost:8080/v1".to_string()),
+            ..Config::default()
+        };
+        let client = MmluClient::from_qa_config(&config).expect("endpoint configured");
+        assert_eq!(
+            client.idle_timeout,
+            Some(Duration::from_secs(300)),
+            "the idle tier defaults to qa.idle_timeout_secs = 300"
         );
     }
 
@@ -894,5 +1465,320 @@ mod tests {
             MmluClientError::HttpStatus(401).to_string(),
             "endpoint returned HTTP 401"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Streaming (issue #43): SSE accumulation, the JSON fallback, the
+    // two timeout tiers, retry/cancellation semantics, progress events.
+    // ------------------------------------------------------------------
+
+    /// A QA client against a mock endpoint with both timeout tiers set
+    /// explicitly (issue #43): `total_secs` the backstop, `idle_secs` the
+    /// liveness tier — built through `from_qa_config`, so the knob wiring
+    /// itself is under test.
+    fn qa_client(endpoint: &str, total_secs: u64, idle_secs: u64) -> MmluClient {
+        let config = Config {
+            inference_endpoint: Some(endpoint.to_string()),
+            qa: benchmark_types::config::QaConfig {
+                request_timeout_secs: total_secs,
+                idle_timeout_secs: idle_secs,
+            },
+            ..Config::default()
+        };
+        MmluClient::from_qa_config(&config).expect("endpoint configured")
+    }
+
+    #[tokio::test]
+    async fn streaming_response_accumulates_content_across_chunks() {
+        let (endpoint, calls, received) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("The ")),
+            (None, &sse_content("answer ")),
+            (None, &sse_content("is (B)")),
+            (None, SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("streamed reply");
+        assert_eq!(reply, "The answer is (B)");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The request asks for a streamed response (issue #43).
+        let req = received.lock().unwrap().remove(0);
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn done_sentinel_ends_the_stream_ignoring_later_bytes() {
+        // Bytes after [DONE] must be ignored: the stream is complete there.
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("B")),
+            (None, SSE_DONE),
+            (None, &sse_content("TRUNCATED-MUST-NOT-APPEAR")),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("streamed reply");
+        assert_eq!(reply, "B");
+    }
+
+    #[tokio::test]
+    async fn sse_comments_and_blank_lines_are_ignored() {
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, ": keep-alive\n\n"),
+            (None, &sse_content("B")),
+            (None, "\n"),
+            (None, SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("streamed reply");
+        assert_eq!(reply, "B");
+    }
+
+    #[tokio::test]
+    async fn json_body_is_parsed_when_content_type_is_not_sse() {
+        // The graceful fallback keys on the Content-Type alone (issue #43):
+        // an endpoint that answers JSON — whatever the content type — is
+        // parsed as a complete chat completion.
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::ok("B").with_content_type("text/plain")]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("fallback reply");
+        assert_eq!(reply, "B");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_fails_a_stream_stalled_mid_stream() {
+        // The endpoint answers the head and the first chunk, then stalls 30s
+        // with zero bytes on the wire. The 1s idle tier must fire long
+        // before the stall ends (issue #43).
+        let (endpoint, calls, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("B")),
+            (Some(Duration::from_secs(30)), SSE_DONE),
+        ])]);
+        let client = qa_client(&endpoint, 60, 1);
+        let started = std::time::Instant::now();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
+        match err {
+            MmluClientError::Transport(msg) => {
+                assert!(msg.contains("idle timeout"), "got: {msg}");
+            }
+            other => panic!("expected Transport(idle), got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the idle tier must fire within seconds, not await the 30s stall"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an idle timeout is a mid-stream failure: not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_fails_a_json_body_withheld_past_the_idle_budget() {
+        // The fallback path is under the same liveness tier: a body withheld
+        // past the idle budget fails exactly like a stalled stream.
+        let (endpoint, calls, _) = spawn_mock(vec![
+            Scripted::ok("B").with_body_delay(Duration::from_secs(30))
+        ]);
+        let client = qa_client(&endpoint, 60, 1);
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
+        match err {
+            MmluClientError::Transport(msg) => {
+                assert!(msg.contains("idle timeout"), "got: {msg}");
+            }
+            other => panic!("expected Transport(idle), got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn truncated_stream_without_done_is_a_protocol_failure_and_not_retried() {
+        // The stream starts (bytes flow) then dies without [DONE]: a
+        // mid-stream failure — surfaced, never retried (issue #43).
+        let (endpoint, calls, _) =
+            spawn_mock(vec![Scripted::sse(vec![(None, &sse_content("The "))])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
+        match err {
+            MmluClientError::Protocol(msg) => {
+                assert!(msg.contains("[DONE]"), "got: {msg}");
+            }
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a mid-stream failure is not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_sse_chunk_is_a_protocol_failure_and_not_retried() {
+        let (endpoint, calls, _) =
+            spawn_mock(vec![Scripted::sse(vec![(None, "data: {not json}\n\n")])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
+        assert!(matches!(err, MmluClientError::Protocol(_)), "got {err:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a mid-stream failure is not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_stream_aborts_the_request() {
+        // The endpoint streams a chunk every 300ms; the token fires at
+        // ~150ms — mid-stream, between chunks. The request must abort, not
+        // await out the ~900ms stream (issue #43).
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("The ")),
+            (Some(Duration::from_millis(300)), &sse_content("answer ")),
+            (Some(Duration::from_millis(300)), &sse_content("is (B)")),
+            (Some(Duration::from_millis(300)), SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(30));
+        let token = token();
+        let tok = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tok.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = client.chat("m", "p", Some(&token), None).await.unwrap_err();
+        assert_eq!(err, MmluClientError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "cancellation must abort mid-stream, not await the rest (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_content_after_a_complete_stream_is_a_protocol_failure() {
+        // A complete stream ([DONE] seen) with no content delta at all:
+        // the same protocol error the buffered parse fires (issue #43).
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (
+                None,
+                &sse_chunk(&serde_json::json!({
+                    "choices": [{"delta": {"role": "assistant"}}]
+                })),
+            ),
+            (None, SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MmluClientError::Protocol(ref msg)
+                    if msg == "response has no choices[0].message.content"
+            ),
+            "got {err:?}"
+        );
+
+        // Empty content deltas count for nothing either.
+        let (endpoint2, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("")),
+            (None, SSE_DONE),
+        ])]);
+        let client2 = MmluClient::new(&endpoint2, None, Duration::from_secs(5));
+        let err2 = client2.chat("m", "p", None, None).await.unwrap_err();
+        assert!(matches!(err2, MmluClientError::Protocol(_)), "got {err2:?}");
+    }
+
+    #[tokio::test]
+    async fn progress_events_report_first_token_counts_and_done() {
+        // Reasoning deltas count toward liveness but their text never
+        // surfaces: the reply is content only, and no event carries model
+        // text (issue #43's prompt-leak safety).
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_reasoning("SECRET-REASONING-TEXT")),
+            (None, &sse_content("B")),
+            (None, &sse_reasoning("MORE-SECRET")),
+            (None, SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let mut events: Vec<QaProgressEvent> = Vec::new();
+        let reply = client
+            .chat_with_progress("m", "p", None, None, |event| events.push(event))
+            .await
+            .expect("streamed reply");
+        assert_eq!(reply, "B", "reasoning text must never reach the reply");
+
+        // Sequence: FirstToken → per-chunk Tokens → Done.
+        assert!(
+            matches!(
+                events.first(),
+                Some(QaProgressEvent::FirstToken { latency }) if *latency < Duration::from_secs(5)
+            ),
+            "got {events:?}"
+        );
+        let totals: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                QaProgressEvent::Tokens { total } => Some(*total),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            totals,
+            vec![1, 2, 3],
+            "reasoning deltas count toward liveness"
+        );
+        assert!(
+            matches!(events.last(), Some(QaProgressEvent::Done { tokens: 3, .. })),
+            "got {events:?}"
+        );
+        // No event — and no reply — carries model text.
+        assert!(!format!("{events:?}").contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn retries_a_429_before_the_first_byte_then_streams() {
+        // The retry happens at the status level — before any body byte —
+        // so it stays transparent with streaming (issue #43).
+        let (endpoint, calls, _) = spawn_mock(vec![
+            Scripted::status(429, r#"{"error":"rate limited"}"#),
+            Scripted::sse(vec![(None, &sse_content("B")), (None, SSE_DONE)]),
+        ]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("retries past 429");
+        assert_eq!(reply, "B");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn progress_throttle_gates() {
+        let throttle = ProgressThrottle::new(Duration::from_secs(5), 256);
+        // Neither gate crossed: silent.
+        assert!(!throttle.should_emit(Duration::from_secs(1), 10));
+        // The time gate: five quiet seconds of reasoning deltas still earn
+        // a liveness line.
+        assert!(throttle.should_emit(Duration::from_secs(5), 10));
+        // The token gate: a fast burst earns a count line without waiting.
+        assert!(throttle.should_emit(Duration::from_secs(0), 256));
+        // The QA default is the documented 5s/256 pair.
+        let default = ProgressThrottle::qa_default();
+        assert!(!default.should_emit(Duration::from_secs(4), 255));
+        assert!(default.should_emit(Duration::from_secs(5), 255));
+        assert!(default.should_emit(Duration::from_secs(0), 256));
     }
 }

@@ -236,22 +236,49 @@ fn default_mmlu_request_timeout_secs() -> u64 {
 /// Their chat-completion requests can run long (AIME CoT replies on
 /// reasoning models), so they get their own per-request timeout budget —
 /// separate from `mmlu.request_timeout_secs`, which stays MMLU-only.
+///
+/// The two QA knobs are timeout tiers (issue #43):
+///
+/// - `request_timeout_secs` is the TOTAL backstop: the wall-clock budget of
+///   a single attempt (each retry gets a fresh budget), covering connect,
+///   prefill, and the whole streamed response body.
+/// - `idle_timeout_secs` is the LIVENESS tier: a request fails when the
+///   endpoint sends no bytes at all for that long. Reasoning models can sit
+///   in prefill for minutes with zero bytes on the wire, so the default
+///   (300s) covers long-prompt prefill while still detecting a dead
+///   connection within minutes — instead of awaiting out the whole total
+///   backstop (potentially an hour) on a stalled stream.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct QaConfig {
-    /// Seconds allowed for a single chat-completion request. Default 300.
+    /// Seconds allowed for a single chat-completion request — the total
+    /// backstop, including the streamed response body. Default 300.
     #[serde(default = "default_qa_request_timeout_secs")]
     pub request_timeout_secs: u64,
+
+    /// Seconds allowed between bytes on a QA chat-completion request: the
+    /// request fails when the endpoint sends no data for this long (the
+    /// liveness tier on top of the `request_timeout_secs` total backstop).
+    /// Default 300 — long enough to cover prefill latency on long prompts
+    /// (no bytes flow during prefill), short enough to catch a dead
+    /// connection within minutes.
+    #[serde(default = "default_qa_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for QaConfig {
     fn default() -> Self {
         Self {
             request_timeout_secs: default_qa_request_timeout_secs(),
+            idle_timeout_secs: default_qa_idle_timeout_secs(),
         }
     }
 }
 
 fn default_qa_request_timeout_secs() -> u64 {
+    300
+}
+
+fn default_qa_idle_timeout_secs() -> u64 {
     300
 }
 
@@ -1254,6 +1281,31 @@ mod tests {
 
         let absent: Config = serde_yaml::from_str("parallelism: 1").unwrap();
         assert_eq!(absent.qa.request_timeout_secs, 300);
+    }
+
+    /// `qa.idle_timeout_secs` defaults to 300 (the hand-written `Default`
+    /// matches the serde attribute — the repo invariant), parses from
+    /// config.yaml, and the absent block means the default. The two QA
+    /// knobs are independent: setting one leaves the other at its default.
+    #[test]
+    fn qa_idle_timeout_defaults_and_parses() {
+        assert_eq!(Config::default().qa.idle_timeout_secs, 300);
+        assert_eq!(QaConfig::default().idle_timeout_secs, 300);
+        assert_eq!(
+            QaConfig::default().idle_timeout_secs,
+            default_qa_idle_timeout_secs(),
+            "the hand-written Default must match the serde default fn"
+        );
+
+        let parsed: Config = serde_yaml::from_str("qa:\n  idle_timeout_secs: 42\n").unwrap();
+        assert_eq!(parsed.qa.idle_timeout_secs, 42);
+        assert_eq!(
+            parsed.qa.request_timeout_secs, 300,
+            "the total-backstop knob keeps its own default"
+        );
+
+        let absent: Config = serde_yaml::from_str("parallelism: 1").unwrap();
+        assert_eq!(absent.qa.idle_timeout_secs, 300);
     }
 
     #[test]

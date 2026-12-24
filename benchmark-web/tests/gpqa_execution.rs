@@ -553,7 +553,8 @@ async fn gpqa_thinking_level_reaches_the_endpoint_and_the_result() {
     assert_eq!(bodies[0]["reasoning_effort"], serde_json::json!("high"));
     assert_eq!(bodies[0]["model"], serde_json::json!(MODEL));
     assert_eq!(bodies[0]["temperature"], serde_json::json!(0.0));
-    assert_eq!(bodies[0]["stream"], serde_json::json!(false));
+    // Streamed since issue #43; the reasoning-effort field is orthogonal.
+    assert_eq!(bodies[0]["stream"], serde_json::json!(true));
     drop(bodies);
 
     // The saved result records the level.
