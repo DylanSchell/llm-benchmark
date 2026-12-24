@@ -403,8 +403,9 @@ fn wrong_letter(answer: u8) -> char {
 // =============================================================================
 
 /// The happy path: a correct answer saves a graded result and leaves the
-/// session COMPLETED. The saved result carries the MMLU fields, the concise
-/// verdict, and nothing of the prompt or the raw reply.
+/// session COMPLETED. The saved result carries the MMLU fields and the
+/// concise verdict; the session output streams the reply text itself (the
+/// preview's product), but never the prompt.
 #[tokio::test]
 async fn correct_answer_completes_and_saves_a_graded_result() {
     let question = &benchmark_mmlu::test_questions()[0];
@@ -508,10 +509,13 @@ async fn graded_wrong_answer_completes_the_session() {
     );
 
     let output = final_session.get_accumulated_output();
+    // The reply text IS the preview's product: it streams verbatim.
     assert!(
-        !output.contains(filler),
-        "the raw reply must not be emitted"
+        output.contains(filler),
+        "the streamed reply reaches the preview; got: {output}"
     );
+    // The RESULT file still carries only the concise verdict — the raw
+    // reply never lands in the saved result.
     assert!(!std::fs::read_to_string(&path).unwrap().contains(filler));
 }
 

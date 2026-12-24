@@ -14,7 +14,7 @@ use benchmark_core::agent::{
 };
 use benchmark_core::docker::DockerClient;
 use benchmark_core::exercise_runner::ExerciseRunner;
-use benchmark_core::mmlu_client::{MmluClient, MmluClientError, ProgressThrottle, QaProgressEvent};
+use benchmark_core::mmlu_client::{MmluClient, MmluClientError, QaProgressEvent};
 use benchmark_core::persistence::ResultPersister;
 use benchmark_core::sandbox::{DockerSandboxFactory, SandboxFactory};
 use benchmark_mmlu::MmluQuestion;
@@ -708,11 +708,11 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): progress metadata only — counts and
-        // timings, never the prompt and never model text — streamed to the
-        // session output (and thus the dashboard preview) while the request
-        // runs. The thinking level (issue #44) is extracted before the
-        // reporter takes its mutable borrow of the session.
+        // Live progress (issue #43): the reply text itself, framed by
+        // first-token and completion lines, streams to the session output
+        // (and thus the dashboard preview) while the request runs. Prompts
+        // and reasoning text never reach it. The thinking level (issue
+        // #44) is extracted before the reporter takes its mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "MMLU", question.id.as_str());
         let reply = client
@@ -886,11 +886,11 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): progress metadata only — counts and
-        // timings, never the prompt and never model text — streamed to the
-        // session output (and thus the dashboard preview) while the request
-        // runs. The thinking level (issue #44) is extracted before the
-        // reporter takes its mutable borrow of the session.
+        // Live progress (issue #43): the reply text itself, framed by
+        // first-token and completion lines, streams to the session output
+        // (and thus the dashboard preview) while the request runs. Prompts
+        // and reasoning text never reach it. The thinking level (issue
+        // #44) is extracted before the reporter takes its mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "GPQA", question.id.as_str());
         let reply = client
@@ -1079,11 +1079,11 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): progress metadata only — counts and
-        // timings, never the prompt and never model text — streamed to the
-        // session output (and thus the dashboard preview) while the request
-        // runs. The thinking level (issue #44) is extracted before the
-        // reporter takes its mutable borrow of the session.
+        // Live progress (issue #43): the reply text itself, framed by
+        // first-token and completion lines, streams to the session output
+        // (and thus the dashboard preview) while the request runs. Prompts
+        // and reasoning text never reach it. The thinking level (issue
+        // #44) is extracted before the reporter takes its mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter =
             QaProgressReporter::new(session, "MMLU-Pro", question.question_id.as_str());
@@ -1303,11 +1303,11 @@ impl BenchmarkExecutor {
 
         let start = std::time::Instant::now();
         let start_time = chrono::Utc::now();
-        // Live progress (issue #43): progress metadata only — counts and
-        // timings, never the prompt and never model text — streamed to the
-        // session output (and thus the dashboard preview) while the request
-        // runs. The thinking level (issue #44) is extracted before the
-        // reporter takes its mutable borrow of the session.
+        // Live progress (issue #43): the reply text itself, framed by
+        // first-token and completion lines, streams to the session output
+        // (and thus the dashboard preview) while the request runs. Prompts
+        // and reasoning text never reach it. The thinking level (issue
+        // #44) is extracted before the reporter takes its mutable borrow.
         let thinking_level = session.thinking_level.clone();
         let mut reporter = QaProgressReporter::new(session, "AIME", question.id.as_str());
         let reply = client
@@ -2187,56 +2187,36 @@ impl BenchmarkExecutor {
 /// activity instead of silence — the preview streams session output
 /// generically, so these lines reach it without any preview change.
 ///
-/// HARD RULE: only progress metadata reaches the output — first-token
-/// latency, throttled token counts, completion time. Prompts never
-/// reach logs or session output, and raw model text (content or
-/// reasoning) is never emitted: [`QaProgressEvent`] carries counts and
-/// timings only, so there is no path by which this reporter could leak
-/// benchmark content.
+/// The reply text itself is the product: content events append verbatim
+/// between the first-token line and the completion line — that stream IS
+/// the progress signal. Prompts never reach logs or session output, and
+/// reasoning text is never emitted (the events count it for liveness only),
+/// so there is no path by which this reporter could leak benchmark prompts
+/// or the model's hidden deliberation.
 ///
-/// Token lines are throttled with [`ProgressThrottle`]: at most one per
-/// ~5s or ~256 tokens, whichever gate crosses first. The first token
-/// anchors the throttle (it is the liveness proof); a count line waits
-/// for a gate to cross, so a short fast reply emits no count line at
-/// all.
+/// Count events are deliberately NOT rendered: the visible text is the
+/// liveness proof, and interleaving count lines would break the answer
+/// mid-stream. The token total rides the completion line instead.
 struct QaProgressReporter<'a> {
     session: &'a mut BenchmarkSession,
-    /// Category label for the progress lines ("GPQA", "MMLU-Pro", ...).
+    /// Category label for the framing lines ("GPQA", "MMLU-Pro", ...).
     label: &'a str,
-    /// Question id — part of every progress line.
+    /// Question id — part of every framing line.
     question: &'a str,
-    /// Throttling policy for the count lines.
-    throttle: ProgressThrottle,
-    /// Anchor for the throttle: `(instant, tokens)` of the last emitted
-    /// count line — or of the first-token moment, before any count line
-    /// has been emitted.
-    anchor: Option<(std::time::Instant, u64)>,
 }
 
 impl<'a> QaProgressReporter<'a> {
     fn new(session: &'a mut BenchmarkSession, label: &'a str, question: &'a str) -> Self {
-        Self::with_throttle(session, label, question, ProgressThrottle::qa_default())
-    }
-
-    fn with_throttle(
-        session: &'a mut BenchmarkSession,
-        label: &'a str,
-        question: &'a str,
-        throttle: ProgressThrottle,
-    ) -> Self {
         Self {
             session,
             label,
             question,
-            throttle,
-            anchor: None,
         }
     }
 
     fn handle(&mut self, event: QaProgressEvent) {
         match event {
             QaProgressEvent::FirstToken { latency } => {
-                self.anchor = Some((std::time::Instant::now(), 0));
                 self.session.emit_output(&format!(
                     "{} {}: first token after {}\n",
                     self.label,
@@ -2244,27 +2224,27 @@ impl<'a> QaProgressReporter<'a> {
                     format_duration(latency)
                 ));
             }
-            QaProgressEvent::Tokens { total } => {
-                let Some((anchor, emitted)) = self.anchor else {
-                    // No first-token anchor: nothing to throttle against.
-                    return;
-                };
-                if self
-                    .throttle
-                    .should_emit(anchor.elapsed(), total.saturating_sub(emitted))
-                {
-                    self.anchor = Some((std::time::Instant::now(), total));
-                    self.session.emit_output(&format!(
-                        "{} {}: {} tokens generated\n",
-                        self.label,
-                        self.question,
-                        format_count(total)
-                    ));
-                }
+            // The reply text: appended verbatim — this is what the preview
+            // exists to show.
+            QaProgressEvent::Content(text) => {
+                self.session.emit_output(&text);
             }
-            QaProgressEvent::Done { duration, .. } => {
+            // Count events are ignored: the visible text is the progress
+            // signal; the total rides the Done line.
+            QaProgressEvent::Tokens { .. } => {}
+            QaProgressEvent::Done { tokens, duration } => {
+                // Content deltas carry no trailing newline of their own;
+                // keep the completion line on its own row.
+                if !self.session.get_accumulated_output().ends_with('\n') {
+                    self.session.emit_output("\n");
+                }
+                let total = if tokens > 0 {
+                    format!(" ({} tokens)", format_count(tokens))
+                } else {
+                    String::new()
+                };
                 self.session.emit_output(&format!(
-                    "{} {}: completed in {}\n",
+                    "{} {}: completed in {}{total}\n",
                     self.label,
                     self.question,
                     format_duration(duration)
@@ -2525,21 +2505,18 @@ mod tests {
     // QA progress reporting (issue #43): metadata-only session output.
     // ------------------------------------------------------------------
 
-    /// Progress lines are metadata only: first-token latency, throttled
-    /// token counts, completion time — and nothing else (no prompt, no
-    /// model text; the events carry counts and timings by construction).
+    /// The preview's product is the reply text: content events append
+    /// verbatim between the first-token line and the completion line; count
+    /// events are ignored (the visible text is the progress signal).
     #[test]
-    fn progress_reporter_emits_metadata_only_lines() {
+    fn progress_reporter_streams_content_with_framing() {
         let mut session = test_session();
         let mut reporter = QaProgressReporter::new(&mut session, "GPQA", "gpqa-042");
         reporter.handle(QaProgressEvent::FirstToken {
             latency: Duration::from_secs(45),
         });
-        // A count event inside both throttle gates is suppressed: a count
-        // line this early would be noise, not liveness. Had it emitted,
-        // the line count below would be four.
-        reporter.handle(QaProgressEvent::Tokens { total: 1 });
-        // Crossing the token gate emits the count line; completion closes.
+        reporter.handle(QaProgressEvent::Content("The answer is C".to_string()));
+        // Count events produce no lines — the text is the liveness signal.
         reporter.handle(QaProgressEvent::Tokens { total: 256 });
         reporter.handle(QaProgressEvent::Done {
             tokens: 256,
@@ -2547,48 +2524,27 @@ mod tests {
         });
         // Readable only after the reporter's borrow of the session ends.
         let output = session.get_accumulated_output();
-        assert!(
-            output.contains("GPQA gpqa-042: first token after 45s\n"),
+        assert_eq!(
+            output,
+            "GPQA gpqa-042: first token after 45s\nThe answer is C\nGPQA gpqa-042: completed in 13m02s (256 tokens)\n",
             "got: {output}"
         );
-        assert!(
-            output.contains("GPQA gpqa-042: 256 tokens generated\n"),
-            "got: {output}"
-        );
-        assert!(
-            output.contains("GPQA gpqa-042: completed in 13m02s\n"),
-            "got: {output}"
-        );
-        // Exactly three metadata lines — nothing else reaches the output.
-        assert_eq!(output.lines().count(), 3, "got: {output}");
     }
 
-    /// A slow stream earns a liveness line via the time gate even when the
-    /// token gate is far from crossing.
+    /// The fallback path streams nothing to count: the completion line
+    /// carries no "(N tokens)" suffix, and the newline guard keeps it off
+    /// the reply's last row.
     #[test]
-    fn progress_count_lines_throttle_on_time_too() {
+    fn done_line_omits_the_token_total_when_nothing_streamed() {
         let mut session = test_session();
-        let mut reporter = QaProgressReporter::with_throttle(
-            &mut session,
-            "GPQA",
-            "q1",
-            ProgressThrottle::new(Duration::from_millis(20), 10_000),
-        );
-        reporter.handle(QaProgressEvent::FirstToken {
-            latency: Duration::from_secs(1),
+        let mut reporter = QaProgressReporter::new(&mut session, "MMLU-Pro", "q1");
+        reporter.handle(QaProgressEvent::Content("B".to_string()));
+        reporter.handle(QaProgressEvent::Done {
+            tokens: 0,
+            duration: Duration::from_secs(5),
         });
-        // Inside both gates: suppressed — had it emitted, the line count
-        // below would be three.
-        reporter.handle(QaProgressEvent::Tokens { total: 1 });
-        std::thread::sleep(Duration::from_millis(40));
-        // The time gate: five quiet tokens still earn a liveness line.
-        reporter.handle(QaProgressEvent::Tokens { total: 5 });
         let output = session.get_accumulated_output();
-        assert!(
-            output.contains("GPQA q1: 5 tokens generated\n"),
-            "the time gate must keep a slow stream live; got: {output}"
-        );
-        assert_eq!(output.lines().count(), 2, "got: {output}");
+        assert_eq!(output, "B\nMMLU-Pro q1: completed in 5s\n", "got: {output}");
     }
 
     #[test]

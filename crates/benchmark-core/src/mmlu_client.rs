@@ -20,8 +20,9 @@
 //!   `qa.idle_timeout_secs`: the request fails when no bytes arrive for
 //!   that long, on top of the `qa.request_timeout_secs` total backstop.
 //! - Streaming progress is injectable ([`MmluClient::chat_with_progress`],
-//!   [`QaProgressEvent`]): counts and timings only — never prompt or model
-//!   text — so a session can surface live activity without leaking content.
+//!   [`QaProgressEvent`]): content deltas (the reply itself) plus counts
+//!   and timings — never prompt text, never reasoning text — so a session
+//!   can surface live activity without leaking benchmark content.
 //! - Requests are cancellation-token-aware: the token is checked before every
 //!   attempt and raced against the in-flight send, the response body read —
 //!   including MID-STREAM — and the retry backoff, so a cancelled session
@@ -94,16 +95,25 @@ impl std::error::Error for MmluClientError {}
 /// Live-progress events of a chat request (issue #43).
 ///
 /// Emitted by [`MmluClient::chat_with_progress`] while the response
-/// streams. Events carry counts and timings ONLY — never prompt text and
-/// never model text (content or reasoning) — so any sink (session output,
-/// logs, the dashboard preview) may surface them without leaking benchmark
-/// content.
+/// streams. [`QaProgressEvent::Content`] carries the assistant's reply
+/// text as it arrives — the answer itself, what a run preview exists to
+/// show; the other events carry counts and timings. Prompt text never
+/// appears in an event, and reasoning text never appears in an event (it
+/// is counted for liveness only), so sinks (session output, logs, the
+/// dashboard preview) can surface these without leaking benchmark prompts
+/// or the model's hidden deliberation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QaProgressEvent {
     /// The first output delta of any kind arrived (content or reasoning —
     /// the first delta is what proves the stream is alive); `latency` is
     /// the wall time since the request started.
     FirstToken { latency: Duration },
+    /// A content delta of the assistant's reply — a slice of
+    /// `choices[0].delta.content`. Sinks append it verbatim to the output
+    /// stream. Emitted once per SSE chunk carrying content; on the
+    /// non-streaming JSON fallback path, emitted once with the whole reply
+    /// just before [`QaProgressEvent::Done`].
+    Content(String),
     /// Cumulative progress tokens: one per stream chunk that carried any
     /// output delta (content or reasoning; reasoning deltas are counted for
     /// liveness, their text is never surfaced). Emitted once per chunk — a
@@ -658,10 +668,11 @@ struct SseState {
 /// failure: a stream that silently dropped chunks could grade a wrong
 /// answer, so it fails loudly instead.
 ///
-/// Content deltas are accumulated; reasoning deltas (`reasoning_content`,
-/// `reasoning`, `thinking` — the field names across OpenAI-compatible
-/// reasoning endpoints) are COUNTED for liveness, but their text is never
-/// stored, emitted, or returned — progress metadata only, never model text.
+/// Content deltas are accumulated AND emitted as [`QaProgressEvent::Content`]
+/// events — the reply text is what a run preview exists to show. Reasoning
+/// deltas (`reasoning_content`, `reasoning`, `thinking` — the field names
+/// across OpenAI-compatible reasoning endpoints) are COUNTED for liveness,
+/// but their text is never stored, emitted, or returned.
 ///
 /// Returns `true` when the `[DONE]` sentinel was seen.
 fn consume_sse_line(
@@ -694,12 +705,14 @@ fn consume_sse_line(
         return Ok(false);
     };
     let mut output = false;
+    let mut content_delta: Option<&str> = None;
     if let Some(text) = delta
         .get("content")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
         state.content.push_str(text);
+        content_delta = Some(text);
         output = true;
     }
     // Reasoning deltas: counted, never surfaced — the text is dropped here.
@@ -720,6 +733,11 @@ fn consume_sse_line(
                 latency: start.elapsed(),
             });
         }
+        // Content deltas surface as events — the reply itself; reasoning
+        // text stays dropped.
+        if let Some(text) = content_delta {
+            on_progress(QaProgressEvent::Content(text.to_string()));
+        }
         on_progress(QaProgressEvent::Tokens {
             total: state.tokens,
         });
@@ -730,8 +748,9 @@ fn consume_sse_line(
 /// Accumulate a streamed chat completion: SSE `data:` lines are consumed
 /// across chunk boundaries (a line may straddle chunks),
 /// `choices[0].delta.content` deltas are concatenated, and the `[DONE]`
-/// sentinel ends the stream. Progress (first token, counts, completion)
-/// goes to `on_progress` — counts and timings only, never model text.
+/// sentinel ends the stream. Progress (first token, content deltas, counts,
+/// completion) goes to `on_progress` — content deltas carry the reply text;
+/// reasoning text never does.
 ///
 /// A stream that ends without `[DONE]` is a truncated response — a protocol
 /// failure, never a silently-short answer. A complete stream whose content
@@ -829,9 +848,10 @@ async fn parse_chat_completion(
         .ok_or_else(|| {
             MmluClientError::Protocol("response has no choices[0].message.content".to_string())
         })?;
-    // Nothing streamed to count (the endpoint answered the whole body at
-    // once); the completion line still fires, so a dashboard watching the
-    // session sees the run finish.
+    // The whole reply arrives at once: surface it as a single Content event
+    // (the preview shows the answer on the fallback path too), then close.
+    // Nothing streamed to count — Done carries tokens: 0.
+    on_progress(QaProgressEvent::Content(content.clone()));
     on_progress(QaProgressEvent::Done {
         tokens: 0,
         duration: start.elapsed(),
@@ -1704,8 +1724,8 @@ mod tests {
     #[tokio::test]
     async fn progress_events_report_first_token_counts_and_done() {
         // Reasoning deltas count toward liveness but their text never
-        // surfaces: the reply is content only, and no event carries model
-        // text (issue #43's prompt-leak safety).
+        // surfaces; content deltas surface as Content events (the reply
+        // itself — what the preview exists to show).
         let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
             (None, &sse_reasoning("SECRET-REASONING-TEXT")),
             (None, &sse_content("B")),
@@ -1720,13 +1740,26 @@ mod tests {
             .expect("streamed reply");
         assert_eq!(reply, "B", "reasoning text must never reach the reply");
 
-        // Sequence: FirstToken → per-chunk Tokens → Done.
+        // Sequence: FirstToken → per-chunk Content (content chunks only) →
+        // per-chunk Tokens → Done.
         assert!(
             matches!(
                 events.first(),
                 Some(QaProgressEvent::FirstToken { latency }) if *latency < Duration::from_secs(5)
             ),
             "got {events:?}"
+        );
+        let content: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                QaProgressEvent::Content(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            content,
+            vec![&"B".to_string()],
+            "only the content delta surfaces, verbatim"
         );
         let totals: Vec<u64> = events
             .iter()
@@ -1744,8 +1777,65 @@ mod tests {
             matches!(events.last(), Some(QaProgressEvent::Done { tokens: 3, .. })),
             "got {events:?}"
         );
-        // No event — and no reply — carries model text.
+        // Reasoning text reaches no event — and no reply.
         assert!(!format!("{events:?}").contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn content_deltas_are_emitted_in_order() {
+        // Multiple content chunks (interleaved with a reasoning chunk) emit
+        // one Content event each, in arrival order — the sink concatenates
+        // them into the full reply.
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::sse(vec![
+            (None, &sse_content("Hel")),
+            (None, &sse_reasoning("SECRET-R")),
+            (None, &sse_content("lo world")),
+            (None, SSE_DONE),
+        ])]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let mut events: Vec<QaProgressEvent> = Vec::new();
+        let reply = client
+            .chat_with_progress("m", "p", None, None, |event| events.push(event))
+            .await
+            .expect("streamed reply");
+        assert_eq!(reply, "Hello world");
+        let content: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                QaProgressEvent::Content(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            content,
+            vec!["Hel".to_string(), "lo world".to_string()],
+            "content deltas arrive in order; reasoning chunks emit none"
+        );
+        assert!(!format!("{events:?}").contains("SECRET-R"));
+    }
+
+    #[tokio::test]
+    async fn json_fallback_surfaces_the_whole_reply() {
+        // The fallback path (endpoint ignored `stream: true`) emits the
+        // complete reply as a single Content event before Done, so the
+        // preview shows the answer there too.
+        let (endpoint, _, _) = spawn_mock(vec![Scripted::ok("Answer: C")]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        let mut events: Vec<QaProgressEvent> = Vec::new();
+        let reply = client
+            .chat_with_progress("m", "p", None, None, |event| events.push(event))
+            .await
+            .expect("fallback reply");
+        assert_eq!(reply, "Answer: C");
+        assert_eq!(events.len(), 2, "got {events:?}");
+        assert!(
+            matches!(&events[0], QaProgressEvent::Content(text) if text == "Answer: C"),
+            "got {events:?}"
+        );
+        assert!(
+            matches!(&events[1], QaProgressEvent::Done { tokens, .. } if *tokens == 0),
+            "got {events:?}"
+        );
     }
 
     #[tokio::test]
