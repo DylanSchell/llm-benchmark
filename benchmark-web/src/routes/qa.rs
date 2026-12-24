@@ -18,13 +18,15 @@
 //! batch size (`n` form field): a number draws a stratified sample of that
 //! size across the three domains at a pinned seed (reproducible); blank
 //! schedules the full pool (see [`schedule_gpqa`]). The form's selectors are
-//! the model, the batch size, the per-run parallelism override and retry. See
+//! the model, the batch size, the reasoning-effort (thinking) level
+//! (issue #44), the per-run parallelism override and retry. See
 //! `services::benchmark_executor::BenchmarkExecutor::execute_qa`.
 
 use super::queue::FlexibleForm;
-use super::{AppState, TemplateEngine};
+use super::{validate_qa_thinking_level, AppState, TemplateEngine};
 use crate::services::queue_processor::MMLU_MAX_PARALLELISM;
 use crate::services::result_service::qa::QaRanking;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -164,12 +166,15 @@ pub async fn get_gpqa_ranking(Extension(state): Extension<AppState>) -> Json<Gpq
 
 /// GPQA run form page: /run/gpqa.
 ///
-/// No agent or thinking selector: GPQA runs are direct chat-completions calls
-/// against the model under test. No shots or seed either: the prompts are
-/// zero-shot CoT and the choice shuffle is frozen at build time
-/// (`qa.lock.yaml`). The form's selectors are the model, the optional batch
-/// size `n` (blank = the full embedded pool; a number = a stratified sample
-/// across the three domains at a pinned seed), the per-run parallelism
+/// No agent selector: GPQA runs are direct chat-completions calls against
+/// the model under test. The form carries the issue-#44 thinking-level
+/// selector, whose Default ("") option is the selection — an unselected run
+/// sends no `thinking_level` and stays byte-identical to a run from before
+/// the field existed. No shots or seed either: the prompts are zero-shot CoT
+/// and the choice shuffle is frozen at build time (`qa.lock.yaml`). The
+/// form's selectors are the model, the optional batch size `n` (blank = the
+/// full embedded pool; a number = a stratified sample across the three
+/// domains at a pinned seed), the thinking level, the per-run parallelism
 /// override and retry.
 pub async fn run_gpqa_form(
     Extension(state): Extension<AppState>,
@@ -211,6 +216,13 @@ pub struct ScheduleGpqaRequest {
     /// semaphore, which may exceed the global limit.
     #[serde(default)]
     pub parallelism: Option<String>,
+    /// Optional reasoning-effort level (issue #44): blank (or absent) leaves
+    /// the run's inference request byte-identical to one without the field;
+    /// one of [`QA_THINKING_LEVELS`] otherwise — anything else is a 400
+    /// naming the field and the accepted values (see
+    /// [`validate_qa_thinking_level`]).
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     #[serde(default)]
     pub retry: bool,
 }
@@ -309,17 +321,45 @@ fn validate_schedule(request: &ScheduleGpqaRequest) -> Result<ValidatedGpqaSched
 /// no seed: GPQA has no runtime seed (the recorded queue value is the
 /// frozen-format placeholder the executor ignores), so there is nothing to
 /// report or reproduce beyond the pool and the resolved subset.
+///
+/// The optional `thinking_level` field (issue #44) is recorded on every
+/// queue item and echoed in the response (`null` = no level): the run's
+/// chat-completions requests then carry it as `reasoning_effort`. An invalid
+/// value is a real HTTP 400 naming the field and the accepted values; the
+/// other fields keep the historical 200 + error-JSON shape.
 pub async fn schedule_gpqa(
     Extension(state): Extension<AppState>,
     FlexibleForm(request): FlexibleForm<ScheduleGpqaRequest>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
+    // The thinking-level field (issue #44) answers an invalid value with a
+    // real HTTP 400 — the form's selector cannot produce one, so it only
+    // arrives hand-crafted, and a silent 200 would hide it. Route validation
+    // is the guard: a level is never silently dropped on the way to the
+    // endpoint. Every other field keeps the historical 200 + error-JSON
+    // shape below.
+    let thinking_level = match validate_qa_thinking_level(request.thinking_level.as_deref()) {
+        Ok(level) => level,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
+        }
+    };
+
     let validated = match validate_schedule(&request) {
         Ok(validated) => validated,
         Err(error) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "error": error,
-            }))
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
         }
     };
 
@@ -328,19 +368,26 @@ pub async fn schedule_gpqa(
         validated.retry,
         validated.parallelism,
         validated.n,
+        thinking_level.clone(),
     );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(gpqa_item_to_map).collect();
-    Json(serde_json::json!({
-        "status": "scheduled",
-        "count": items.len(),
-        // The resolved batch size (null = the FULL embedded pool).
-        "n": validated.n,
-        // The per-run concurrency override in effect (null = global limit).
-        // No seed key: GPQA has no runtime seed (see the handler docs).
-        "parallelism": validated.parallelism,
-        "items": items_map,
-    }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "scheduled",
+            "count": items.len(),
+            // The resolved batch size (null = the FULL embedded pool).
+            "n": validated.n,
+            // The per-run concurrency override in effect (null = global limit).
+            // No seed key: GPQA has no runtime seed (see the handler docs).
+            "parallelism": validated.parallelism,
+            // The reasoning-effort level in effect (null = no level; the
+            // request body then stays byte-identical).
+            "thinking_level": thinking_level,
+            "items": items_map,
+        })),
+    )
 }
 
 /// Map a GPQA queue item to a simple serializable shape (the same wire shape
@@ -376,6 +423,7 @@ mod tests {
             model: "test-model".to_string(),
             n: None,
             parallelism: parallelism.map(str::to_string),
+            thinking_level: None,
             retry: false,
         }
     }
@@ -502,5 +550,22 @@ mod tests {
             err.contains(&pool.to_string()),
             "the message names the computed pool size: {err}"
         );
+    }
+
+    /// Issue #44: the schedule payload parses the `thinking_level` form
+    /// field; an absent field is `None` (the byte-identical default), a blank
+    /// one is `Some("")` — both resolve to "no level" in validation.
+    #[test]
+    fn schedule_request_parses_the_thinking_level_field() {
+        let parsed: ScheduleGpqaRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=high").unwrap();
+        assert_eq!(parsed.thinking_level.as_deref(), Some("high"));
+
+        let absent: ScheduleGpqaRequest = serde_urlencoded::from_str("model=m").unwrap();
+        assert_eq!(absent.thinking_level, None);
+
+        let blank: ScheduleGpqaRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=").unwrap();
+        assert_eq!(blank.thinking_level.as_deref(), Some(""));
     }
 }

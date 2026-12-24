@@ -22,15 +22,17 @@
 //! parameter kept for API compatibility (the CP3 validation enabler; the
 //! form-body key takes precedence when present; see [`schedule_mmlupro`]).
 //! The form's selectors are the model, the shots mode (0-shot / 5-shot CoT —
-//! the operator decision pre-selects 5-shot), the subset size, the per-run
-//! parallelism override and retry. See
+//! the operator decision pre-selects 5-shot), the subset size, the
+//! reasoning-effort (thinking) level (issue #44), the per-run parallelism
+//! override and retry. See
 //! `services::benchmark_executor::BenchmarkExecutor::execute_qa_mmlupro`.
 
 use super::queue::FlexibleForm;
-use super::{AppState, TemplateEngine};
+use super::{validate_qa_thinking_level, AppState, TemplateEngine};
 use crate::services::queue_processor::MMLU_MAX_PARALLELISM;
 use crate::services::result_service::qa::{self, QaRanking};
 use axum::extract::Query;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -245,14 +247,17 @@ fn default_mmlupro_shots() -> u8 {
 
 /// MMLU-Pro run form page: /run/mmlupro.
 ///
-/// No agent or thinking selector: MMLU-Pro runs are direct chat-completions
-/// calls against the model under test. No runtime seed either: the answer
+/// No agent selector: MMLU-Pro runs are direct chat-completions calls
+/// against the model under test. The form carries the issue-#44
+/// thinking-level selector, whose Default ("") option is the selection — an
+/// unselected run sends no `thinking_level` and stays byte-identical to a run
+/// from before the field existed. No runtime seed either: the answer
 /// letters are frozen in the dataset (pinned in `qa.lock.yaml`). The pool is
 /// the full embedded 12,032 questions by default, with the optional `sample_n`
 /// batch size (blank = the full pool; a number = a stratified subset across
 /// the 14 categories at a pinned seed). The form's selectors are the model,
-/// the shots mode (0-shot / 5-shot CoT, 5 pre-selected), the subset size and
-/// the per-run parallelism override.
+/// the shots mode (0-shot / 5-shot CoT, 5 pre-selected), the subset size,
+/// the thinking level and the per-run parallelism override.
 pub async fn run_mmlupro_form(
     Extension(state): Extension<AppState>,
     Extension(templates): Extension<TemplateEngine>,
@@ -305,6 +310,13 @@ pub struct ScheduleMmluProRequest {
     /// semaphore, which may exceed the global limit.
     #[serde(default)]
     pub parallelism: Option<String>,
+    /// Optional reasoning-effort level (issue #44): blank (or absent) leaves
+    /// the run's inference request byte-identical to one without the field;
+    /// one of [`QA_THINKING_LEVELS`] otherwise — anything else is a 400
+    /// naming the field and the accepted values (see
+    /// [`validate_qa_thinking_level`]).
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     #[serde(default)]
     pub retry: bool,
 }
@@ -428,28 +440,59 @@ fn validate_schedule(request: &ScheduleMmluProRequest) -> Result<ValidatedMmluPr
 /// seed: MMLU-Pro has no runtime seed (the recorded queue value is the
 /// frozen-format placeholder the executor ignores), so there is nothing to
 /// report or reproduce beyond the subset and the shots mode.
+///
+/// The optional `thinking_level` field (issue #44) is recorded on every
+/// queue item and echoed in the response (`null` = no level): the run's
+/// chat-completions requests then carry it as `reasoning_effort`. An invalid
+/// value is a real HTTP 400 naming the field and the accepted values; the
+/// other fields keep the historical 200 + error-JSON shape.
 pub async fn schedule_mmlupro(
     Extension(state): Extension<AppState>,
     Query(query): Query<ScheduleMmluProQuery>,
     FlexibleForm(request): FlexibleForm<ScheduleMmluProRequest>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
+    // The thinking-level field (issue #44) answers an invalid value with a
+    // real HTTP 400 — the form's selector cannot produce one, so it only
+    // arrives hand-crafted, and a silent 200 would hide it. Route validation
+    // is the guard: a level is never silently dropped on the way to the
+    // endpoint. Every other field keeps the historical 200 + error-JSON
+    // shape below.
+    let thinking_level = match validate_qa_thinking_level(request.thinking_level.as_deref()) {
+        Ok(level) => level,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
+        }
+    };
+
     let validated = match validate_schedule(&request) {
         Ok(validated) => validated,
         Err(error) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "error": error,
-            }))
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
         }
     };
 
     let sample_n = match resolve_sample_n(request.sample_n.as_deref(), query.sample_n.as_deref()) {
         Ok(sample_n) => sample_n,
         Err(error) => {
-            return Json(serde_json::json!({
-                "status": "error",
-                "error": error,
-            }))
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })),
+            )
         }
     };
 
@@ -459,21 +502,28 @@ pub async fn schedule_mmlupro(
         validated.retry,
         validated.parallelism,
         sample_n,
+        thinking_level.clone(),
     );
 
     let items_map: Vec<HashMap<String, String>> = items.iter().map(mmlupro_item_to_map).collect();
-    Json(serde_json::json!({
-        "status": "scheduled",
-        "count": items.len(),
-        // The shots mode the run will use (0 or 5; the form's default is 5).
-        "shots": validated.shots,
-        // The resolved stratified subset size (null = the FULL embedded pool).
-        "sample_n": sample_n,
-        // The per-run concurrency override in effect (null = global limit).
-        // No seed key: MMLU-Pro has no runtime seed (see the handler docs).
-        "parallelism": validated.parallelism,
-        "items": items_map,
-    }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "scheduled",
+            "count": items.len(),
+            // The shots mode the run will use (0 or 5; the form's default is 5).
+            "shots": validated.shots,
+            // The resolved stratified subset size (null = the FULL embedded pool).
+            "sample_n": sample_n,
+            // The per-run concurrency override in effect (null = global limit).
+            // No seed key: MMLU-Pro has no runtime seed (see the handler docs).
+            "parallelism": validated.parallelism,
+            // The reasoning-effort level in effect (null = no level; the
+            // request body then stays byte-identical).
+            "thinking_level": thinking_level,
+            "items": items_map,
+        })),
+    )
 }
 
 /// Map an MMLU-Pro queue item to a simple serializable shape (the same wire
@@ -510,6 +560,7 @@ mod tests {
             shots,
             sample_n: None,
             parallelism: parallelism.map(str::to_string),
+            thinking_level: None,
             retry: false,
         }
     }
@@ -683,5 +734,22 @@ mod tests {
             (stemez.share - 4083.0 / 12032.0).abs() < 1e-12,
             "the stemez share is its pool fraction (33.93%)"
         );
+    }
+
+    /// Issue #44: the schedule payload parses the `thinking_level` form
+    /// field; an absent field is `None` (the byte-identical default), a blank
+    /// one is `Some("")` — both resolve to "no level" in validation.
+    #[test]
+    fn schedule_request_parses_the_thinking_level_field() {
+        let parsed: ScheduleMmluProRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=high").unwrap();
+        assert_eq!(parsed.thinking_level.as_deref(), Some("high"));
+
+        let absent: ScheduleMmluProRequest = serde_urlencoded::from_str("model=m").unwrap();
+        assert_eq!(absent.thinking_level, None);
+
+        let blank: ScheduleMmluProRequest =
+            serde_urlencoded::from_str("model=m&thinking_level=").unwrap();
+        assert_eq!(blank.thinking_level.as_deref(), Some(""));
     }
 }

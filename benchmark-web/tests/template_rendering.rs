@@ -485,7 +485,9 @@ fn test_run_mmlu_template_compiles() {
 }
 
 /// The MMLU run form must offer exactly the direct-run choices — model, N,
-/// shots 0/5, optional seed, retry — and no agent or thinking selector.
+/// shots 0/5, optional seed, retry — and no agent selector. It DOES carry
+/// the issue-#44 thinking-level selector, whose Default ("") option is the
+/// selection — no level is pre-selected.
 #[test]
 fn test_run_mmlu_renders_the_direct_run_form() {
     let engine = engine();
@@ -538,14 +540,37 @@ fn test_run_mmlu_renders_the_direct_run_form() {
         html.contains("/api/mmlu/queue/schedule"),
         "the form posts to the scheduling endpoint"
     );
-    // The direct-run form has no agent and no thinking selector.
+    // The direct-run form has no agent selector; it DOES carry the
+    // issue-#44 thinking-level selector. The Default ("") option is the
+    // selection and NO level is pre-selected (the agent forms' medium default
+    // does NOT carry over): an unselected run sends no thinking_level, and
+    // its request body stays byte-identical to a run from before the field
+    // existed.
     assert!(
         !html.contains(r#"name="agent""#),
         "no agent selector on the MMLU form"
     );
     assert!(
-        !html.contains(r#"name="thinking_level""#),
-        "no thinking selector on the MMLU form"
+        html.contains(r#"name="thinking_level""#),
+        "the issue-#44 thinking-level selector on the MMLU form"
+    );
+    assert!(
+        html.contains(r#"<option value="">Default (model/endpoint default)</option>"#),
+        "the Default option must exist and be the selection"
+    );
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+        assert!(
+            html.contains(&format!(r#"<option value="{level}">"#)),
+            "the {level} option must be offered on the MMLU form"
+        );
+    }
+    assert!(
+        !html.contains(r#"<option value="medium" selected>"#),
+        "no level is pre-selected — the default stays \"\""
+    );
+    assert!(
+        html.contains("params.append('thinking_level', thinkingLevel)"),
+        "the JS appends thinking_level only when set"
     );
     // The nav integration must be present in the layout the page extends.
     assert!(

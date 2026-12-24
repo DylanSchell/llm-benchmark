@@ -573,6 +573,18 @@ pub struct AgentResult {
     /// and on non-AIME results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qa_part: Option<String>,
+
+    /// The reasoning-effort (thinking) level the run was scheduled with:
+    /// `off`, `minimal`, `low`, `medium`, `high` or `xhigh` (the QA run
+    /// forms' accepted set — issue #44), or absent when the run carried none
+    /// (the model/endpoint default). QA categories stamp the level the run
+    /// form selected, so results record the effort behind the score and
+    /// consumers (e.g. `/compare`-style grouping) can treat effort levels as
+    /// distinct runs. `None` on results written before this field existed.
+    /// Additive per the result-schema invariants: old files deserialize via
+    /// the serde `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
 }
 
 fn default_attempts() -> u64 {
@@ -642,6 +654,7 @@ pub struct AgentResultBuilder {
     qa_seed: Option<u64>,
     qa_year: Option<i32>,
     qa_part: Option<String>,
+    thinking_level: Option<String>,
 }
 
 impl AgentResultBuilder {
@@ -812,6 +825,15 @@ impl AgentResultBuilder {
         self
     }
 
+    /// The reasoning-effort (thinking) level the run was scheduled with
+    /// (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`, issue #44). Leave
+    /// `None` unset for runs that carried no level — the key is then skipped
+    /// in the serialized form.
+    pub fn thinking_level(mut self, thinking_level: Option<String>) -> Self {
+        self.thinking_level = thinking_level;
+        self
+    }
+
     pub fn build(self) -> AgentResult {
         let now = chrono::Utc::now();
         AgentResult {
@@ -844,6 +866,7 @@ impl AgentResultBuilder {
             qa_seed: self.qa_seed,
             qa_year: self.qa_year,
             qa_part: self.qa_part,
+            thinking_level: self.thinking_level,
         }
     }
 }
@@ -1489,6 +1512,70 @@ mod tests {
             assert_eq!(back.qa_seed, original.qa_seed);
             assert_eq!(back.qa_year, original.qa_year);
             assert_eq!(back.qa_part, original.qa_part);
+        }
+    }
+
+    /// Issue #44: the `thinking_level` field is additive — a builder that
+    /// sets it round-trips the level through serde; a builder that leaves it
+    /// unset produces JSON without the key (no noise for results that never
+    /// carried a level).
+    #[test]
+    fn thinking_level_round_trips() {
+        let with_it = AgentResult::builder()
+            .category(crate::Category::Gpqa)
+            .exercise_name("genetics-001".to_string())
+            .language("Biology".to_string())
+            .success(true)
+            .thinking_level(Some("high".to_string()))
+            .build();
+        let json = serde_json::to_string(&with_it).unwrap();
+        assert!(json.contains("\"thinking_level\":\"high\""));
+        let back: AgentResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.thinking_level.as_deref(), Some("high"));
+
+        // Unset: the key is skipped entirely, and an explicit null (or an
+        // absent key, as in every old file) deserializes to None.
+        let without = AgentResult::builder()
+            .category(crate::Category::Gpqa)
+            .exercise_name("genetics-002".to_string())
+            .language("Biology".to_string())
+            .success(true)
+            .build();
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("thinking_level"));
+
+        // An explicit null deserializes to None, like an absent key.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["thinking_level"] = serde_json::Value::Null;
+        let null_json = serde_json::to_string(&value).unwrap();
+        let back: AgentResult = serde_json::from_str(&null_json).unwrap();
+        assert_eq!(back.thinking_level, None);
+    }
+
+    /// REAL GPQA result files written before `thinking_level` existed
+    /// (copied verbatim from
+    /// `~/Developer/benchmark-results/direct-splash-qwen4-35b/gpqa`): the
+    /// additive field defaults to `None` and the rest of the real file
+    /// survives untouched. The repo's real-file rule for schema changes
+    /// (same pattern as `real_gpqa_results_deserialize_with_qa_fields`).
+    #[test]
+    fn real_pre_thinking_level_gpqa_results_deserialize_without_thinking_level() {
+        for fixture in [
+            include_str!("fixtures/qa_result_gpqa_biology_genetics-001.json"),
+            include_str!("fixtures/qa_result_gpqa_biology_genetics-002.json"),
+        ] {
+            let result: AgentResult =
+                serde_json::from_str(fixture).expect("real pre-field GPQA result must deserialize");
+            assert_eq!(
+                result.thinking_level, None,
+                "files written before the field existed must default to None"
+            );
+            // The rest of the real file survives: a graded GPQA verdict with
+            // the QA plumbing the executor stamped.
+            assert_eq!(result.category, crate::Category::Gpqa);
+            assert_eq!(result.qa_graded, Some(true));
+            assert_eq!(result.qa_shots, Some(0));
+            assert!(result.start_ms().is_some());
         }
     }
 }

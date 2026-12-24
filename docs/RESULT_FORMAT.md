@@ -222,6 +222,7 @@ written before them — and every non-QA result — deserialize unchanged. MMLU 
 | `qa_seed` | int or absent | The seed a stratified draw was recorded under, the counterpart of `mmlu_seed`. No QA category records one today: nothing is drawn or shuffled at run time (GPQA's choice shuffle is frozen at build time, pinned in `qa.lock.yaml`), so every current result leaves this field absent |
 | `qa_year` | int or absent | AIME only: the competition year the problem belongs to (1983–2025) |
 | `qa_part` | string or absent | AIME only: the sitting the problem belongs to — `"AIME I"` or `"AIME II"` from 2000, `"single_sitting"` for the pre-2000 single-sitting years |
+| `thinking_level` | string or absent | The reasoning-effort level the run was scheduled with (issue #44): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`. A QA run sends the level to the serving side as `reasoning_effort`; a run that left the selector blank records nothing. Not QA-prefixed: a shared `AgentResult` field that the QA paths stamp today (agent-path results select their thinking level through the agent and do not stamp it), and result files written before the field existed deserialize unchanged |
 
 Per category, on a graded result:
 

@@ -286,11 +286,12 @@ fn run_aime_template_compiles() {
 }
 
 /// The AIME run form mirrors the GPQA direct-run form (model, optional
-/// batch size `n`, optional parallelism, retry — no shots, no seed, no agent,
-/// no thinking selector). The year subset is deliberately NOT a form field:
-/// it is a query parameter of the schedule API (`?years=…`); when both are
-/// given the years filter applies first and the sample is drawn from the
-/// filtered pool.
+/// batch size `n`, optional parallelism, retry — no shots, no seed, no agent)
+/// and carries the issue-#44 thinking-level selector, whose Default ("")
+/// option is the selection — no level is pre-selected. The year subset is
+/// deliberately NOT a form field: it is a query parameter of the schedule API
+/// (`?years=…`); when both are given the years filter applies first and the
+/// sample is drawn from the filtered pool.
 #[test]
 fn run_aime_renders_the_run_form_without_a_year_selector() {
     let mut ctx = tera::Context::new();
@@ -352,14 +353,37 @@ fn run_aime_renders_the_run_form_without_a_year_selector() {
         html.contains("/api/aime/queue/schedule"),
         "the form posts to the scheduling endpoint"
     );
-    // The direct-run form has no agent and no thinking selector.
+    // The direct-run form has no agent selector; it DOES carry the
+    // issue-#44 thinking-level selector. The Default ("") option is the
+    // selection and NO level is pre-selected (the agent forms' medium default
+    // does NOT carry over): an unselected run sends no thinking_level, and
+    // its request body stays byte-identical to a run from before the field
+    // existed.
     assert!(
         !html.contains(r#"name="agent""#),
         "no agent selector on the AIME form"
     );
     assert!(
-        !html.contains(r#"name="thinking_level""#),
-        "no thinking selector on the AIME form"
+        html.contains(r#"name="thinking_level""#),
+        "the issue-#44 thinking-level selector on the AIME form"
+    );
+    assert!(
+        html.contains(r#"<option value="">Default (model/endpoint default)</option>"#),
+        "the Default option must exist and be the selection"
+    );
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+        assert!(
+            html.contains(&format!(r#"<option value="{level}">"#)),
+            "the {level} option must be offered on the AIME form"
+        );
+    }
+    assert!(
+        !html.contains(r#"<option value="medium" selected>"#),
+        "no level is pre-selected — the default stays \"\""
+    );
+    assert!(
+        html.contains("params.append('thinking_level', thinkingLevel)"),
+        "the JS appends thinking_level only when set"
     );
     // The nav integration must be present in the layout the page extends.
     assert!(
@@ -415,7 +439,7 @@ async fn schedule_aime_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = aime_test_service(results.path()).await;
 
-    let items = service.schedule_aime("m".to_string(), false, Some(4), None, None);
+    let items = service.schedule_aime("m".to_string(), false, Some(4), None, None, None);
     let pool = benchmark_qa::aime::aime_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -471,7 +495,14 @@ async fn schedule_aime_year_subset_schedules_exactly_those_years_in_pool_order()
     // A two-year subset, deliberately in non-sorted order with a duplicate to
     // prove the filter is pure membership.
     let subset = vec!["2025".to_string(), "2024".to_string(), "2025".to_string()];
-    let items = service.schedule_aime("m".to_string(), false, None, Some(subset.clone()), None);
+    let items = service.schedule_aime(
+        "m".to_string(),
+        false,
+        None,
+        Some(subset.clone()),
+        None,
+        None,
+    );
     let pool = benchmark_qa::aime::aime_questions();
 
     let expected: Vec<&str> = pool
@@ -512,7 +543,7 @@ async fn schedule_aime_year_subset_schedules_exactly_those_years_in_pool_order()
     );
 
     // Determinism: an independent service draws the same subset, in order.
-    let again = other.schedule_aime("m".to_string(), false, None, Some(subset), None);
+    let again = other.schedule_aime("m".to_string(), false, None, Some(subset), None, None);
     let again_ids: Vec<&str> = again.iter().map(|i| i.exercise.as_str()).collect();
     assert_eq!(
         scheduled, again_ids,
@@ -534,6 +565,7 @@ async fn schedule_aime_years_outside_the_pool_contribute_nothing() {
         None,
         Some(vec!["1900".to_string()]),
         None,
+        None,
     );
     assert!(
         items.is_empty(),
@@ -545,6 +577,7 @@ async fn schedule_aime_years_outside_the_pool_contribute_nothing() {
         false,
         None,
         Some(vec!["1983".to_string(), "1900".to_string()]),
+        None,
         None,
     );
     let pool_1983 = benchmark_qa::aime::aime_questions()

@@ -186,9 +186,10 @@ fn run_gpqa_template_compiles() {
 }
 
 /// The GPQA run form must offer the direct-run choices — model, optional
-/// batch size `n`, optional parallelism, retry — and NOTHING else: no shots
+/// batch size `n`, optional parallelism, retry — and nothing else: no shots
 /// (zero-shot CoT always), no seed (the shuffle is frozen at build time), no
-/// agent, no thinking selector.
+/// agent. It DOES carry the issue-#44 thinking-level selector, whose Default
+/// ("") option is the selection — no level is pre-selected.
 #[test]
 fn run_gpqa_renders_the_direct_run_form() {
     let mut ctx = tera::Context::new();
@@ -243,14 +244,37 @@ fn run_gpqa_renders_the_direct_run_form() {
         html.contains("/api/gpqa/queue/schedule"),
         "the form posts to the scheduling endpoint"
     );
-    // The direct-run form has no agent and no thinking selector.
+    // The direct-run form has no agent selector; it DOES carry the
+    // issue-#44 thinking-level selector. The Default ("") option is the
+    // selection and NO level is pre-selected (the agent forms' medium default
+    // does NOT carry over): an unselected run sends no thinking_level, and
+    // its request body stays byte-identical to a run from before the field
+    // existed.
     assert!(
         !html.contains(r#"name="agent""#),
         "no agent selector on the GPQA form"
     );
     assert!(
-        !html.contains(r#"name="thinking_level""#),
-        "no thinking selector on the GPQA form"
+        html.contains(r#"name="thinking_level""#),
+        "the issue-#44 thinking-level selector on the GPQA form"
+    );
+    assert!(
+        html.contains(r#"<option value="">Default (model/endpoint default)</option>"#),
+        "the Default option must exist and be the selection"
+    );
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+        assert!(
+            html.contains(&format!(r#"<option value="{level}">"#)),
+            "the {level} option must be offered on the GPQA form"
+        );
+    }
+    assert!(
+        !html.contains(r#"<option value="medium" selected>"#),
+        "no level is pre-selected — the default stays \"\""
+    );
+    assert!(
+        html.contains("params.append('thinking_level', thinkingLevel)"),
+        "the JS appends thinking_level only when set"
     );
     // The nav integration must be present in the layout the page extends.
     assert!(
@@ -322,7 +346,7 @@ async fn schedule_gpqa_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
 
-    let items = service.schedule_gpqa("m".to_string(), false, Some(4), None);
+    let items = service.schedule_gpqa("m".to_string(), false, Some(4), None, None);
     let pool = benchmark_qa::gpqa::gpqa_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -378,7 +402,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, true);
-    let skipped = service.schedule_gpqa("m".to_string(), false, None, None);
+    let skipped = service.schedule_gpqa("m".to_string(), false, None, None, None);
     assert_eq!(
         skipped.len(),
         pool.len() - 1,
@@ -392,7 +416,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     // A fresh model (nothing completed, nothing queued) gets the full pool.
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
-    let fresh = service.schedule_gpqa("fresh".to_string(), false, None, None);
+    let fresh = service.schedule_gpqa("fresh".to_string(), false, None, None, None);
     assert_eq!(
         fresh.len(),
         pool.len(),
@@ -403,7 +427,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, true);
-    let retried = service.schedule_gpqa("m".to_string(), true, None, None);
+    let retried = service.schedule_gpqa("m".to_string(), true, None, None, None);
     assert_eq!(
         retried.len(),
         pool.len(),
@@ -417,7 +441,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, false);
-    let skipped = service.schedule_gpqa("m".to_string(), false, None, None);
+    let skipped = service.schedule_gpqa("m".to_string(), false, None, None, None);
     assert_eq!(
         skipped.len(),
         pool.len() - 1,
@@ -432,7 +456,7 @@ async fn schedule_gpqa_skips_completed_questions_unless_retry() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = gpqa_test_service(results.path()).await;
     write_gpqa_result(results.path(), "m", &q.domain, &q.id, false);
-    let retried = service.schedule_gpqa("m".to_string(), true, None, None);
+    let retried = service.schedule_gpqa("m".to_string(), true, None, None, None);
     assert_eq!(
         retried.len(),
         pool.len(),

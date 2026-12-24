@@ -272,9 +272,11 @@ fn run_mmlupro_template_compiles() {
 }
 
 /// The MMLU-Pro run form mirrors the GPQA direct-run form (model, optional
-/// batch size `sample_n`, optional parallelism, retry — no seed, no agent,
-/// no thinking selector) and adds the shots selector: 0-shot / 5-shot with
-/// 5-SHOT PRE-SELECTED (the operator decision).
+/// batch size `sample_n`, optional parallelism, retry — no seed, no agent)
+/// and adds the shots selector: 0-shot / 5-shot with
+/// 5-SHOT PRE-SELECTED (the operator decision). It also carries the
+/// issue-#44 thinking-level selector, whose Default ("") option is the
+/// selection — no thinking level is pre-selected.
 #[test]
 fn run_mmlupro_renders_the_run_form_with_shots_selector_defaulting_to_five() {
     let mut ctx = tera::Context::new();
@@ -340,14 +342,37 @@ fn run_mmlupro_renders_the_run_form_with_shots_selector_defaulting_to_five() {
         html.contains("/api/mmlupro/queue/schedule"),
         "the form posts to the scheduling endpoint"
     );
-    // The direct-run form has no agent and no thinking selector.
+    // The direct-run form has no agent selector; it DOES carry the
+    // issue-#44 thinking-level selector. The Default ("") option is the
+    // selection and NO thinking level is pre-selected (the agent forms'
+    // medium default does NOT carry over): an unselected run sends no
+    // thinking_level, and its request body stays byte-identical to a run
+    // from before the field existed.
     assert!(
         !html.contains(r#"name="agent""#),
         "no agent selector on the MMLU-Pro form"
     );
     assert!(
-        !html.contains(r#"name="thinking_level""#),
-        "no thinking selector on the MMLU-Pro form"
+        html.contains(r#"name="thinking_level""#),
+        "the issue-#44 thinking-level selector on the MMLU-Pro form"
+    );
+    assert!(
+        html.contains(r#"<option value="">Default (model/endpoint default)</option>"#),
+        "the Default option must exist and be the selection"
+    );
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+        assert!(
+            html.contains(&format!(r#"<option value="{level}">"#)),
+            "the {level} option must be offered on the MMLU-Pro form"
+        );
+    }
+    assert!(
+        !html.contains(r#"<option value="medium" selected>"#),
+        "no level is pre-selected — the default stays \"\""
+    );
+    assert!(
+        html.contains("params.append('thinking_level', thinkingLevel)"),
+        "the JS appends thinking_level only when set"
     );
     // The nav integration must be present in the layout the page extends.
     assert!(
@@ -403,7 +428,7 @@ async fn schedule_mmlupro_schedules_the_full_pool_with_namespace_fields() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = mmlupro_test_service(results.path()).await;
 
-    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(4), None);
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, Some(4), None, None);
     let pool = benchmark_qa::mmlupro::mmlupro_questions();
 
     assert_eq!(items.len(), pool.len(), "the full embedded pool");
@@ -460,7 +485,7 @@ async fn schedule_mmlupro_sample_n_schedules_a_stratified_subset() {
     let service = mmlupro_test_service(results_a.path()).await;
     let other = mmlupro_test_service(results_b.path()).await;
 
-    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(50));
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(50), None);
     let pool = benchmark_qa::mmlupro::mmlupro_questions();
 
     assert_eq!(items.len(), 50, "sample_n = 50 draws exactly 50 questions");
@@ -492,7 +517,7 @@ async fn schedule_mmlupro_sample_n_schedules_a_stratified_subset() {
     );
 
     // Determinism: an independent service draws the same subset, in order.
-    let again = other.schedule_mmlupro("m".to_string(), 5, false, None, Some(50));
+    let again = other.schedule_mmlupro("m".to_string(), 5, false, None, Some(50), None);
     let ids: Vec<(&str, &str)> = items
         .iter()
         .map(|i| (i.exercise.as_str(), i.language.as_str()))
@@ -515,7 +540,7 @@ async fn schedule_mmlupro_sample_n_above_the_pool_clamps_to_the_full_pool() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = mmlupro_test_service(results.path()).await;
 
-    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(20_000));
+    let items = service.schedule_mmlupro("m".to_string(), 5, false, None, Some(20_000), None);
     assert_eq!(
         items.len(),
         12_032,

@@ -892,6 +892,7 @@ async fn mmlu_parallelism_override_exceeds_the_global_limit() {
         999,
         false,
         Some(4),
+        None,
     );
     assert_eq!(items.len(), 6);
     assert!(processor.start_queue_worker().await);

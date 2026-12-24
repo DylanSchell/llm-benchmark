@@ -771,7 +771,7 @@ async fn schedule_aime_schedules_the_full_pool_by_default() {
     let results = tempfile::tempdir().expect("tempdir");
     let service = aime_test_service(&endpoint, results.path()).await;
 
-    let items = service.schedule_aime(MODEL.to_string(), false, None, None, None);
+    let items = service.schedule_aime(MODEL.to_string(), false, None, None, None, None);
     let pool = benchmark_qa::aime::aime_questions();
 
     assert_eq!(items.len(), 1_020, "the full embedded pool: no sampling");
@@ -817,6 +817,7 @@ async fn schedule_aime_year_subset_filters_to_exactly_the_selected_years() {
         false,
         Some(2),
         Some(subset.clone()),
+        None,
         None,
     );
     let pool = benchmark_qa::aime::aime_questions();

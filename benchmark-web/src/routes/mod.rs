@@ -186,3 +186,94 @@ pub fn build_router_with_shutdown(
     };
     build_router(state, templates)
 }
+
+// =============================================================================
+// Shared QA schedule validation (issue #44)
+// =============================================================================
+
+/// The thinking levels the QA run forms offer — the accepted set for the
+/// `thinking_level` field of every QA schedule endpoint (GPQA, MMLU,
+/// MMLU-Pro, AIME; issue #44).
+///
+/// The set is the serving side's `reasoning_effort` vocabulary plus its
+/// `off` alias (the endpoint maps `off` → `none`). It is deliberately
+/// STRICT — no `min`/`med`/`max`-style aliases (which
+/// `ThinkingLevel::parse` accepts for the agent path), no case folding — so
+/// a hand-crafted payload cannot smuggle in a level the forms do not offer.
+/// The agent path's vocabulary stays separate: this is the QA forms'
+/// selector, and the run-form wiring is the contract.
+pub const QA_THINKING_LEVELS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+/// Validate a QA schedule's `thinking_level` form field.
+///
+/// Blank (or absent) → `None`: the run carries no level, the queue item's
+/// `thinking_level` stays `null`, and the inference request body stays
+/// byte-identical to a run from before the field existed. One of
+/// [`QA_THINKING_LEVELS`] (trimmed) → `Some(level)`: the level is passed
+/// through VERBATIM down to the request body — the serving side does the
+/// alias handling (e.g. `off` → `none`). Anything else → a user-facing
+/// error naming the field and the accepted values; the QA schedule routes
+/// answer it with HTTP 400 (the other schedule fields keep the historical
+/// 200 + error-JSON shape). Route validation is the guard: a level is never
+/// silently dropped on the way to the endpoint.
+pub fn validate_qa_thinking_level(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(text) if QA_THINKING_LEVELS.contains(&text) => Ok(Some(text.to_string())),
+        Some(text) => Err(format!(
+            "thinking_level must be one of {}, or blank for the model/endpoint default \u{2014} \
+             got {text:?}",
+            QA_THINKING_LEVELS.join(", ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod qa_thinking_level_tests {
+    use super::validate_qa_thinking_level;
+
+    /// Blank (or absent) is the byte-identical default: the run carries no
+    /// level and the request body stays exactly what it was before the field
+    /// existed.
+    #[test]
+    fn blank_or_absent_is_none() {
+        assert_eq!(validate_qa_thinking_level(None).unwrap(), None);
+        assert_eq!(validate_qa_thinking_level(Some("")).unwrap(), None);
+        assert_eq!(validate_qa_thinking_level(Some("   ")).unwrap(), None);
+    }
+
+    /// Every accepted level passes through verbatim, trimmed — the form
+    /// sends it, the endpoint aliases it.
+    #[test]
+    fn accepted_levels_pass_through_trimmed() {
+        for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+            assert_eq!(
+                validate_qa_thinking_level(Some(level)).unwrap(),
+                Some(level.to_string()),
+                "{level} passes through"
+            );
+            assert_eq!(
+                validate_qa_thinking_level(Some(&format!(" {level} "))).unwrap(),
+                Some(level.to_string()),
+                "the value trims, as the other form fields do"
+            );
+        }
+    }
+
+    /// Anything else is a user-facing error naming the field AND every
+    /// accepted value. The set is exact: no `min`/`med`/`max`-style aliases,
+    /// no case folding — the forms offer exactly these six.
+    #[test]
+    fn invalid_values_name_the_field_and_the_accepted_values() {
+        for bad in ["bogus", "MEDIUM", "Max", "min", "med", "hi", "maximum", "2"] {
+            let err = validate_qa_thinking_level(Some(bad)).unwrap_err();
+            assert!(
+                err.contains("thinking_level"),
+                "names the field for {bad:?}: {err}"
+            );
+            for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+                assert!(err.contains(level), "names {level} for {bad:?}: {err}");
+            }
+        }
+    }
+}

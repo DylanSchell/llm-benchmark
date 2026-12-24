@@ -180,7 +180,7 @@ cluster; a bare image name locally), lets the agent edit `/testbed`, runs the of
 | GET | `/mmlu` | `mmlu_dashboard` | MMLU accuracy ranking page |
 | GET | `/api/mmlu-ranking` | `get_mmlu_ranking` | `MmluRankingResponse` (below) |
 | GET | `/run/mmlu` | `run_mmlu_form` | MMLU run form (page) |
-| POST | `/api/mmlu/queue/schedule` | `schedule_mmlu` | `{status, count, seed, parallelism, items}` |
+| POST | `/api/mmlu/queue/schedule` | `schedule_mmlu` | `{status, count, seed, parallelism, thinking_level, items}` |
 
 MMLU questions are answered by direct host-side chat-completions calls against the model under test — no agent,
 no Docker/sandbox — and graded inline against the frozen answer key. Scheduling draws `n` questions from the
@@ -191,17 +191,20 @@ embedded test pool with a seeded stratified sample and queues one item per quest
 
 | Field | Type | Notes |
 |---|---|---|
-| `model` | string | Required. The model under test — the only selector; there is no agent or thinking-level choice |
+| `model` | string | Required. The model under test — the only question-set selector; there is no agent selector |
 | `n` | int, optional | Default `50`. Must be `1`..= the embedded test-pool size (14,042); above the pool a hand-crafted payload cannot smuggle in duplicates |
 | `shots` | int, optional | Default `0`. Exactly `0` (zero-shot) or `5` (five-shot, dev-split exemplars) — no other value is accepted or clamped |
 | `seed` | string, optional | Blank generates and records a fresh one; anything else must parse as a number |
 | `parallelism` | string, optional | Blank (or absent) inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped semaphore, which may exceed the global limit |
+| `thinking_level` | string, optional | Reasoning-effort level (issue #44): blank (or absent) leaves every request byte-identical to a run without the field; one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh` (trimmed) otherwise — anything else is an HTTP 400 naming the field and the accepted values. The level is recorded on every queue item and sent to the serving side as `reasoning_effort` |
 | `retry` | bool, optional | `false` (default) skips questions that already have a saved result — graded correct OR wrong (in QA categories a transport/infra failure saves no file, so "result file exists" means the question was answered) — or a pending queue item; `true` re-runs them |
 
-The success response is `{"status": "scheduled", "count": N, "seed": …, "parallelism": …, "items": […]}`. It
-always reports the `seed` the draw used — generated when the form left it blank — even when every question was
-skipped and `items` is empty, so a scheduled run can be reproduced or audited from it alone. Validation errors
-return `{"status": "error", "error": "…"}` with an HTTP 200, naming the field and the accepted values.
+The success response is `{"status": "scheduled", "count": N, "seed": …, "parallelism": …, "thinking_level": …, "items": […]}`.
+It always reports the `seed` the draw used — generated when the form left it blank — even when every question was
+skipped and `items` is empty, so a scheduled run can be reproduced or audited from it alone; `thinking_level`
+echoes the level in effect (`null` = no level). Validation errors return `{"status": "error", "error": "…"}` with
+an HTTP 200, naming the field and the accepted values — except an invalid `thinking_level`, which answers with a
+real HTTP 400 (the same error shape).
 
 `/api/mmlu-ranking` returns `{models, min_questions, ranked_count, insufficient_count}`; each model row carries
 `questions` (distinct completed questions — the ranking denominator), `correct`, `accuracy`, the Wilson 95%
@@ -228,24 +231,29 @@ lenient parser also accepts the parse-only aliases `gpqa-diamond`, `mmlu-pro` an
 | GET | `/gpqa` | `qa_dashboard` | GPQA Diamond accuracy ranking page |
 | GET | `/api/gpqa-ranking` | `get_gpqa_ranking` | `GpqaRankingResponse` (below) |
 | GET | `/run/gpqa` | `run_gpqa_form` | GPQA run form (page) |
-| POST | `/api/gpqa/queue/schedule` | `schedule_gpqa` | `{status, count, n, parallelism, items}` |
+| POST | `/api/gpqa/queue/schedule` | `schedule_gpqa` | `{status, count, n, parallelism, thinking_level, items}` |
 | GET | `/mmlupro` | `mmlupro_dashboard` | MMLU-Pro accuracy ranking page |
 | GET | `/api/mmlupro-ranking` | `get_mmlupro_ranking` | `MmluProRankingResponse` (below) |
 | GET | `/run/mmlupro` | `run_mmlupro_form` | MMLU-Pro run form (page) |
-| POST | `/api/mmlupro/queue/schedule` | `schedule_mmlupro` | `{status, count, shots, sample_n, parallelism, items}` |
+| POST | `/api/mmlupro/queue/schedule` | `schedule_mmlupro` | `{status, count, shots, sample_n, parallelism, thinking_level, items}` |
 | GET | `/aime` | `aime_dashboard` | AIME accuracy ranking page |
 | GET | `/api/aime-ranking` | `get_aime_ranking` | `AimeRankingResponse` (below) |
 | GET | `/run/aime` | `run_aime_form` | AIME run form (page) |
-| POST | `/api/aime/queue/schedule` | `schedule_aime` | `{status, count, years, n, parallelism, items}` |
+| POST | `/api/aime/queue/schedule` | `schedule_aime` | `{status, count, years, n, parallelism, thinking_level, items}` |
 
 The schedule endpoints accept a form **or** JSON body with `model` (required — the only question-set
-selector; there is no agent or thinking-level choice), an optional `parallelism` override (blank or absent
+selector; there is no agent selector), an optional `parallelism` override (blank or absent
 inherits the global queue parallelism; a number in `1..=64` runs the batch under its own batch-scoped
 semaphore, which may exceed the global limit) and `retry` (`false`, the default, skips questions that
 already have a saved result — graded correct OR wrong: in QA categories a transport/infra failure saves
 no result file, so "result file exists" means exactly "the question was answered", and a wrong answer is
 a valid measurement that still counts in the ranking — or a pending queue item; `true` re-runs them).
-Per category:
+All four QA schedule endpoints (MMLU included) also accept the optional **`thinking_level`** field
+(issue #44) — the same semantics as MMLU's row above: blank (or absent) leaves every request
+byte-identical to a run without the field; one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`
+(trimmed) is recorded on every queue item, echoed in the response (`null` = no level), and sent to the
+serving side as `reasoning_effort`; anything else is an HTTP 400 naming the field and the accepted
+values. Per category:
 
 - `/api/gpqa/queue/schedule` accepts an optional **`n`** form field: blank (or absent) schedules the
   FULL embedded pool (198); a whole number `n` schedules a stratified sample of `n` questions spanning
@@ -276,8 +284,8 @@ Per category:
   sampling). The year subset is API-only — the run form deliberately has no year selector.
 
 As for MMLU, validation errors return `{"status": "error", "error": "…"}` with an HTTP 200, naming the
-field and the accepted values; none of the three success responses carries a `seed` key (no QA category
-has a runtime seed).
+field and the accepted values — except an invalid `thinking_level`, which answers with a real HTTP 400;
+none of the three success responses carries a `seed` key (no QA category has a runtime seed).
 
 The three ranking APIs return `{models, min_questions, ranked_count, insufficient_count}` with the same
 semantics as `/api/mmlu-ranking`: only the category's own results participate; a question a model ran more

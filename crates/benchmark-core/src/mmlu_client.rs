@@ -156,19 +156,44 @@ impl MmluClient {
     /// failures (429, 5xx, connection errors) are retried up to
     /// [`MAX_ATTEMPTS`] times; a timed-out or non-retryable failure is
     /// returned as-is.
+    ///
+    /// `reasoning_effort`, when given, is added to the request body as the
+    /// OpenAI-style `reasoning_effort` field (issue #44). The level is passed
+    /// through VERBATIM — see the body-building comment below for why the
+    /// reasoning registry's per-model level maps are deliberately NOT applied
+    /// here. When `None`, the body is byte-identical to a request from before
+    /// the field existed.
     pub async fn chat(
         &self,
         model: &str,
         prompt: &str,
         cancellation: Option<&CancellationToken>,
+        reasoning_effort: Option<&str>,
     ) -> Result<String, MmluClientError> {
         let url = format!("{}/chat/completions", self.endpoint);
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
             "stream": false,
         });
+        // Reasoning-effort selection (issue #44): when the run carries a
+        // thinking level, send it as `reasoning_effort`. The value is a
+        // PASS-THROUGH of the route-validated level string — the serving
+        // side (the inference endpoint / llama-swap) does the alias handling
+        // (e.g. `off` → `none`), and route validation against the QA forms'
+        // accepted set is the guard, so an unknown level never reaches here
+        // silently and a known one is never dropped.
+        //
+        // The ReasoningRegistry's per-model level maps are deliberately NOT
+        // applied: they encode pi's per-`thinkingFormat` translations for the
+        // AGENT path (qwen3 maps levels to booleans for `enable_thinking`,
+        // ds4/glm collapse levels into model-specific strings), which do not
+        // fit a direct chat-completions body — applying them would send the
+        // user's selection silently recoded or in the wrong type.
+        if let Some(effort) = reasoning_effort {
+            body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+        }
 
         for attempt in 1..=MAX_ATTEMPTS {
             if is_cancelled(cancellation) {
@@ -538,7 +563,7 @@ mod tests {
         let client = MmluClient::new(&endpoint, Some("secret-key"), Duration::from_secs(5));
 
         let reply = client
-            .chat("test-model", "What is 2+2?\nAnswer:", None)
+            .chat("test-model", "What is 2+2?\nAnswer:", None, None)
             .await
             .expect("200 yields the content");
         assert_eq!(reply, "The answer is (B) because ...");
@@ -552,13 +577,72 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "What is 2+2?\nAnswer:");
         assert_eq!(body["temperature"], 0.0);
+        // No reasoning-effort selection: the key is absent entirely (issue
+        // #44's byte-identical default).
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "unset level must not add the key"
+        );
+    }
+
+    /// Issue #44: when the run carries a reasoning-effort level, the request
+    /// body gains `"reasoning_effort": <level>` — passed through verbatim
+    /// (the serving side does the alias handling) — and every other field is
+    /// untouched.
+    #[tokio::test]
+    async fn chat_sends_reasoning_effort_when_set() {
+        let (endpoint, _, received) = spawn_mock(vec![Scripted::ok("B")]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        client
+            .chat("test-model", "What is 2+2?\nAnswer:", None, Some("high"))
+            .await
+            .expect("200 yields the content");
+
+        let req = received.lock().unwrap().remove(0);
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        // The rest of the body is the well-formed request, unchanged.
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "What is 2+2?\nAnswer:");
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["stream"], false);
+    }
+
+    /// Issue #44: with no reasoning-effort selection the body is byte-
+    /// identical to a request from before the field existed — exactly the
+    /// four historical keys, no `reasoning_effort`.
+    #[tokio::test]
+    async fn chat_omits_reasoning_effort_when_unset() {
+        let (endpoint, _, received) = spawn_mock(vec![Scripted::ok("B")]);
+        let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
+        client.chat("m", "p", None, None).await.expect("ok");
+
+        let req = received.lock().unwrap().remove(0);
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "unset level must not add the key"
+        );
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable(); // the parsed object's keys come back in BTreeMap order
+        assert_eq!(
+            keys,
+            vec!["messages", "model", "stream", "temperature"],
+            "the body carries exactly the historical key set"
+        );
     }
 
     #[tokio::test]
     async fn no_api_key_means_no_authorization_header() {
         let (endpoint, _, received) = spawn_mock(vec![Scripted::ok("B")]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        client.chat("m", "p", None).await.expect("ok");
+        client.chat("m", "p", None, None).await.expect("ok");
         assert!(received.lock().unwrap()[0].authorization.is_none());
     }
 
@@ -569,7 +653,10 @@ mod tests {
             Scripted::ok("B"),
         ]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let reply = client.chat("m", "p", None).await.expect("retries past 429");
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("retries past 429");
         assert_eq!(reply, "B");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -578,7 +665,10 @@ mod tests {
     async fn retries_5xx_then_succeeds() {
         let (endpoint, calls, _) = spawn_mock(vec![Scripted::status(503, "{}"), Scripted::ok("A")]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let reply = client.chat("m", "p", None).await.expect("retries past 503");
+        let reply = client
+            .chat("m", "p", None, None)
+            .await
+            .expect("retries past 503");
         assert_eq!(reply, "A");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -587,7 +677,7 @@ mod tests {
     async fn persistent_5xx_exhausts_attempts() {
         let (endpoint, calls, _) = spawn_mock(vec![Scripted::status(500, "{}")]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         assert_eq!(
             err,
             MmluClientError::TransientExhausted {
@@ -602,7 +692,7 @@ mod tests {
     async fn non_retryable_4xx_is_final() {
         let (endpoint, calls, _) = spawn_mock(vec![Scripted::status(400, "{}")]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         assert_eq!(err, MmluClientError::HttpStatus(400));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "400 must not be retried");
     }
@@ -619,7 +709,7 @@ mod tests {
             None,
             Duration::from_secs(5),
         );
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         match err {
             MmluClientError::Transport(msg) => {
                 assert!(msg.contains("connect"), "got: {msg}");
@@ -632,7 +722,7 @@ mod tests {
     async fn malformed_json_body_is_a_protocol_failure() {
         let (endpoint, _, _) = spawn_mock(vec![Scripted::status(200, "not json at all")]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         assert!(matches!(err, MmluClientError::Protocol(_)), "got {err:?}");
     }
 
@@ -640,7 +730,7 @@ mod tests {
     async fn missing_choices_is_a_protocol_failure() {
         let (endpoint, _, _) = spawn_mock(vec![Scripted::status(200, r#"{"id":"x"}"#)]);
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         assert!(matches!(err, MmluClientError::Protocol(_)), "got {err:?}");
     }
 
@@ -649,7 +739,7 @@ mod tests {
         let (endpoint, calls, _) =
             spawn_mock(vec![Scripted::ok("B").delayed(Duration::from_millis(800))]);
         let client = MmluClient::new(&endpoint, None, Duration::from_millis(100));
-        let err = client.chat("m", "p", None).await.unwrap_err();
+        let err = client.chat("m", "p", None, None).await.unwrap_err();
         assert!(matches!(err, MmluClientError::Transport(_)), "got {err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "a timeout is final");
     }
@@ -660,7 +750,7 @@ mod tests {
         let client = MmluClient::new(&endpoint, None, Duration::from_secs(5));
         let token = token();
         token.cancel();
-        let err = client.chat("m", "p", Some(&token)).await.unwrap_err();
+        let err = client.chat("m", "p", Some(&token), None).await.unwrap_err();
         assert_eq!(err, MmluClientError::Cancelled);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -677,7 +767,7 @@ mod tests {
             tok.cancel();
         });
         let started = tokio::time::Instant::now();
-        let err = client.chat("m", "p", Some(&token)).await.unwrap_err();
+        let err = client.chat("m", "p", Some(&token), None).await.unwrap_err();
         assert_eq!(err, MmluClientError::Cancelled);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -702,7 +792,7 @@ mod tests {
             tok.cancel();
         });
         let started = tokio::time::Instant::now();
-        let err = client.chat("m", "p", Some(&token)).await.unwrap_err();
+        let err = client.chat("m", "p", Some(&token), None).await.unwrap_err();
         assert_eq!(err, MmluClientError::Cancelled);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -722,7 +812,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             tok.cancel();
         });
-        let err = client.chat("m", "p", Some(&token)).await.unwrap_err();
+        let err = client.chat("m", "p", Some(&token), None).await.unwrap_err();
         assert_eq!(err, MmluClientError::Cancelled);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry after cancel");
     }

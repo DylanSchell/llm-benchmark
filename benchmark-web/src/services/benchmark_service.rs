@@ -182,7 +182,11 @@ impl BenchmarkService {
     /// `parallelism` is the per-run concurrency override: `Some(p)` gives the
     /// batch its own batch-scoped semaphore with `p` permits (which may
     /// exceed the global queue parallelism); `None` leaves the batch on the
-    /// global semaphore.
+    /// global semaphore. `thinking_level` is the optional reasoning-effort
+    /// level (issue #44): `Some(level)` is recorded on every item and carried
+    /// to the endpoint as `reasoning_effort`; `None` leaves the run
+    /// byte-identical to one from before the field existed.
+    #[allow(clippy::too_many_arguments)]
     pub fn schedule_mmlu(
         &self,
         model: String,
@@ -191,6 +195,7 @@ impl BenchmarkService {
         seed: Option<u64>,
         retry: bool,
         parallelism: Option<u8>,
+        thinking_level: Option<String>,
     ) -> MmluScheduleResult {
         let seed = seed.unwrap_or_else(crate::services::queue_processor::generate_mmlu_seed);
         let questions =
@@ -202,6 +207,7 @@ impl BenchmarkService {
             seed,
             retry,
             parallelism,
+            thinking_level,
         );
         MmluScheduleResult { seed, items }
     }
@@ -223,12 +229,17 @@ impl BenchmarkService {
     /// the GPQA executor ignores (saved results record `qa_seed = None` — the
     /// shuffle provenance lives in the lock and the ranking page, never the
     /// result). GPQA is zero-shot: `shots` is recorded as 0 on every item.
+    /// `thinking_level` is the optional reasoning-effort level (issue #44):
+    /// `Some(level)` is recorded on every item and carried to the endpoint as
+    /// `reasoning_effort`; `None` leaves the run byte-identical to one from
+    /// before the field existed.
     pub fn schedule_gpqa(
         &self,
         model: String,
         retry: bool,
         parallelism: Option<u8>,
         sample_n: Option<usize>,
+        thinking_level: Option<String>,
     ) -> Vec<BenchmarkQueueItem> {
         let questions: Vec<QaItem> = match sample_n {
             // Stratified subset: benchmark-qa's sampler, grouped by the
@@ -257,6 +268,7 @@ impl BenchmarkService {
             0, // placeholder: GPQA has no runtime seed (see gpqa_execution.rs)
             retry,
             parallelism,
+            thinking_level,
         )
     }
 
@@ -284,7 +296,10 @@ impl BenchmarkService {
     /// and read back by the executor to pick the prompt renderer. The product
     /// default — which mode the run form pre-selects — is deliberately NOT
     /// decided here; `shots` is a required parameter (the run-form wiring is
-    /// the web task's call).
+    /// the web task's call). `thinking_level` is the optional reasoning-effort
+    /// level (issue #44): `Some(level)` is recorded on every item and carried
+    /// to the endpoint as `reasoning_effort`; `None` leaves the run
+    /// byte-identical to one from before the field existed.
     pub fn schedule_mmlupro(
         &self,
         model: String,
@@ -292,6 +307,7 @@ impl BenchmarkService {
         retry: bool,
         parallelism: Option<u8>,
         sample_n: Option<usize>,
+        thinking_level: Option<String>,
     ) -> Vec<BenchmarkQueueItem> {
         let questions: Vec<QaItem> = match sample_n {
             // Stratified subset (CP3 validation): benchmark-qa's sampler,
@@ -320,6 +336,7 @@ impl BenchmarkService {
             0, // placeholder: MMLU-Pro has no runtime seed (answers are frozen)
             retry,
             parallelism,
+            thinking_level,
         )
     }
 
@@ -356,6 +373,11 @@ impl BenchmarkService {
     /// the exercise; the executor looks up the
     /// [`AimeQuestion`](benchmark_qa::aime::AimeQuestion) by id.
     ///
+    /// `thinking_level` is the optional reasoning-effort level (issue #44):
+    /// `Some(level)` is recorded on every item and carried to the endpoint as
+    /// `reasoning_effort`; `None` leaves the run byte-identical to one from
+    /// before the field existed.
+    ///
     /// **Year-subset representation (the contract Task 13b's form sends):**
     /// `Option<Vec<String>>` of competition years — the same 4-digit strings
     /// `AimeQuestion.year` carries (review decision N1). `None` = the full
@@ -370,6 +392,7 @@ impl BenchmarkService {
         parallelism: Option<u8>,
         years: Option<Vec<String>>,
         sample_n: Option<usize>,
+        thinking_level: Option<String>,
     ) -> Vec<BenchmarkQueueItem> {
         let pool = benchmark_qa::aime::aime_questions();
         // Step 1: the years membership filter over the pool's deterministic
@@ -410,6 +433,7 @@ impl BenchmarkService {
             0, // placeholder: AIME has no runtime seed (the pool is deterministic)
             retry,
             parallelism,
+            thinking_level,
         )
     }
 
@@ -834,7 +858,7 @@ mod tests {
             write_mmlu_result(results.path(), &q.subject, &q.id, true);
         }
 
-        let result = service.schedule_mmlu("m".to_string(), n, 0, Some(seed), false, None);
+        let result = service.schedule_mmlu("m".to_string(), n, 0, Some(seed), false, None, None);
         assert!(
             result.items.is_empty(),
             "every drawn question is completed, so nothing is queued"
@@ -852,7 +876,7 @@ mod tests {
         let results = tempdir().expect("tempdir");
         let service = test_service(results.path()).await;
 
-        let result = service.schedule_mmlu("m".to_string(), 5, 0, None, false, None);
+        let result = service.schedule_mmlu("m".to_string(), 5, 0, None, false, None, None);
         assert!(!result.items.is_empty());
         let recorded = result.items[0].mmlu_seed.expect("seed recorded on items");
         assert_eq!(
@@ -868,7 +892,7 @@ mod tests {
         let results = tempdir().expect("tempdir");
         let service = test_service(results.path()).await;
 
-        let result = service.schedule_mmlu("m".to_string(), 3, 0, Some(7), false, Some(4));
+        let result = service.schedule_mmlu("m".to_string(), 3, 0, Some(7), false, Some(4), None);
         assert_eq!(result.items.len(), 3);
         let mut batch_ids = std::collections::HashSet::new();
         for item in &result.items {
@@ -895,8 +919,7 @@ mod tests {
 
         let pool = benchmark_qa::gpqa::gpqa_questions();
         let n = 30usize;
-        let items = service.schedule_gpqa("m".to_string(), false, None, Some(n));
-
+        let items = service.schedule_gpqa("m".to_string(), false, None, Some(n), None);
         assert_eq!(
             items.len(),
             n.min(pool.len()),
@@ -916,7 +939,7 @@ mod tests {
         );
 
         // Determinism: an independent service draws the same subset, in order.
-        let again = other.schedule_gpqa("m".to_string(), false, None, Some(n));
+        let again = other.schedule_gpqa("m".to_string(), false, None, Some(n), None);
         let ids: Vec<(&str, &str)> = items
             .iter()
             .map(|i| (i.exercise.as_str(), i.language.as_str()))
@@ -941,9 +964,14 @@ mod tests {
         let years = vec!["2024".to_string(), "2025".to_string()];
         let filtered_size = pool.iter().filter(|q| years.contains(&q.year)).count();
         let n = filtered_size + 10; // above the filtered pool: clamps to it
-        let items =
-            service.schedule_aime("m".to_string(), false, None, Some(years.clone()), Some(n));
-
+        let items = service.schedule_aime(
+            "m".to_string(),
+            false,
+            None,
+            Some(years.clone()),
+            Some(n),
+            None,
+        );
         assert_eq!(
             items.len(),
             n.min(filtered_size),
@@ -965,7 +993,8 @@ mod tests {
         let results2 = tempdir().expect("tempdir");
         let service2 = test_service(results2.path()).await;
         let small = 5usize;
-        let items = service2.schedule_aime("m".to_string(), false, None, Some(years), Some(small));
+        let items =
+            service2.schedule_aime("m".to_string(), false, None, Some(years), Some(small), None);
         assert_eq!(items.len(), small.min(filtered_size));
         assert!(
             items
