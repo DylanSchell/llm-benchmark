@@ -5,6 +5,7 @@ pub mod endpoint;
 pub mod exercise_runner;
 pub mod httpbin;
 pub mod mmlu_client;
+pub mod model_caps;
 pub mod model_load;
 pub mod parallel;
 pub mod persistence;
@@ -71,7 +72,7 @@ pub async fn run_benchmark(
     let exercise_runner = ExerciseRunner::new(config.clone());
 
     let results = if let Some(exercise) = exercise_name {
-        let agent = make_agent(agent_kind, docker_client.clone());
+        let agent = make_agent(agent_kind, docker_client.clone(), &config);
         match exercise_runner
             .run_exercise(agent, language, exercise, model, None, &output.results_dir)
             .await
@@ -82,7 +83,7 @@ pub async fn run_benchmark(
             Err(e) => return Err(anyhow::Error::msg(e).context("exercise run failed")),
         }
     } else {
-        let agent = make_agent(agent_kind, docker_client.clone());
+        let agent = make_agent(agent_kind, docker_client.clone(), &config);
         exercise_runner
             .run_all_exercises(
                 agent,
@@ -120,11 +121,22 @@ pub async fn run_benchmark(
     Ok(())
 }
 
-fn make_agent(kind: AgentKind, docker_client: DockerClient) -> Arc<dyn Agent + Send + Sync> {
+/// Build the agent for `kind`. The pi agent additionally learns the resolved
+/// inference endpoint from `config`, so it can read per-model capability metadata
+/// (`meta.llamaswap`) before a run; other agents do not need it.
+fn make_agent(
+    kind: AgentKind,
+    docker_client: DockerClient,
+    config: &Config,
+) -> Arc<dyn Agent + Send + Sync> {
     match kind {
         AgentKind::Reference => Arc::new(ReferenceAgent::new(docker_client)),
         AgentKind::Claude => Arc::new(ClaudeAgent::new(docker_client)),
-        AgentKind::Pi => Arc::new(PiAgent::new(docker_client)),
+        AgentKind::Pi => {
+            let mut agent = PiAgent::new(docker_client);
+            agent.set_caps_endpoint(config.inference_endpoint.clone(), config.api_key.clone());
+            Arc::new(agent)
+        }
     }
 }
 

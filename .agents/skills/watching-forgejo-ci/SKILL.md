@@ -67,6 +67,7 @@ These are not hypothetical; each one happened in this repo.
 | Too small an API `limit` | Finished runs scroll out of the window; the watch silently stops seeing them. Default is 25. |
 | Letting an exception escape | An uncaught ruby exception exits 1, so an API blip becomes a notification with no content. Every failure path exits 0. |
 | Trusting a watch you have not run | Asserting behavior you did not execute. Run the self-test, then one live invocation, before claiming it works. |
+| Diagnosing a silent watch while CI looks green | Two things, in order: (1) the 90s poll interval — the watch is legitimately silent for up to one interval (+ script runtime) after CI completes, so green-with-silence inside that window is normal; (2) do NOT look for endpoint lag — the run and task records flip atomically (verified twice on PR #52: each run and its last task share the same `updated` second across both endpoints), so there is no lag to find. The watch log carries no per-line timestamps; never reconstruct poll timing from it. If the watch is still silent a full interval after CI went green, run the script once manually — it prints the current state directly. |
 
 Diagnostics go to **stderr** — captured to the watch log, never delivered. Only
 the report goes to stdout.

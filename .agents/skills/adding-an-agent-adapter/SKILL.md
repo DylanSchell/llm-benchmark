@@ -46,10 +46,22 @@ failure information in the message rather than in a side channel.
 
 ## Thinking level
 
-`ThinkingLevel` (`benchmark-types/src/reasoning.rs`) is the input; `ReasoningRegistry::get_for_model`
-decides *how* a model is asked to reason (`reasoning_effort`, `thinking` blocks, nothing), because
-the CLIs disagree. Adding a model usually means a registry mapping, not adapter code — see the
-`map … reasoning_effort` commits in the log for the shape of that change.
+`ThinkingLevel` (`benchmark-types/src/reasoning.rs`) is the input; the adapter turns it into the
+CLI's reasoning flag. *How* a model is asked to reason (`reasoning_effort`, `thinking` blocks,
+nothing) is resolved per run, in this order (issue #51):
+
+1. **Endpoint metadata**: `benchmark-core/src/model_caps.rs` reads `meta.llamaswap`
+   (`reasoning`, `reasoning_effort_levels`) from the configured `inference_endpoint` and derives
+   the config — each pi level maps to the nearest declared effort rank, ties round up. A
+   llama-swap model that declares its levels needs no registry entry.
+2. **`ReasoningRegistry::get_for_model`**: the fallback whenever the endpoint declares nothing
+   usable. Adding a model usually means a registry mapping here — see the `map … reasoning_effort`
+   commits in the log for the shape of that change.
+
+`reasoning: false` metadata (or no metadata anywhere) writes no reasoning config at all: pi
+clamps to off and sends no reasoning parameter. The pi adapter resolves this inside
+`create_models_json` (`agent/pi.rs`), so endpoint metadata edits apply on the next exercise
+without a restart.
 
 ## Checks
 

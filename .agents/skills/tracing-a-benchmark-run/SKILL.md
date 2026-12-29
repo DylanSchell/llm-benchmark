@@ -40,7 +40,7 @@ llm-benchmark web          src/web.rs → benchmark_web::run_web_server(WebOverr
 | Model not loaded / first exercise slow | `crates/benchmark-core/src/model_load.rs` and `model_load_timeout_secs` (floor: `MIN_MODEL_LOAD_TIMEOUT_SECS`) |
 | Wrong endpoint inside the container | `crates/benchmark-core/src/endpoint.rs` — `resolve_with` must not repoint a container at a hosted API |
 | Result exists but dashboard misses it | `ResultService::update_single_result` / `refresh_cache`, and the cache key format `directory/language/exercise` |
-| Thinking/reasoning not applied | `benchmark-types/src/reasoning.rs`: the per-model `ReasoningRegistry` mapping and `ThinkingLevel::parse` |
+| Thinking/reasoning not applied | Resolution order in `agent/pi.rs::resolve_reasoning_config`: endpoint metadata first (`benchmark-core/src/model_caps.rs`, `meta.llamaswap`), then the per-model `ReasoningRegistry` mapping and `ThinkingLevel::parse` in `benchmark-types/src/reasoning.rs` |
 
 ## Facts worth knowing before you change this path
 
