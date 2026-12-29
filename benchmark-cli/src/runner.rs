@@ -59,7 +59,7 @@ pub async fn run(cli: &RunArgs, config: &Config, model: &str, retry: bool) -> an
         // Single exercise mode
         info!("Running single exercise: {}", exercise_name);
 
-        let agent = create_agent(agent_kind, docker_client.clone(), cli.verbose)?;
+        let agent = create_agent(agent_kind, docker_client.clone(), cli.verbose, config)?;
         let result = exercise_runner
             .run_exercise(
                 agent,
@@ -106,7 +106,7 @@ pub async fn run(cli: &RunArgs, config: &Config, model: &str, retry: bool) -> an
         for language in &languages {
             info!("Running all exercises for language: {}", language);
 
-            let agent = create_agent(agent_kind, docker_client.clone(), cli.verbose)?;
+            let agent = create_agent(agent_kind, docker_client.clone(), cli.verbose, config)?;
 
             // If retry mode, run_all_exercises won't skip already-completed exercises
             let results_for_lang = exercise_runner
@@ -171,6 +171,7 @@ fn create_agent(
     kind: AgentKind,
     docker_client: DockerClient,
     verbose: bool,
+    config: &Config,
 ) -> anyhow::Result<Arc<dyn benchmark_types::agent::Agent + Send + Sync>> {
     let agent: Arc<dyn benchmark_types::agent::Agent + Send + Sync> = match kind {
         AgentKind::Reference => {
@@ -203,6 +204,9 @@ fn create_agent(
                 benchmark_core::agent::PiMessageProcessor::new(None)
             };
             let mut agent = PiAgent::new(docker_client);
+            // Capability discovery reads the host-side endpoint (resolved from
+            // config or probed at startup), not the container-facing OPENAI_BASE_URL.
+            agent.set_caps_endpoint(config.inference_endpoint.clone(), config.api_key.clone());
             agent.set_message_processor(processor);
             Arc::new(agent)
         }

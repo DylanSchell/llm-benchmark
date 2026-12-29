@@ -248,6 +248,32 @@ pub struct ThinkingLevelMap {
     pub xhigh: Option<serde_json::Value>,
 }
 
+/// Canonical effort rank shared by pi's thinking levels and the `reasoning_effort`
+/// vocabularies of llama.cpp-family servers (splash, LM Studio, …): `none`/`off`
+/// disables reasoning, `max` is the ceiling, and the ranks between them are the
+/// effort levels those servers spell the same way.
+fn effort_rank(level: &str) -> Option<u8> {
+    match level.to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(0),
+        "minimal" | "min" => Some(1),
+        "low" => Some(2),
+        "medium" | "med" => Some(3),
+        "high" | "hi" => Some(4),
+        "xhigh" | "maximum" | "max" => Some(5),
+        _ => None,
+    }
+}
+
+/// The declared level whose effort rank is nearest to `want`; equidistant
+/// candidates resolve upward, so an above-zero selection never lands below the
+/// lowest level the backend actually offers (the ds4/GLM registry precedent).
+fn nearest_effort<'a>(pool: &'a [(u8, &'a str)], want: u8) -> &'a str {
+    pool.iter()
+        .min_by_key(|&(rank, _)| (rank.abs_diff(want), std::cmp::Reverse(rank)))
+        .map(|&(_, spelling)| spelling)
+        .expect("nearest_effort called on a non-empty pool")
+}
+
 // =============================================================================
 // Default reasoning configs per model family
 // =============================================================================
@@ -301,6 +327,71 @@ impl ReasoningConfig {
                 }
             }
         }
+    }
+
+    /// Derive a config from a server-declared list of `reasoning_effort` levels —
+    /// llama-swap's `meta.llamaswap.reasoning_effort_levels` — so pi's static
+    /// `thinkingLevelMap` offers exactly the levels the backend distinguishes.
+    ///
+    /// Every pi level maps to the declared level with the nearest effort rank; ties
+    /// resolve upward. `off` takes the declared disable level (`none`/`off`) when
+    /// present and otherwise the lowest declared level; above-zero levels never map
+    /// to a disable level.
+    ///
+    /// Returns `None` when no declared level normalises or the model declares no
+    /// active (non-disable) level at all — the caller falls back to the built-in
+    /// registry.
+    pub fn from_reasoning_effort_levels(levels: &[String]) -> Option<ReasoningConfig> {
+        // Normalise to (rank, spelling) with the backend's own spelling kept; two
+        // spellings of one rank keep the alphabetically first, deterministically.
+        let mut declared: Vec<(u8, &str)> = levels
+            .iter()
+            .filter_map(|level| effort_rank(level).map(|rank| (rank, level.as_str())))
+            .collect();
+        declared.sort_by_key(|&(rank, spelling)| (rank, spelling));
+        let mut by_rank: Vec<(u8, &str)> = Vec::new();
+        for entry in declared {
+            if !by_rank.iter().any(|&(rank, _)| rank == entry.0) {
+                by_rank.push(entry);
+            }
+        }
+
+        // Above-zero selections never map to a disable level, so only ranks >= 1
+        // are candidates for them.
+        let active: Vec<(u8, &str)> = by_rank
+            .iter()
+            .copied()
+            .filter(|&(rank, _)| rank >= 1)
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+
+        let off = nearest_effort(&by_rank, 0).to_string();
+        let minimal = nearest_effort(&active, 1).to_string();
+        let low = nearest_effort(&active, 2).to_string();
+        let medium = nearest_effort(&active, 3).to_string();
+        let high = nearest_effort(&active, 4).to_string();
+        let xhigh = nearest_effort(&active, 5).to_string();
+
+        Some(ReasoningConfig {
+            mechanism: ReasoningMechanism::Custom,
+            // The declared levels are `reasoning_effort` values; pi's default
+            // openai format sends exactly that parameter, mapped per level.
+            thinking_format: Some(ThinkingFormat::Openai),
+            thinking_level_map: Some(ThinkingLevelMap {
+                off: Some(serde_json::json!(off)),
+                minimal: Some(serde_json::json!(minimal)),
+                low: Some(serde_json::json!(low)),
+                medium: Some(serde_json::json!(medium)),
+                high: Some(serde_json::json!(high)),
+                xhigh: Some(serde_json::json!(xhigh)),
+            }),
+            compat: Some(CompatConfig {
+                supports_developer_role: None,
+                supports_reasoning_effort: Some(true),
+            }),
+        })
     }
 }
 
@@ -444,6 +535,92 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&config).unwrap();
         assert!(json.contains("\"thinking_format\": \"qwen-chat-template\""));
+    }
+
+    fn levels(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn splash_qwen4_levels_map_around_the_missing_medium() {
+        // The levels llama-swap declares for splash-qwen4-35b: no "medium".
+        let config = ReasoningConfig::from_reasoning_effort_levels(&levels(&[
+            "none", "low", "high", "xhigh",
+        ]))
+        .expect("usable levels");
+        let map = config.thinking_level_map.as_ref().expect("level map");
+        assert_eq!(map.off, Some(serde_json::json!("none")));
+        // minimal is equidistant from none and low; ties resolve upward.
+        assert_eq!(map.minimal, Some(serde_json::json!("low")));
+        assert_eq!(map.low, Some(serde_json::json!("low")));
+        // medium is equidistant from low and high; it must not silently drop.
+        assert_eq!(map.medium, Some(serde_json::json!("high")));
+        assert_eq!(map.high, Some(serde_json::json!("high")));
+        assert_eq!(map.xhigh, Some(serde_json::json!("xhigh")));
+        assert_eq!(config.thinking_format, Some(ThinkingFormat::Openai));
+        assert_eq!(
+            config
+                .compat
+                .as_ref()
+                .expect("compat")
+                .supports_reasoning_effort,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn full_effort_list_maps_exactly() {
+        // The levels llama-swap declares for splash-muse-glimmer: every pi level
+        // except minimal has a declared counterpart; minimal rounds up to low.
+        let config = ReasoningConfig::from_reasoning_effort_levels(&levels(&[
+            "none", "low", "medium", "high", "xhigh",
+        ]))
+        .expect("usable levels");
+        let map = config.thinking_level_map.as_ref().expect("level map");
+        assert_eq!(map.off, Some(serde_json::json!("none")));
+        assert_eq!(map.minimal, Some(serde_json::json!("low")));
+        assert_eq!(map.low, Some(serde_json::json!("low")));
+        assert_eq!(map.medium, Some(serde_json::json!("medium")));
+        assert_eq!(map.high, Some(serde_json::json!("high")));
+        assert_eq!(map.xhigh, Some(serde_json::json!("xhigh")));
+    }
+
+    #[test]
+    fn two_active_levels_collapse_like_the_ds4_entry() {
+        // Same shape as the ds4-server registry entry: only "high" and "max" above
+        // zero, so everything between minimal and high collapses to "high".
+        let config =
+            ReasoningConfig::from_reasoning_effort_levels(&levels(&["none", "high", "max"]))
+                .expect("usable levels");
+        let map = config.thinking_level_map.as_ref().expect("level map");
+        assert_eq!(map.off, Some(serde_json::json!("none")));
+        assert_eq!(map.minimal, Some(serde_json::json!("high")));
+        assert_eq!(map.medium, Some(serde_json::json!("high")));
+        assert_eq!(map.high, Some(serde_json::json!("high")));
+        assert_eq!(map.xhigh, Some(serde_json::json!("max")));
+    }
+
+    #[test]
+    fn no_disable_level_maps_off_to_the_lowest_level() {
+        // GLM-style template with no "none" level: off takes the lowest declared
+        // level instead (the GLM registry entry's shape).
+        let config =
+            ReasoningConfig::from_reasoning_effort_levels(&levels(&["low", "high", "max"]))
+                .expect("usable levels");
+        let map = config.thinking_level_map.as_ref().expect("level map");
+        assert_eq!(map.off, Some(serde_json::json!("low")));
+        assert_eq!(map.minimal, Some(serde_json::json!("low")));
+        assert_eq!(map.medium, Some(serde_json::json!("high")));
+        assert_eq!(map.xhigh, Some(serde_json::json!("max")));
+    }
+
+    #[test]
+    fn unusable_level_lists_are_none() {
+        assert!(ReasoningConfig::from_reasoning_effort_levels(&[]).is_none());
+        // Unrecognisable levels cannot be ordered against pi's levels.
+        assert!(ReasoningConfig::from_reasoning_effort_levels(&levels(&["balanced"])).is_none());
+        // A disable-only listing leaves no active level to map onto.
+        assert!(ReasoningConfig::from_reasoning_effort_levels(&levels(&["none"])).is_none());
     }
 }
 

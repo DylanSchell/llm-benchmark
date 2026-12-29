@@ -486,6 +486,12 @@ impl BenchmarkExecutor {
                 "pi" => {
                     let mut pi_agent =
                         PiAgent::with_sandbox_factory(self.sandbox_factory.clone());
+                    // Capability discovery reads the host-side endpoint (the same one
+                    // the load gate uses), not the container-facing OPENAI_BASE_URL.
+                    pi_agent.set_caps_endpoint(
+                        self.config_ref.inference_endpoint.clone(),
+                        self.config_ref.api_key.clone(),
+                    );
                     let pi_processor = PiMessageProcessor::new(Some(output_consumer));
                     pi_agent.set_message_processor(pi_processor);
                     Arc::new(pi_agent)

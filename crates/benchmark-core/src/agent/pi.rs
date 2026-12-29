@@ -1,9 +1,11 @@
 use crate::agent::{reference::ReferenceAgent, PiMessageProcessor};
 use crate::docker::DockerClient;
+use crate::model_caps::ModelCaps;
 use crate::sandbox::{DockerSandboxFactory, Sandbox, SandboxCommand, SandboxFactory};
 use benchmark_types::agent::{Agent, AgentError, AgentResult, PhasedOutcome, VerificationHandle};
 use benchmark_types::cancellation::CancellationToken;
 use benchmark_types::exercise::Exercise;
+use benchmark_types::reasoning::{ReasoningConfig, ReasoningRegistry, ThinkingLevel};
 use benchmark_types::util::{recover_poisoned, result_directory};
 use benchmark_types::ExerciseSource;
 use std::fs;
@@ -20,6 +22,16 @@ pub struct PiAgent {
     message_processor: Arc<Mutex<PiMessageProcessor>>,
     /// Session cancellation signal — aborts in-flight Docker runs when fired.
     cancellation_token: Mutex<Option<CancellationToken>>,
+    /// Host-side OpenAI-compatible base URL (e.g. `http://localhost:8080/v1`) that
+    /// capability discovery reads `GET {endpoint}/models` from, so the endpoint's
+    /// `meta.llamaswap` metadata can shape the pi model config. It is deliberately
+    /// not the container-facing `OPENAI_BASE_URL`, which names the endpoint from
+    /// inside the sandbox and may not resolve here. `None` — or an endpoint that
+    /// declares nothing about the model — falls back to the built-in
+    /// `ReasoningRegistry`.
+    caps_endpoint: Option<String>,
+    /// Bearer token for `caps_endpoint`, when it requires one.
+    caps_api_key: Option<String>,
 }
 
 impl PiAgent {
@@ -35,7 +47,18 @@ impl PiAgent {
             sandbox_factory,
             message_processor: Arc::new(Mutex::new(PiMessageProcessor::new(None))),
             cancellation_token: Mutex::new(None),
+            caps_endpoint: None,
+            caps_api_key: None,
         }
+    }
+
+    /// Point capability discovery at a host-side OpenAI-compatible endpoint — the
+    /// same value `ModelLoadGate` uses (`Config::inference_endpoint`), not the
+    /// container-facing `OPENAI_BASE_URL`. Agents built without it keep the
+    /// built-in `ReasoningRegistry` as the only source of thinking configuration.
+    pub fn set_caps_endpoint(&mut self, endpoint: Option<String>, api_key: Option<String>) {
+        self.caps_endpoint = endpoint;
+        self.caps_api_key = api_key;
     }
 
     /// Returns true if the model name indicates an Anthropic-family model
@@ -67,8 +90,10 @@ impl PiAgent {
 
     /// Creates a models.json configuration file for pi inside the working directory.
     /// Uses the model parameter instead of Docker config env vars (matches Java behavior).
-    /// Includes reasoning configuration that maps pi thinking levels to backend-specific parameters.
-    fn create_models_json(
+    /// Includes reasoning configuration that maps pi thinking levels to backend-specific
+    /// parameters: capability metadata the endpoint declares for the model
+    /// (`meta.llamaswap`) first, the built-in `ReasoningRegistry` as the fallback.
+    async fn create_models_json(
         &self,
         temp_work_dir: &Path,
         model: &str,
@@ -115,16 +140,24 @@ impl PiAgent {
             (base_url, api_key, "openai-completions")
         };
 
-        // Build reasoning configuration: check registry first, fall back to mechanism detection
-        let reasoning_config = if let Some(level_str) = thinking_level {
-            if benchmark_types::reasoning::ThinkingLevel::parse(level_str).is_some() {
-                let config = benchmark_types::reasoning::ReasoningRegistry::get_for_model(model);
-                Some(config)
-            } else {
-                None
+        // Build reasoning configuration: capability metadata the endpoint declares
+        // for the model first, the built-in registry as the fallback. Only consulted
+        // when a valid thinking level was selected — without one, no reasoning
+        // configuration is written at all.
+        let reasoning_config = match thinking_level
+            .filter(|level| ThinkingLevel::parse(level).is_some())
+            .map(|level| ThinkingLevel::parse(level).expect("filtered above"))
+        {
+            Some(level) => {
+                if use_anthropic {
+                    // Anthropic passthrough: the endpoint's OpenAI-shaped metadata
+                    // does not describe it; the registry's claude entries do.
+                    Some(ReasoningRegistry::get_for_model(model))
+                } else {
+                    self.resolve_reasoning_config(model, level).await
+                }
             }
-        } else {
-            None
+            None => None,
         };
 
         // Build the model JSON object using serde_json for proper escaping
@@ -245,6 +278,63 @@ impl PiAgent {
             models_file, Self::provider_key_for_model(model), model, thinking_level,
             reasoning_config.as_ref().map(|rc| &rc.mechanism));
         Ok(())
+    }
+
+    /// Reasoning configuration for the pi model config: capability metadata from
+    /// the inference endpoint when it declares any for `model`, otherwise the
+    /// built-in [`ReasoningRegistry`].
+    async fn resolve_reasoning_config(
+        &self,
+        model: &str,
+        level: ThinkingLevel,
+    ) -> Option<ReasoningConfig> {
+        let caps = match self.caps_endpoint.as_deref() {
+            Some(endpoint) => {
+                crate::model_caps::fetch_model_caps(endpoint, self.caps_api_key.as_deref(), model)
+                    .await
+            }
+            None => None,
+        };
+        Self::reasoning_config_from_caps(caps, model, level)
+    }
+
+    /// Decide the reasoning configuration from endpoint metadata, falling back to
+    /// the registry when the endpoint declares nothing usable.
+    ///
+    /// A model that declares `reasoning: false` gets no reasoning configuration at
+    /// all: pi then clamps every level to "off" and sends no reasoning parameter,
+    /// which is the honest encoding for a model that does not reason. An active
+    /// level selection against such a model is warned about — the run proceeds, but
+    /// its result must not silently claim it exercised reasoning.
+    fn reasoning_config_from_caps(
+        caps: Option<ModelCaps>,
+        model: &str,
+        level: ThinkingLevel,
+    ) -> Option<ReasoningConfig> {
+        if let Some(caps) = caps {
+            if !caps.reasoning {
+                if level.is_active() {
+                    warn!(
+                        "model '{model}' declares no reasoning support, but thinking level '{level}' was selected; running without reasoning parameters"
+                    );
+                }
+                return None;
+            }
+            if let Some(config) =
+                ReasoningConfig::from_reasoning_effort_levels(&caps.reasoning_effort_levels)
+            {
+                debug!(
+                    "using endpoint capability metadata for '{model}': levels {:?}",
+                    caps.reasoning_effort_levels
+                );
+                return Some(config);
+            }
+            warn!(
+                "model '{model}' declares reasoning support but no usable reasoning_effort_levels ({:?}); falling back to the built-in reasoning registry",
+                caps.reasoning_effort_levels
+            );
+        }
+        Some(ReasoningRegistry::get_for_model(model))
     }
 
     /// Parse the copied JSONL trace for model and tool timing.
@@ -782,7 +872,8 @@ impl Agent for PiAgent {
             .build_prompt(day, validator_url);
 
         // Create models.json with the correct model + thinking level.
-        self.create_models_json(work_dir, model, thinking_level)?;
+        self.create_models_json(work_dir, model, thinking_level)
+            .await?;
 
         // One sandbox per AoC day.
         let sandbox = self.sandbox_factory.create().await?;
@@ -924,7 +1015,8 @@ impl Agent for PiAgent {
         let model = model.to_string();
 
         // Create models.json with the correct model and thinking level from queue
-        self.create_models_json(&temp_work_dir, &model, thinking_level)?;
+        self.create_models_json(&temp_work_dir, &model, thinking_level)
+            .await?;
 
         // One sandbox per exercise. The pi run, its trace export and the test command share it,
         // so a cluster run keeps one pod for the whole exercise and a local run keeps the
@@ -1165,7 +1257,8 @@ impl Agent for PiAgent {
         let model = model.to_string();
 
         // Create models.json with the correct model and thinking level from queue
-        self.create_models_json(&temp_work_dir, &model, thinking_level)?;
+        self.create_models_json(&temp_work_dir, &model, thinking_level)
+            .await?;
 
         // One sandbox per exercise. The pi run, its trace export and the test command share it,
         // so a cluster run keeps one pod for the whole exercise and a local run keeps the
@@ -1325,7 +1418,8 @@ impl Agent for PiAgent {
 
         // models.json goes into the host work dir's .pi/agent (mounted/injected at
         // /home/runner/.pi/agent — pi will not load it from an untrusted project dir).
-        self.create_models_json(work_dir, model, thinking_level)?;
+        self.create_models_json(work_dir, model, thinking_level)
+            .await?;
         let prompt = crate::sweb_runner::build_prompt(work_dir, instance_id)?;
 
         // One sandbox for the whole instance: the pi run, trace export and eval.sh share it, so
@@ -1483,7 +1577,8 @@ impl Agent for PiAgent {
 
         // models.json goes into the host work dir's .pi/agent (mounted/injected at
         // /home/runner/.pi/agent — pi will not load it from an untrusted project dir).
-        self.create_models_json(work_dir, model, thinking_level)?;
+        self.create_models_json(work_dir, model, thinking_level)
+            .await?;
         let prompt = crate::sweb_runner::build_prompt(work_dir, instance_id)?;
 
         // One sandbox for the whole instance: the pi run, trace export and eval.sh share it, so
@@ -1736,14 +1831,15 @@ mod models_json_tests {
         models_json["providers"]["openai"]["models"][0].clone()
     }
 
-    #[test]
-    fn ds4_flash_with_xhigh_emits_reasoning_config() {
+    #[tokio::test]
+    async fn ds4_flash_with_xhigh_emits_reasoning_config() {
         benchmark_types::reasoning::ReasoningRegistry::register_defaults();
         let agent = PiAgent::new(test_client());
         let dir = temp_work_dir("ds4-xhigh");
 
         agent
             .create_models_json(&dir, "ds4-flash", Some("xhigh"))
+            .await
             .unwrap();
         let model = model_obj(&read_models_json(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1764,14 +1860,15 @@ mod models_json_tests {
         assert_eq!(model["thinkingLevelMap"]["xhigh"], serde_json::json!("max"));
     }
 
-    #[test]
-    fn ds4_flash_with_off_maps_to_none() {
+    #[tokio::test]
+    async fn ds4_flash_with_off_maps_to_none() {
         benchmark_types::reasoning::ReasoningRegistry::register_defaults();
         let agent = PiAgent::new(test_client());
         let dir = temp_work_dir("ds4-off");
 
         agent
             .create_models_json(&dir, "ds4-flash", Some("off"))
+            .await
             .unwrap();
         let model = model_obj(&read_models_json(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1782,14 +1879,15 @@ mod models_json_tests {
         assert_eq!(model["thinkingLevelMap"]["off"], serde_json::json!("none"));
     }
 
-    #[test]
-    fn glm53_flash_medium_maps_to_high_reasoning_effort() {
+    #[tokio::test]
+    async fn glm53_flash_medium_maps_to_high_reasoning_effort() {
         benchmark_types::reasoning::ReasoningRegistry::register_defaults();
         let agent = PiAgent::new(test_client());
         let dir = temp_work_dir("glm53-medium");
 
         agent
             .create_models_json(&dir, "glm53-flash", Some("medium"))
+            .await
             .unwrap();
         let model = model_obj(&read_models_json(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1815,13 +1913,14 @@ mod models_json_tests {
         assert_eq!(model["thinkingLevelMap"]["high"], serde_json::json!("max"));
     }
 
-    #[test]
-    fn max_tokens_clears_pi_default_output_cap() {
+    #[tokio::test]
+    async fn max_tokens_clears_pi_default_output_cap() {
         let agent = PiAgent::new(test_client());
         let dir = temp_work_dir("max-tokens");
 
         agent
             .create_models_json(&dir, "splash-qwen4-35b", None)
+            .await
             .unwrap();
         let model = model_obj(&read_models_json(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1832,17 +1931,83 @@ mod models_json_tests {
         assert_eq!(model["contextWindow"], serde_json::json!(262_144u64));
     }
 
-    #[test]
-    fn no_thinking_level_preserves_plain_model() {
+    #[tokio::test]
+    async fn no_thinking_level_preserves_plain_model() {
         let agent = PiAgent::new(test_client());
         let dir = temp_work_dir("no-level");
 
-        agent.create_models_json(&dir, "ds4-flash", None).unwrap();
+        agent
+            .create_models_json(&dir, "ds4-flash", None)
+            .await
+            .unwrap();
         let model = model_obj(&read_models_json(&dir));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(model.get("reasoning").is_none());
         assert!(model.get("compat").is_none());
+    }
+
+    #[test]
+    fn endpoint_caps_shape_the_reasoning_config() {
+        // splash-qwen4-35b's declared levels; the registry has no entry for it, so
+        // without endpoint metadata the run would get the empty Custom fallback and
+        // "off" would reach the API as nothing at all.
+        let caps = ModelCaps {
+            reasoning: true,
+            reasoning_effort_levels: vec![
+                "none".to_string(),
+                "low".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ],
+        };
+        let config =
+            PiAgent::reasoning_config_from_caps(Some(caps), "splash-qwen4-35b", ThinkingLevel::Off)
+                .expect("derived config");
+        let map = config.thinking_level_map.expect("level map");
+        assert_eq!(map.off, Some(serde_json::json!("none")));
+        // The declared list has no "medium": pi's medium must map upward, not drop.
+        assert_eq!(map.medium, Some(serde_json::json!("high")));
+        assert_eq!(
+            config.compat.expect("compat").supports_reasoning_effort,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn declared_no_reasoning_yields_no_config() {
+        let caps = ModelCaps {
+            reasoning: false,
+            reasoning_effort_levels: vec![],
+        };
+        assert!(
+            PiAgent::reasoning_config_from_caps(Some(caps), "m", ThinkingLevel::High).is_none(),
+            "a model that declares no reasoning must not get reasoning parameters"
+        );
+    }
+
+    #[test]
+    fn missing_or_unusable_caps_fall_back_to_the_registry() {
+        benchmark_types::reasoning::ReasoningRegistry::register_defaults();
+        // No metadata at all: the registry decides (ds4-flash has a built-in entry).
+        let config = PiAgent::reasoning_config_from_caps(None, "ds4-flash", ThinkingLevel::Off)
+            .expect("registry config");
+        assert_eq!(
+            config.thinking_level_map.expect("level map").off,
+            Some(serde_json::json!("none"))
+        );
+        // Metadata present but levels unusable: same fallback.
+        let caps = ModelCaps {
+            reasoning: true,
+            reasoning_effort_levels: vec![],
+        };
+        let config =
+            PiAgent::reasoning_config_from_caps(Some(caps), "ds4-flash", ThinkingLevel::Off)
+                .expect("registry config");
+        assert_eq!(
+            config.thinking_level_map.expect("level map").off,
+            Some(serde_json::json!("none"))
+        );
     }
 }
 
