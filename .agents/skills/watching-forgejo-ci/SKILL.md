@@ -67,6 +67,7 @@ These are not hypothetical; each one happened in this repo.
 | Too small an API `limit` | Finished runs scroll out of the window; the watch silently stops seeing them. Default is 25. |
 | Letting an exception escape | An uncaught ruby exception exits 1, so an API blip becomes a notification with no content. Every failure path exits 0. |
 | Trusting a watch you have not run | Asserting behavior you did not execute. Run the self-test, then one live invocation, before claiming it works. |
+| Concluding a silent watch is broken while CI looks green | The `actions/tasks` endpoint can lag the runs API by minutes: the run reads `success` while its tasks still report in-flight, and the watch — which polls tasks — correctly stays silent. Observed on PR #52 (run 1632 green at 08:44:25Z, the `build` task lagged ~3 minutes). Verify with a direct `actions/tasks` query or one manual script run before editing or replacing the watch. |
 
 Diagnostics go to **stderr** — captured to the watch log, never delivered. Only
 the report goes to stdout.

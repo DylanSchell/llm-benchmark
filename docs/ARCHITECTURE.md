@@ -146,6 +146,7 @@ crates/benchmark-core/src/
   docker/{client,stream_parser,watchdog}.rs
   sandbox.rs              # Sandbox/SandboxFactory trait, DockerSandbox
   endpoint.rs              # local model-server discovery
+  model_caps.rs            # endpoint capability metadata (meta.llamaswap) -> pi reasoning config
   httpbin.rs              # host-DNS resolution of the pinned httpbin stand-in address
   sweb_runner.rs          # SWE-bench Lite: materialize, run_eval_and_grade, SwebRunner
   sweb_grade.rs           # Rust port of grade.py (sympy/pytest/django, strict F2P)
